@@ -26,6 +26,10 @@
    [:id {:optional true} [:or :string :int]]
    [:params {:optional true} [:maybe [:or [:map-of :any :any] [:sequential :any]]]]])
 
+(def ^:private rpc-message?
+  "Compiled once: parse-message runs on every JSON-RPC message."
+  (m/validator RpcMessage))
+
 (def HttpReply
   [:map
    [:status :int]
@@ -92,7 +96,7 @@
       (= ::unreadable parsed)
       {:error {:status 400 :body (rpc-error nil :parse-error "Body is not JSON")}}
 
-      (not (m/validate RpcMessage parsed))
+      (not (rpc-message? parsed))
       {:error {:status 400
                :body (rpc-error (when (map? parsed) (:id parsed))
                                 :invalid-request

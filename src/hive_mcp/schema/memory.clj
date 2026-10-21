@@ -134,25 +134,32 @@
 ;; Validators
 ;; =============================================================================
 
+;; Compiled once: m/validate on a schema form rebuilds the validator per call.
+(def ^:private memory-type? (m/validator MemoryType))
+(def ^:private memory-duration? (m/validator MemoryDuration))
+(def ^:private memory-entry? (m/validator MemoryEntry))
+(def ^:private explain-memory-entry (m/explainer MemoryEntry))
+(def ^:private explain-minimal-entry (m/explainer MemoryEntryMinimal))
+
 (defn valid-type?
   "Check if type string is a valid MemoryType."
   [type-str]
-  (m/validate MemoryType type-str))
+  (memory-type? type-str))
 
 (defn valid-duration?
   "Check if duration string is a valid MemoryDuration."
   [duration-str]
-  (m/validate MemoryDuration duration-str))
+  (memory-duration? duration-str))
 
 (defn valid-entry?
   "Check if entry map is a valid MemoryEntry."
   [entry]
-  (m/validate MemoryEntry entry))
+  (memory-entry? entry))
 
 (defn explain-entry
   "Explain validation errors for a MemoryEntry."
   [entry]
-  (m/explain MemoryEntry entry))
+  (explain-memory-entry entry))
 
 ;; =============================================================================
 ;; Schema Registry Entry
@@ -180,7 +187,7 @@
    or a map {:errors [...]} with humanized Malli errors on failure.
    Designed as opt-in guard for callers of vectordb.facade/index-memory-entry!."
   [entry]
-  (let [explanation (m/explain MemoryEntryMinimal entry)]
+  (let [explanation (explain-minimal-entry entry)]
     (when explanation
       {:errors (mapv (fn [{:keys [path value]}]
                        {:path path :value value})
