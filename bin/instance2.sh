@@ -34,6 +34,8 @@
 #
 # Addons are sibling repositories mounted as :local/root, so hive-hot can
 # reload them. Default: hive-compose hive-rss hive-guard (small, core deps only).
+# INSTANCE2_FLEET_DIR overrides where they are found (default: the project's
+# parent). INSTANCE2_XMX sets the JVM heap cap (default 2g).
 #
 # Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -49,6 +51,9 @@ case "$PROJECT_DIR" in
   */.claude/worktrees/*) FLEET_DIR="$(cd "${PROJECT_DIR%%/.claude/worktrees/*}/.." && pwd)" ;;
   *)                     FLEET_DIR="$(cd "$PROJECT_DIR/.." && pwd)" ;;
 esac
+# INSTANCE2_FLEET_DIR, when set, names the directory holding the addon
+# checkouts (needed by a worktree outside the fleet, e.g. ~/PP/hive-wt/<name>).
+FLEET_DIR="${INSTANCE2_FLEET_DIR:-$FLEET_DIR}"
 TEMPLATE="$PROJECT_DIR/dev/test-sandbox.config.edn"
 OVERLAY="$PROJECT_DIR/dev/instance2.overlay.edn"
 
@@ -57,6 +62,8 @@ INSTANCE="${INSTANCE:-instance2}"
 PROFILE=instance2; [[ "${BARE:-}" == 1 ]] && PROFILE=bare
 NREPL_PORT="${NREPL_PORT:-7950}"
 HTTP_PORT="${HTTP_PORT:-7951}"
+XMX="${INSTANCE2_XMX:-2g}"
+[[ "$XMX" =~ ^[0-9]+[mg]$ ]] || { echo "instance2: FATAL: INSTANCE2_XMX must look like 1g or 1500m" >&2; exit 2; }
 LIVE_PORTS=(7910 7911 7912 9998 9999)
 TMPROOT="${TMPDIR:-/tmp}"; TMPROOT="${TMPROOT%/}"
 SBX="$TMPROOT/hive-mcp-$INSTANCE"
@@ -161,7 +168,7 @@ cmd_start() {
            HIVE_MCP_HTTP_ENABLED=true HIVE_MCP_HTTP_PORT="$HTTP_PORT" HIVE_MCP_HTTP_BIND=127.0.0.1
     nohup java -cp "$cp" \
       -Duser.home="$SBX" -Djava.io.tmpdir="$SBX/tmp" -Dhive.kg.backend=datascript \
-      -Xmx2g -XX:+ExitOnOutOfMemoryError -XX:+UseG1GC -Djdk.attach.allowAttachSelf=true \
+      -Xmx"$XMX" -XX:+ExitOnOutOfMemoryError -XX:+UseG1GC -Djdk.attach.allowAttachSelf=true \
       --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
       clojure.main -e "(require 'hive-mcp.server.core)
                        (hive-mcp.server.core/start! :profile :$PROFILE)
