@@ -59,6 +59,12 @@
                  ["missing newline separator"
                   (fn [{:keys [text]}] (str "Instruct: task Query: " text))]]
    :assert      (fn []
+                  (let [out (run-shape {:intent :memory/incident :text "NPE in search"})]
+                    (is (well-shaped? out) "Qwen3 shape: Instruct: <task>, newline, Query: <text>")
+                    (is (str/starts-with? out (str "Instruct: "
+                                                   (role/intent-instruction :memory/incident)
+                                                   "\nQuery: "))
+                        "the intent's own task, then the newline separator"))
                   (is (= (role/shape-query-for-intent nil "q")
                          (role/shape-query-for-intent :memory/recall "q"))
                       "nil intent is :memory/recall")
