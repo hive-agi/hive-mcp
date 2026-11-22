@@ -39,6 +39,12 @@
     (is (= lease (spawn/turn-budget-opt normalize "{\"judge\":\"hivemind\",\"initial\":60,\"hard_cap\":400}")))
     (is (= {:max-extensions 8 :wrap-up? true}
            (spawn/turn-budget-opt normalize {"max_extensions" 8 "wrap_up" true})))
+    (testing "the vitals lease keys pass through unchanged"
+      (is (= {:judge :vitals :ceiling 400 :judge-to ["coordinator:a" "coordinator:b"]}
+             (spawn/turn-budget-opt normalize {"judge" "vitals" "ceiling" 400
+                                               "judge_to" ["coordinator:a" "coordinator:b"]})))
+      (is (= {:judge :hivemind :judge-to "coordinator:a"}
+             (spawn/turn-budget-opt normalize {"judge" "hivemind" "judge_to" "coordinator:a"}))))
     (is (nil? (spawn/turn-budget-opt normalize nil)))
     (is (thrown? clojure.lang.ExceptionInfo (spawn/turn-budget-opt normalize 5)))
     (is (thrown? clojure.lang.ExceptionInfo (spawn/turn-budget-opt normalize {"initial" "lots"})))))
