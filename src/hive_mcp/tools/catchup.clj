@@ -454,9 +454,12 @@
 ;; -----------------------------------------------------------------------------
 
 (defn- enqueue-piggyback!
+  "Enqueue this caller's piggyback entries; nothing is enqueued for a private catchup without a caller id."
   [{:keys [raw-caller-id piggyback-entries context-refs private?]}]
   (when (and (seq piggyback-entries)
-             (not (and private? (= "coordinator" raw-caller-id))))
+             (not (and private?
+                       (= (ctx-id/caller-id-key (ctx-id/parse-caller-id raw-caller-id))
+                          (ctx-id/caller-id-key (ctx-id/parse-caller-id "coordinator"))))))
     (memory-piggyback/enqueue! raw-caller-id
                                (mapv fmt/cap-piggyback-entry piggyback-entries)
                                context-refs
