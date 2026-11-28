@@ -19,6 +19,7 @@
             [hive-mcp.isolation-methods]
             [hive-mcp.test.stub.terminal-addon :as term-stub]
             [hive-mcp.context.request :as request-ctx]
+            [hive-mcp.agent.executor :as executor]
             [hive-mcp.agent.ling.start-preflight :as preflight]))
 
 (defn- coordinator-process-fixture
@@ -166,22 +167,27 @@
 ;;; =============================================================================
 
 (deftest ambient-context-is-not-the-nested-spawner-test
-  (testing "a spawn by a ling whose loop runs under a LEAKED coordinator context is parented to the ling"
-    ;; The coordinator's own request context, conveyed into a pool thread by
-    ;; future. The runner's explicit caller must win over it.
-    (let [res (binding [request-ctx/*request-ctx*
-                        {:agent-id "coordinator-hive"
-                         :caller-id "coordinator:1904350"
-                         :identity {:caller-id "coordinator:1904350"
-                                    :claimant :server-loop :verified? true}}]
-                (with-redefs [request-ctx/current-verified-caller-id
-                              (constantly "lead")]
-                  (spawn-ling! {:name "child-single"})))]
-      (is (= "lead" (:parent res))
-          "the runner's explicit caller wins over the ambient coordinator")))
-  (testing "with no explicit caller the ambient reading is kept (external-client parity)"
-    (is (= "coordinator:1904350"
-           (spawn/effective-parent {:_caller_id "coordinator:1904350"})))))
+  (testing "ambient context ALONE is what misroutes a nested spawn (the bug)"
+    ;; A coordinator request's context, conveyed into a pool thread by future.
+    ;; Reading it is what attributed a lead's child to the lead's parent.
+    (binding [request-ctx/*request-ctx*
+              {:agent-id "coordinator-hive"
+               :caller-id "coordinator:1904350"
+               :identity {:caller-id "coordinator:1904350"
+                          :claimant :server-loop :verified? true}}]
+      (is (= "coordinator:1904350" (spawn/effective-parent {:type "ling"}))
+          "ambient alone yields the grandparent — this is the defect")))
+  (testing "a ling's own verified identity is the parent when it is what is bound"
+    (binding [request-ctx/*request-ctx*
+              {:agent-id "lead" :caller-id "lead"
+               :identity {:caller-id "lead" :claimant :server-loop :verified? true}}]
+      (is (= "lead" (spawn/effective-parent {:type "ling"})))
+      (is (= "lead" (spawn/spawner {:type "ling"})))))
+  (testing "an explicit parent still beats any caller"
+    (binding [request-ctx/*request-ctx*
+              {:agent-id "lead" :caller-id "lead"
+               :identity {:caller-id "lead" :claimant :server-loop :verified? true}}]
+      (is (= "ling-named" (spawn/effective-parent {:type "ling" :parent "ling-named"}))))))
 
 (deftest absent-caller-still-roots-the-spawn-test
   (testing "a caller-less spawn is root-level"
@@ -191,8 +197,14 @@
     (is (= "ling-b" (spawn/effective-parent {:type "ling" :parent "ling-b"})))))
 
 (deftest sibling-ownership-is-distinct-and-lead-scoped-test
-  (testing "two children owned by one lead name that lead and stay distinct agents"
-    (with-redefs [request-ctx/current-verified-caller-id (constantly "lead")]
+  (testing "two children spawned under one lead are owned by it and stay distinct"
+    ;; The lead's own row must exist before it can be a lineage parent: the
+    ;; grant/depth lookup reads it. Spawn it un-owned, then run the siblings
+    ;; under the lead's trusted identity, exactly as the runner binds it.
+    (spawn-ling! {:name "lead"})
+    (binding [request-ctx/*request-ctx*
+              {:agent-id "lead" :caller-id "lead"
+               :identity {:caller-id "lead" :claimant :server-loop :verified? true}}]
       (let [a (spawn-ling! {:name "sib-a"})
             b (spawn-ling! {:name "sib-b"})
             row-a (queries/get-slave "sib-a")
@@ -204,3 +216,26 @@
         (is (= "lead" (:slave/parent row-b)))
         (is (= "lead" (:slave/spawned-by row-a)))
         (is (= "lead" (:slave/spawned-by row-b)))))))
+
+(deftest executor-binds-the-explicit-caller-test
+  (testing "execute-tool's explicit caller reaches the handler as the request caller"
+    (let [seen (atom nil)]
+      (with-redefs [hive-mcp.agent.registry/get-tool
+                    (fn [_] {:handler (fn [_] (reset! seen (request-ctx/current-caller-id)) {:ok true})})]
+        (hive-mcp.agent.executor/execute-tool "fake" {} "ling-lead")
+        (is (= "ling-lead" @seen)
+            "the runner's trusted caller is what the handler sees"))))
+  (testing "and a leaked coordinator context is overridden by it"
+    (let [seen (atom nil)]
+      (with-redefs [hive-mcp.agent.registry/get-tool
+                    (fn [_] {:handler (fn [_] (reset! seen (request-ctx/current-caller-id)) {:ok true})})]
+        (binding [request-ctx/*request-ctx*
+                  {:agent-id "coordinator-hive" :caller-id "coordinator:1904350"}]
+          (hive-mcp.agent.executor/execute-tool "fake" {} "ling-lead"))
+        (is (= "ling-lead" @seen) "explicit wins over ambient"))))
+  (testing "no caller: ambient is left exactly as it was (external-client parity)"
+    (let [seen (atom :unset)]
+      (with-redefs [hive-mcp.agent.registry/get-tool
+                    (fn [_] {:handler (fn [_] (reset! seen (request-ctx/current-caller-id)) {:ok true})})]
+        (hive-mcp.agent.executor/execute-tool "fake" {})
+        (is (nil? @seen) "nothing bound, nothing invented")))))
