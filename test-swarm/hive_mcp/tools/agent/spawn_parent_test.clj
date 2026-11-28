@@ -150,3 +150,57 @@
   (testing "a caller-less spawn naming a parent records the empty spawner, not the parent"
     (spawn-ling! {:name "orphan" :parent "ling-b"})
     (is (= "" (:slave/spawned-by (queries/get-slave "orphan"))))))
+
+;;; =============================================================================
+;;; Nested headless ownership (friction 20261127230827-379a2870)
+;;;
+;;; A ling that spawns a child from its OWN loop reaches the handler in-JVM:
+;;; no transport stamps `_caller_id`, and a future conveys thread bindings, so
+;;; the coordinator request's *request-ctx* can follow the work into the pool.
+;;; Both observed symptoms come from reading that ambient context — the child
+;;; of a lead registered as the lead's PARENT (`coordinator:1904350`) on a
+;;; single spawn, and as `nil` on a batch, where the pool thread carried
+;;; nothing. The runner instead hands its trusted ToolContext :agent-id over
+;;; explicitly; these tests pin that the explicit caller wins and that an
+;;; absent one changes nothing.
+;;; =============================================================================
+
+(deftest ambient-context-is-not-the-nested-spawner-test
+  (testing "a spawn by a ling whose loop runs under a LEAKED coordinator context is parented to the ling"
+    ;; The coordinator's own request context, conveyed into a pool thread by
+    ;; future. The runner's explicit caller must win over it.
+    (let [res (binding [request-ctx/*request-ctx*
+                        {:agent-id "coordinator-hive"
+                         :caller-id "coordinator:1904350"
+                         :identity {:caller-id "coordinator:1904350"
+                                    :claimant :server-loop :verified? true}}]
+                (with-redefs [request-ctx/current-verified-caller-id
+                              (constantly "lead")]
+                  (spawn-ling! {:name "child-single"})))]
+      (is (= "lead" (:parent res))
+          "the runner's explicit caller wins over the ambient coordinator")))
+  (testing "with no explicit caller the ambient reading is kept (external-client parity)"
+    (is (= "coordinator:1904350"
+           (spawn/effective-parent {:_caller_id "coordinator:1904350"})))))
+
+(deftest absent-caller-still-roots-the-spawn-test
+  (testing "a caller-less spawn is root-level"
+    (is (nil? (spawn/effective-parent {:type "ling"})))
+    (is (= "" (spawn/spawner {:type "ling"}))))
+  (testing "an explicit parent still wins with no caller at all"
+    (is (= "ling-b" (spawn/effective-parent {:type "ling" :parent "ling-b"})))))
+
+(deftest sibling-ownership-is-distinct-and-lead-scoped-test
+  (testing "two children owned by one lead name that lead and stay distinct agents"
+    (with-redefs [request-ctx/current-verified-caller-id (constantly "lead")]
+      (let [a (spawn-ling! {:name "sib-a"})
+            b (spawn-ling! {:name "sib-b"})
+            row-a (queries/get-slave "sib-a")
+            row-b (queries/get-slave "sib-b")]
+        (is (= "lead" (:parent a)))
+        (is (= "lead" (:parent b)))
+        (is (not= (:agent-id a) (:agent-id b)) "siblings stay distinct agents")
+        (is (= "lead" (:slave/parent row-a)))
+        (is (= "lead" (:slave/parent row-b)))
+        (is (= "lead" (:slave/spawned-by row-a)))
+        (is (= "lead" (:slave/spawned-by row-b)))))))

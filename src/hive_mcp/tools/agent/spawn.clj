@@ -110,6 +110,21 @@
   [caller-id]
   (spawn-impl/caller-lineage caller-id))
 
+(defn request-caller
+  "The caller id of the request in flight, or nil: the verified caller id of
+   the request first, then the transport-stamped `:_caller_id`, then the
+   request context's asserted caller. Never an argument the agent wrote, so a
+   model-supplied `agent_id` can change nothing here.
+
+   Shared by `spawner` and `effective-parent` so a spawn's recorded parent and
+   its recorded spawner are read through the SAME trust chain and cannot
+   disagree."
+  [{:keys [_caller_id]}]
+  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))]
+    (or (present (request-ctx/current-verified-caller-id))
+        (present _caller_id)
+        (present (request-ctx/current-caller-id)))))
+
 (defn effective-parent
   "The parent a spawn is attributed to. An explicit non-blank `parent` wins.
    Otherwise the calling agent (`:_caller_id`, stamped on every MCP request by
@@ -124,20 +139,14 @@
 
 (defn spawner
   "Who actually asked for this spawn: the request's caller, never the
-   `parent` param. The verified caller id of the request in flight wins,
-   then the transport-stamped `:_caller_id`, then the request context's
-   asserted caller, each read by `caller-parent`. The empty string when the
-   caller is unknown or root-level.
+   `parent` param. Read by `request-caller` and reduced by `caller-parent`.
+   The empty string when the caller is unknown or root-level.
 
    It is recorded as :slave/spawned-by, and enclave membership (hive-cloak's
    lineage) follows it instead of :slave/parent, so naming a member session as
    `parent` inherits nothing."
-  [{:keys [_caller_id]}]
-  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))
-        caller  (or (present (request-ctx/current-verified-caller-id))
-                    (present _caller_id)
-                    (present (request-ctx/current-caller-id)))]
-    (or (caller-parent caller) "")))
+  [params]
+  (or (caller-parent (request-caller params)) ""))
 
 (defn- normalize-tier
   "Normalize the optional economy role. cheap delegates model selection to the
