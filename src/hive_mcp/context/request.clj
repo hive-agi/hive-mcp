@@ -134,6 +134,20 @@
   (or (current-verified-caller-id)
       (:caller-id *request-ctx*)))
 
+(defn current-owner-id
+  "The owner for a durable receipt: the transport session id, never read from
+   args. `session-agent-id` with a nil agent id returns the caller id, which
+   is exactly the per-session value wanted. A model that passes :agent_id
+   cannot nominate who owns a receipt (Delta 1 of 20261128022332-45c11773).
+
+   Nil when no credential verified and no transport id present: the caller
+   cannot later look up a receipt, so the wrap runs without one."
+  []
+  (session-agent-id nil (current-caller-id)))
+
+(m/=> current-owner-id
+      [:=> [:cat] [:maybe :string]])
+
 (def coordinator-role
   "The agent id every coordinator session shares: a role, not an identity."
   "coordinator")

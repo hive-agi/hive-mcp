@@ -16,7 +16,10 @@
             [hive-mcp.embeddings.shared-gate :as embed-gate]
             [malli.core :as m]
             [hive-mcp.crystal.history :as history]
-            [hive-mcp.crystal.trajectory :as trajectory]))
+            [hive-mcp.crystal.trajectory :as trajectory]
+            [hive-mcp.channel.wrap-receipt :as wrap-receipt]
+            [hive-mcp.channel.journal-core :as jc]
+            [hive-mcp.channel.wrap-receipt-journal :as wj]))
 
 ;; Loading the session tool makes the memory domain the `trajectory` catchup
 ;; block's contributor (SYNTHESIS-HISTORY slice (d)); the kernel catchup only
@@ -155,21 +158,34 @@
 (defn- wrap-async!
   "Execute wrap crystallization + eviction in background thread.
    Logs completion/failure. Notifies via hivemind shout (already in crystallize path).
+   Records every stage through wrap-receipt so the caller can later look up the outcome
+   with `session wrap-status job_id=<id>` (20261128022024-433bd72c).
 
    `agent-id` must already be resolved on the request thread (handle-wrap
    does it with crystal/resolve-agent): the future runs after the request
    returns, so the identity is handed over as a value instead of being read
    from a context the background thread may no longer see."
-  [agent-id directory]
+  [owner job-id agent-id directory]
   (let [t0 (System/currentTimeMillis)]
     (future (embed-gate/with-lane :batch (try
+        (wrap-receipt/record-stage! owner job-id :harvest)
         (trigger-gc-sweep!)
-        (crystal/handle-wrap-crystallize {:directory directory :agent_id agent-id})
-        (evict-agent-context! agent-id)
-        (log/info "session-wrap: DONE" (- (System/currentTimeMillis) t0) "ms")
+        (wrap-receipt/record-stage! owner job-id :crystallize)
+        (let [crystallize-result (crystal/handle-wrap-crystallize {:directory directory :agent_id agent-id})]
+          (wrap-receipt/record-stage! owner job-id :evict)
+          (evict-agent-context! agent-id)
+          (wrap-receipt/record-completed! owner job-id
+            {:summary-id (:summary-id crystallize-result)
+             :created-ids (:created-ids crystallize-result)
+             :stats (:stats crystallize-result)
+             :partial-failures (:partial-failures crystallize-result)
+             :skipped (when (empty? (:created-ids crystallize-result)) :no-activity)})
+          (log/info "session-wrap: DONE" (- (System/currentTimeMillis) t0) "ms"))
         (catch Throwable t
+          (wrap-receipt/record-failed! owner job-id
+            {:stage :crystallize :error (ex-message t)})
           (log/error t "session-wrap: background crystallization failed"
-                     {:agent agent-id :elapsed-ms (- (System/currentTimeMillis) t0)})))))))
+                     {:agent agent-id :job-id job-id :elapsed-ms (- (System/currentTimeMillis) t0)})))))))
 
 (defn handle-wrap
   "Wrap session -- fire-and-forget crystallization.
@@ -178,18 +194,80 @@
 
    The caller is resolved HERE, on the request thread, through
    crystal/resolve-agent (the whoami resolver), and both the response and the
-   background crystallization use that one value. Kanban 20261002152638-34671747."
+   background crystallization use that one value. Kanban 20261002152638-34671747.
+
+   Now records a durable receipt: the response carries :job-id :owner :durable
+   so the caller can poll `session wrap-status job_id=<id>` without consuming
+   anyone's wrap row (20261128022024-433bd72c + Deltas 20261128022332-45c11773).
+
+   OWNER comes from trusted transport context, never from payload (Delta 1).
+   DEGRADED acceptance (Delta 3): the work still runs when the journal cannot
+   be written, and :durable false + :receipt {:available? false} are reported."
   [{:keys [directory] :as params}]
   (let [directory (or directory (ctx/current-directory))
-        agent-id  (crystal/resolve-agent params)]
-    (log/info "session-wrap: START (async)" {:agent agent-id :directory directory})
-    (wrap-async! agent-id directory)
-    (mcp-json {:status "wrap-started"
-               :agent-id agent-id
-               :directory directory
-               :message "Crystallization running in background. Completion notified via hivemind."})))
+        agent-id  (crystal/resolve-agent params)
+        owner     (ctx/current-owner-id)
+        job-id    (wrap-receipt/new-job-id)
+        kind      :wrap]
+    (log/info "session-wrap: START (async)" {:agent agent-id :directory directory :owner owner :job-id job-id})
+    (let [{:keys [durable? degraded already-accepted?]}
+          (if owner
+            (wrap-receipt/record-accepted! owner job-id {:directory directory :agent-id agent-id :kind kind})
+            {:durable? false :degraded "no transport session id; receipt is untethered" :already-accepted? false})]
+      (wrap-async! (or owner :unsigned) job-id agent-id directory)
+      (if durable?
+        (mcp-json {:status "wrap-started"
+                   :agent-id agent-id
+                   :directory directory
+                   :job-id job-id
+                   :owner owner
+                   :durable true
+                   :receipt-via (str "session wrap-status job_id=" job-id)
+                   :message "Crystallization running in background. Completion notified via hivemind."})
+        (mcp-json {:status "wrap-started"
+                   :agent-id agent-id
+                   :directory directory
+                   :job-id job-id
+                   :owner owner
+                   :durable false
+                   :receipt {:available? false :reason degraded}
+                   :message "Crystallization running in background. Completion notified via hivemind."})))))
 
 (m/=> handle-wrap [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
+
+(defn handle-wrap-status
+  "Look up the receipt for a wrap job by exact job-id. Read-only: touches
+   nothing, no prune, no mark, no TTL. Safe to poll.
+
+   OWNER comes from trusted transport context (Delta 1), so only the session
+   that started the wrap can read its receipt. With no owner (no credential,
+   no transport id), answers a typed error rather than a nil read.
+
+   No `latest` fallback (Delta 2): with no job_id answers a typed error.
+   A degraded journal answers :state :unrecorded, distinct from :unknown
+   (Delta 3)."
+  [{:keys [job_id]}]
+  (let [owner (ctx/current-owner-id)]
+    (cond
+      (not owner)
+      (mcp-error "wrap-status requires a transport session id that is absent from this request context")
+
+      (not job_id)
+      (mcp-error "wrap-status requires :job_id; there is no browse-by-latest (Delta 2)")
+
+      :else
+      (let [status (wrap-receipt/lookup owner job_id)]
+        (if status
+          (mcp-json status)
+          (let [jc-status (-> (hive-mcp.channel.journal-core/status
+                                hive-mcp.channel.wrap-receipt-journal/default-path-sub)
+                              :degraded)]
+            (if jc-status
+              (mcp-json {:job-id job_id :owner owner :state :unrecorded
+                         :reason (str "journal is degraded; this job was never written: " jc-status)})
+              (mcp-json {:job-id job_id :owner owner :state :unknown}))))))))
+
+(m/=> handle-wrap-status [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
 
 (defn- auto-arm-coordinator-inbox!
   "Bind a coordinator caller to its encoded inbox (`coordinator-<pid>`) so no
@@ -321,6 +399,7 @@
    old function."
   {:complete             #'handle-complete
    :wrap                 #'handle-wrap
+   :wrap-status          #'handle-wrap-status
    :whoami               #'handle-whoami
    :catchup              #'handle-catchup
    :history              #'handle-history
@@ -340,7 +419,7 @@
    :description "Session lifecycle: complete (commit + kanban + wrap + shout), wrap (crystallize only without commit), whoami (get agent identity context), catchup (restore session context from memory), history (the project's wrap summaries newest-first along their :supersedes chain, with date + one-line digest; limit default 10, max 100). Context store: context-put (store data, get ID), context-get (retrieve by ID), context-query (search by tags), context-evict (remove by ID), context-stats (store metrics), context-reconstruct (compressed reconstruction from refs). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command" {:type "string"
-                                         :enum ["complete" "wrap" "whoami" "catchup" "history"
+                                         :enum ["complete" "wrap" "wrap-status" "whoami" "catchup" "history"
                                                 "context-put" "context-get" "context-query"
                                                 "context-evict" "context-stats"
                                                 "context-reconstruct" "help"]
@@ -372,7 +451,9 @@
                                              :items {:type "string"}
                                              :description "[context-reconstruct] KG node IDs for graph traversal seeds"}
                               "scope" {:type "string"
-                                       :description "[context-reconstruct] Project scope for KG traversal"}}
+                                       :description "[context-reconstruct] Project scope for KG traversal"}
+                              "job_id" {:type "string"
+                                       :description "[wrap-status] The wrap job id from `session wrap`"}}
                  :required ["command"]}
    :handler #'handle-session})
 
