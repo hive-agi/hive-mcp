@@ -119,8 +119,14 @@
   (doseq [terminal [:terminated :dead]]
     (let [root (temp-root)
           dir  (str (store-dir! root "global" agent-id))
+          ;; A handle-truth probe is supplied, as PRODUCTION has one: the
+          ;; loaded hive-agent exposes handle-counts, so `legacy-holds` is
+          ;; present and answers 0 (nobody holds this dir). The ended-row
+          ;; relaxation is licensed by that probe answering "no holder", NOT
+          ;; by the status alone. See case (i) for the blind counterpart.
           {:keys [opens ops]} (counting-ops
-                               {:live-writers (fn [aid] (live-row aid terminal))}
+                               {:legacy-holds (fn [_] 0)
+                                :live-writers (fn [aid] (live-row aid terminal))}
                                (final-entries agent-id))
           res  (src/read-dir-with ops dir agent-id)]
       (testing (str "an ENDED run (terminal row " terminal ", no outstanding handle) is not a live writer")
@@ -143,6 +149,9 @@
                    {:make  (fn [_] (r/ok ::store))
                     :query (fn [_ _] (r/ok (final-entries aid)))
                     :close (fn [_] nil)
+                    ;; handle-truth present and answering 0, as PRODUCTION has
+                    ;; it (loaded hive-agent exposes handle-counts).
+                    :legacy-holds (fn [_] 0)
                     :live-writers (fn [a] (live-row a :terminated))}
                    dir aid)))
         res (transcript/handle-transcript {:source source}
@@ -379,3 +388,26 @@
                "whenever the addon registration wins. FOLLOW-UP (card "
                "20261123233139-727c33ff): merge the two registrations or rename the "
                "addon's tool.")))))
+
+;; =============================================================================
+;; (i) NO HANDLE-TRUTH PROBE AT ALL  \u2014  must STAY fail-closed
+;;
+;; A terminal status is evidence that the RUN ended, not that no Datalevin
+;; HANDLE is outstanding: `kill!` can mark a row terminal while the agent loop
+;; is still draining its last turn. When NO handle-truth probe is present (no
+;; shared registry AND no pre-registry counts), the read is BLIND to holds, so
+;; a provably-ended row must still answer :busy. Without this, a status filter
+;; alone would open a store a live writer holds (analyst finding F(i), F(iv)).
+;; =============================================================================
+
+(deftest i-no-handle-probe-at-all-stays-fail-closed-test
+  (let [dir (str (store-dir! (temp-root) "global" agent-id))]
+    (doseq [terminal [:terminated :dead :zombie]]
+      (let [{:keys [opens ops]} (counting-ops
+                                 {:live-writers (fn [aid] (live-row aid terminal))}
+                                 (final-entries agent-id))]
+        (is (= :busy (src/store-decision ops dir))
+            (str "with no handle-truth probe, a " terminal " row stays :busy"))
+        (is (= :transcript/store-busy (:error (src/read-dir-with ops dir agent-id))))
+        (is (zero? @opens)
+            (str "make never called for " terminal " while holds are unobservable"))))))
