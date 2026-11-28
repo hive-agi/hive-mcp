@@ -271,19 +271,31 @@
    :final-text is the newest NON-BLANK assistant text in full (a closing
    turn that wrote nothing does not hide the report before it). The
    transcript store records no exit variant, so :outcome is absent here;
-   :ending is what the entries themselves show."
+   :ending is what the entries themselves show.
+
+   When no complete final text exists the map carries an explicit
+   `:status`, so a reader can tell an UNAVAILABLE final from a run that
+   genuinely ended with an empty answer, instead of receiving a silent empty
+   report. `:transcript/no-entries` means the store answered with nothing at
+   all; `:transcript/incomplete` means entries exist but none holds a final
+   assistant text (a run that ended mid-flight, or is still writing)."
   [agent-id entries]
   (let [entries (vec entries)
         final   (some #(when (and (assistant? %) (not (str/blank? (entry-content %)))) %)
                       (rseq entries))
         tool    (last-tool-result entries)
-        cost    (keep #(or (:cost_usd %) (:transcript/cost-usd %)) entries)]
+        cost    (keep #(or (:cost_usd %) (:transcript/cost-usd %)) entries)
+        status  (cond
+                  (empty? entries)            :transcript/no-entries
+                  (nil? (some-> final entry-content)) :transcript/incomplete
+                  :else                       nil)]
     (cond-> {:agent-id   agent-id
              :final-text (some-> final entry-content)
              :final-turn (some-> final entry-turn)
              :turns      (max-turn entries)
              :entries    (count entries)
              :ending     (ending entries)}
+      status (assoc :status status :incomplete? true)
       tool (assoc :last-tool-result
                   (cond-> {:turn    (entry-turn (:entry tool))
                            :preview (clip (:content tool) preview-chars)}
@@ -551,6 +563,10 @@
         [:turns number?]
         [:entries :int]
         [:ending [:enum "error" "text" "tool-calls" "unknown"]]
+        ;; Absent when a complete final text exists. Present to tell an
+        ;; UNAVAILABLE final apart from a run that ended with an empty answer.
+        [:status {:optional true} [:enum :transcript/no-entries :transcript/incomplete]]
+        [:incomplete? {:optional true} :boolean]
         [:last-tool-result {:optional true} [:map-of :any :any]]
         [:total-cost {:optional true} number?]]])
 
