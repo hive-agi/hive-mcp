@@ -206,7 +206,15 @@
   [{:keys [registry-holds legacy-holds live-writers]} dir]
   (let [agent-id (.getName (io/file (str dir)))
         writers  (when live-writers (live-writers agent-id))
-        running  (when writers (filterv #(not (terminal-writer? %)) writers))]
+        ;; A terminal status is evidence that the RUN ended, not that no
+        ;; HANDLE is outstanding: `kill!` can mark a row terminal while the
+        ;; loop is still draining its last turn. So the ended-row relaxation
+        ;; is allowed ONLY when a handle-truth probe is actually there to
+        ;; consult. With both probes absent this read is blind to holds, and
+        ;; a provably-ended row must still answer :busy.
+        blind?   (and (nil? registry-holds) (nil? legacy-holds))
+        running  (when writers
+                   (filterv #(or (not (terminal-writer? %)) blind?) writers))]
     (cond
       ;; A pre-registry count outranks the registry: after a hot reload an
       ;; old writer may sit in it beside a fresh registry entry.
