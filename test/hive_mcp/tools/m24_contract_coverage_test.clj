@@ -39,8 +39,12 @@
     ;; resolve-create-priority, create-extra-tags, create-card-content,
     ;; create-card-tags)
     ;; 145 = 144 + memory-kanban/handle-mem-kanban-diff (kanban diff, #766)
-    (is (= 145 (count (:universe report))) "every public defn of the batch")
-    (is (= 145 (count (:covered report))))))
+    ;; 154 = 145 + cli documented help (param-line, example-call,
+    ;; format-command-help, format-documented-help) + composite command docs
+    ;; and fallback (specs->input-schema, command-docs, response-text,
+    ;; response-error?, fallback-answer) (#780)
+    (is (= 154 (count (:universe report))) "every public defn of the batch")
+    (is (= 154 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss

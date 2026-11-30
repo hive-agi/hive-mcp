@@ -22,7 +22,10 @@
             [hive-mcp.addons.metrics :as addon-metrics]
             [hive-mcp.tools.composite.moved :as moved]
             [taoensso.timbre :as log]
-            [hive-mcp.dispatch.lazy :as lazy]))
+            [hive-mcp.dispatch.lazy :as lazy]
+            [hive-mcp.resilience.swallow :as swallow]))
+
+(declare contribution-summary advertised-contributions)
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -371,6 +374,162 @@
                                       (subs full (count prefix))
                                       full))))))
 
+;; =============================================================================
+;; Command docs and addon fallback, both read from data the tool already has
+;; =============================================================================
+
+(defn specs->input-schema
+  "The advertised inputSchema of a core tool whose commands are described by
+   SPECS, {\"cmd\" {:summary s :params {\"p\" json-schema} :required [\"p\"]}}:
+   a `command` enum of every spec plus `help`, and every param once, its
+   description tagged `[cmd, ...]` with the commands that take it. The one
+   source `command-docs` documents the same commands from, so the schema and
+   `help` cannot drift apart.
+
+   OPTS:
+     :command-description  the `command` property's own description (every
+                           root property hive-mcp owns is described; default
+                           \"Operation to perform\").
+     :property-order       param names advertised first, in this order (a
+                           tool keeps the order it advertised before); the
+                           rest follow in spec order, commands alphabetical.
+   Properties are an insertion-ordered map with `command` first."
+  ([specs] (specs->input-schema specs nil))
+  ([specs {:keys [command-description property-order]}]
+   (let [sorted  (into (sorted-map) specs)
+         owners  (reduce-kv (fn [acc cmd {:keys [params]}]
+                              (reduce (fn [a p] (update a (name p) (fnil conj []) cmd)) acc (keys params)))
+                            {} sorted)
+         spec-of (fn [p] (some (fn [[_ {:keys [params]}]]
+                                 (or (get params p) (get params (keyword p))))
+                               sorted))
+         order   (distinct (concat (filter owners (map name property-order))
+                                   (for [[_ {:keys [params]}] sorted, p (keys params)] (name p))))]
+     {:type       "object"
+      :properties (apply array-map
+                         "command" {:type        "string"
+                                    :enum        (conj (vec (keys sorted)) "help")
+                                    :description (or command-description "Operation to perform")}
+                         (mapcat (fn [p]
+                                   [p (update (spec-of p) :description
+                                              #(str "[" (str/join ", " (get owners p)) "] " %))])
+                                 order))
+      :required   ["command"]})))
+
+(defn- contribution-doc
+  "The CommandDoc (hive-mcp.tools.cli/CommandDoc) of addon contribution SPEC
+   for command CMD of TOOL-NAME. A leaf (its `<cmd> help` answered from this
+   doc) only on a tool that OPTED-IN? by declaring ::command-specs, and only
+   when nothing says the command routes verbs of its own: an opaque handler
+   elsewhere may answer `<cmd> help` itself, and keeps doing so."
+  [tool-name cmd spec core-doc opted-in?]
+  (cond-> {:summary (contribution-summary spec)
+           :params  (:params spec)
+           :source  (:addon spec)
+           :leaf?   (and opted-in?
+                         (dispatch/handler? (:handler spec))
+                         (not (map? (dispatch/current (:handler spec))))
+                         (nil? (contributed-verbs tool-name cmd)))}
+    (:required spec) (assoc :required (:required spec))
+    (:example spec)  (assoc :example (:example spec))
+    core-doc         (assoc :replaces "core"
+                            :required (or (:required spec) (:required core-doc)))))
+
+(defn command-docs
+  "{\"cmd\" CommandDoc} for every command TOOL-NAME routes that something
+   documents: the core commands from the ::command-specs CANONICAL carries in
+   its metadata (the map `specs->input-schema` builds the schema from, or the
+   var holding it), and every contributed command from its contribution spec
+   (:summary/:description, :params, optional :required/:example), the same
+   data `build-merged-tool` advertises. A contribution that overrides a core
+   command says so (:replaces). Read by hive-mcp.tools.cli's documented
+   `help` through the ::cli/command-docs port."
+  [tool-name canonical]
+  (let [specs (dispatch/current (::command-specs (meta canonical)))
+        core  (into {}
+                    (for [[cmd s] specs]
+                      [cmd (assoc s :source "core" :leaf? true)]))
+        addon (into {}
+                    (for [[cmd spec] (advertised-contributions (acmds/get-commands tool-name))]
+                      [cmd (contribution-doc tool-name cmd spec (get core cmd) (map? specs))]))]
+    (merge core addon)))
+
+(defn response-text
+  "The text of a handler RESPONSE: its :text, else its :content text items
+   joined; \"\" for anything else."
+  [response]
+  (cond
+    (string? (:text response)) (:text response)
+    (sequential? (:content response))
+    (str/join "\n" (keep #(when (string? (:text %)) (:text %)) (:content response)))
+    :else ""))
+
+(defn response-error?
+  "True when RESPONSE is an MCP error answer (:isError)."
+  [response]
+  (boolean (and (map? response) (:isError response))))
+
+(defn- with-text
+  "RESPONSE with F applied to its text: the :text, else the first :content
+   text item, else a :content item holding (f \"\") is added."
+  [response f]
+  (cond
+    (string? (:text response)) (update response :text f)
+    (sequential? (:content response))
+    (let [i (first (keep-indexed (fn [i c] (when (string? (:text c)) i)) (:content response)))]
+      (if i
+        (update-in response [:content i :text] f)
+        (update response :content (fnil conj []) {:type "text" :text (f "")})))
+    :else {:type "text" :text (f "") :isError (response-error? response)}))
+
+(defn fallback-answer
+  "The answer for an addon command that answered ADDON-RESULT where POLICY
+   ({:addon-failed? pred :backend label :core-backend label :next-steps str})
+   lets the core handler stand in: ADDON-RESULT untouched when it is not a
+   backend failure; else the core's answer, CALLED via CORE, prefixed with what
+   failed and which backend served; and when the core fails too, one error
+   naming both failures and what the caller can do instead. Pure apart from
+   calling CORE."
+  [cmd addon-result core policy]
+  (let [{:keys [addon-failed? backend core-backend next-steps]} policy]
+    (if-not (and (response-error? addon-result)
+                 (boolean (swallow/attempt (addon-failed? addon-result))))
+      addon-result
+      (let [addon-text  (str/trim (response-text addon-result))
+            core-result (try (core) (catch Exception e (core/mcp-error (str "threw: " (ex-message e)))))]
+        (if (response-error? core-result)
+          (core/mcp-error
+           (str "`" cmd "` failed on every backend.\n"
+                "1. " (or backend "addon backend") ": " addon-text "\n"
+                "2. fallback " (or core-backend "core backend") ": "
+                (str/trim (response-text core-result))
+                (when next-steps (str "\nWhat you can do instead: " next-steps))))
+          (with-text core-result
+            #(str "[fallback] The " (or backend "addon backend") " failed (" addon-text
+                  "). Answered by the " (or core-backend "core backend") ".\n\n" %)))))))
+
+(defn- wrap-addon-fallbacks
+  "HANDLERS with every addon command that overrides a core command CANONICAL
+   routes, and for which CANONICAL's ::fallback metadata declares a policy,
+   wrapped so a backend failure of the addon is answered by the core handler
+   (`fallback-answer`). ADDON-SPECS are the raw contribution specs, consulted
+   only for which commands an addon owns."
+  [handlers canonical addon-specs]
+  (let [policies (dispatch/current (::fallback (meta canonical)))]
+    (if-not (and (map? policies) (seq addon-specs))
+      handlers
+      (reduce-kv
+       (fn [hs k policy-ref]
+         (let [policy (dispatch/current policy-ref)
+               cmd   (name k)
+               addon (get hs k)
+               core  (get canonical k)]
+           (if (and (contains? addon-specs cmd) (dispatch/handler? addon) (dispatch/handler? core))
+             (assoc hs k (fn addon-with-core-fallback [params]
+                           (fallback-answer cmd (addon params) #(core params) policy)))
+             hs)))
+       handlers policies))))
+
 (defn effective-handlers
   "The handler tree TOOL-NAME dispatches on right now: CANONICAL-HANDLERS merged
    with the commands addons have contributed under TOOL-NAME (addon wins).
@@ -394,7 +553,14 @@
   [tool-name canonical-handlers]
   (let [canonical (dispatch/current canonical-handlers)
         addon-cmds (addon-commands->handlers tool-name)]
-    (with-contribution-meta (merge canonical addon-cmds) tool-name (or addon-cmds {}))))
+    (-> (merge canonical addon-cmds)
+        (wrap-addon-fallbacks canonical (acmds/get-commands tool-name))
+        (with-contribution-meta tool-name (or addon-cmds {}))
+        ;; Documented help is opt-in: only a core tree that declares its
+        ;; ::command-specs gets the ::cli/command-docs port. Every other tool
+        ;; keeps the bare `format-help` listing, contributions included.
+        (cond-> (contains? (meta canonical) ::command-specs)
+          (vary-meta assoc ::cli/command-docs #(command-docs tool-name canonical))))))
 
 (defn build-merged-handler
   "Build a handler fn that merges core handlers with addon contributions.
@@ -777,6 +943,49 @@
 (m/=> subdomain-handler [:=> [:cat :string core/ToolHandler] core/ToolHandler])
 
 (m/=> effective-handlers [:=> [:cat :string CanonicalHandlers] [:maybe :map]])
+
+(def CommandSpecs
+  "Core commands as data: {\"cmd\" {:summary s :params {\"p\" json-schema}
+   :required [\"p\"]}}, the source of `specs->input-schema` and `command-docs`."
+  [:map-of :string
+   [:map
+    [:summary {:optional true} [:maybe :string]]
+    [:params {:optional true} [:maybe [:map-of :string [:map-of :keyword :any]]]]
+    [:required {:optional true} [:maybe [:sequential :string]]]]])
+
+(def FallbackPolicy
+  "How an addon command falls back to the core handler (`fallback-answer`)."
+  [:map
+   [:addon-failed? [:fn {:gen/elements [(constantly true) (constantly false)]} ifn?]]
+   [:backend {:optional true} [:maybe :string]]
+   [:core-backend {:optional true} [:maybe :string]]
+   [:next-steps {:optional true} [:maybe :string]]])
+
+(def ToolResponse
+  "A handler answer as `response-text` / `response-error?` / `fallback-answer`
+   read it: usually an MCP response map, but any value is tolerated (a
+   non-map has no text and is no error)."
+  :any)
+
+(m/=> specs->input-schema
+      [:function
+       [:=> [:cat CommandSpecs] :map]
+       [:=> [:cat CommandSpecs [:maybe [:map
+                                        [:command-description {:optional true} [:maybe :string]]
+                                        [:property-order {:optional true} [:maybe [:sequential :string]]]]]]
+        :map]])
+
+(m/=> command-docs [:=> [:cat :string CanonicalHandlers] [:map-of :string cli/CommandDoc]])
+
+(m/=> response-text [:=> [:cat ToolResponse] :string])
+
+(m/=> response-error? [:=> [:cat ToolResponse] :boolean])
+
+(m/=> fallback-answer
+      [:=> [:cat :string ToolResponse
+            [:fn {:gen/elements [(constantly {:type "text" :text "core"})]} ifn?]
+            FallbackPolicy]
+       ToolResponse])
 
 (m/=> build-merged-handler
       [:function

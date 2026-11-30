@@ -72,6 +72,191 @@
                              sorted)))))
 
 ;; =============================================================================
+;; Documented Help (the ::command-docs port)
+;;
+;; A tree may carry, in its metadata, ::command-docs: a 0-arity fn answering
+;; {"<command>" CommandDoc}. hive-mcp.tools.composite fills it from the SAME
+;; data the advertised schema is built from (a core tool's inputSchema and
+;; each addon contribution's :summary/:description/:params), so help never
+;; keeps a second hand-written copy. A tree without the port answers the
+;; bare `format-help` listing, exactly as before.
+;; =============================================================================
+
+(def CommandDoc
+  "What help knows about one command. :params are JSON-schema properties
+   (name -> spec), :required the param names a call needs, :example a literal
+   call that replaces the synthesized one, :source who answers it (\"core\" or
+   an addon id), :replaces the source it overrides, :leaf? true when
+   `<command> help` is answered here rather than routed to the command (an
+   opaque subdomain answers its own help)."
+  [:map
+   [:summary {:optional true} [:maybe :string]]
+   [:params {:optional true} [:maybe :map]]
+   [:required {:optional true} [:maybe [:sequential :any]]]
+   [:example {:optional true} [:maybe :string]]
+   [:source {:optional true} :any]
+   [:replaces {:optional true} :any]
+   [:leaf? {:optional true} [:maybe :boolean]]])
+
+(def ^:private full-help-max-commands
+  "Root help prints every param of every command up to this many commands;
+   past it, one line per command and `<command> help` for the params, so a
+   40-verb root does not answer pages."
+  12)
+
+(def ^:private bound-keys
+  [[:minimum "min "] [:maximum "max "] [:minLength "min length "]
+   [:maxLength "max length "] [:minItems "min items "] [:maxItems "max items "]
+   [:pattern "pattern "]])
+
+(defn- prop-get
+  "K of a JSON-schema SPEC whose keys may be keywords or strings."
+  [spec k]
+  (if (contains? spec k) (get spec k) (get spec (name k))))
+
+(defn- type-name [t]
+  (cond (or (string? t) (keyword? t)) (name t)
+        (sequential? t)              (str/join "|" (map name t))
+        :else                        nil))
+
+(defn- type-label
+  "SPEC's JSON-schema type as one short label: `string`, `array of string`,
+   `integer|string` for an anyOf."
+  [spec]
+  (let [any-of (prop-get spec :anyOf)
+        t      (type-name (prop-get spec :type))]
+    (cond
+      (seq any-of)  (str/join "|" (distinct (map type-label any-of)))
+      (= "array" t) (str "array of " (or (some-> (prop-get spec :items) type-label) "any"))
+      t             t
+      :else         "any")))
+
+(defn- has-default? [spec]
+  (or (contains? spec :default) (contains? spec "default")))
+
+(defn param-line
+  "One help line for param PNAME with JSON-schema SPEC: its type, every bound
+   the spec declares (min/max, lengths, items, pattern), its enum, its
+   default, whether it is REQUIRED?, then its description."
+  [pname spec required?]
+  (let [enum  (prop-get spec :enum)
+        facts (concat [(type-label spec)]
+                      (for [[k label] bound-keys
+                            :let [v (prop-get spec k)]
+                            :when (some? v)]
+                        (str label v))
+                      (when (seq enum) [(str "one of " (str/join ", " (map str enum)))])
+                      (when (has-default? spec) [(str "default " (pr-str (prop-get spec :default)))])
+                      (when required? ["required"]))
+        desc  (some-> (prop-get spec :description) str str/trim not-empty)]
+    (str "      " (name pname) " (" (str/join "; " facts) ")"
+         (when desc (str ": " desc)))))
+
+(defn- placeholder
+  "A value for PNAME in a synthesized example call: its default, its first
+   enum value, else a typed placeholder."
+  [pname spec]
+  (let [t    (type-name (prop-get spec :type))
+        enum (prop-get spec :enum)]
+    (cond
+      (has-default? spec)       (prop-get spec :default)
+      (seq enum)                (first enum)
+      (#{"integer" "number"} t) (or (prop-get spec :minimum) 1)
+      (= "boolean" t)           true
+      (= "array" t)             [(str "<" (name pname) ">")]
+      :else                     (str "<" (name pname) ">"))))
+
+(defn example-call
+  "One example call of CMD on TOOL-NAME: the doc's own :example when it has
+   one, else `<tool> {\"command\": CMD, ...}` carrying the :required params,
+   or the first declared param when none is marked required."
+  [tool-name cmd {:keys [params required example]}]
+  (or (not-empty example)
+      (let [ks   (or (seq (map name required))
+                     (some-> params keys first name vector))
+            spec (fn [k] (or (get params k) (get params (keyword k)) {}))
+            args (reduce (fn [m k] (assoc m k (placeholder k (spec k))))
+                         (array-map "command" cmd)
+                         ks)]
+        (str (or tool-name "<tool>") " " (json/write-str args)))))
+
+(defn- source-label [source]
+  (if (keyword? source) (subs (str source) 1) (str source)))
+
+(defn- command-heading
+  [cmd {:keys [summary source replaces]}]
+  (str "  - " cmd
+       (when-let [s (not-empty summary)] (str ": " s))
+       (when (and (some? source) (not= "core" (source-label source)))
+         (str " [addon " (source-label source)
+              (when replaces (str "; replaces the " (source-label replaces) " " cmd))
+              "]"))))
+
+(defn format-command-help
+  "Help for ONE command CMD of TOOL-NAME from its DOC: the heading, a line per
+   param (`param-line`, required ones first) and an example call."
+  [tool-name cmd {:keys [params required] :as doc}]
+  (let [req   (set (map name required))
+        order (sort-by (fn [[k _]] (if (contains? req (name k)) 0 1)) (seq params))]
+    (str/join "\n"
+              (concat [(command-heading cmd doc)]
+                      (if (seq order)
+                        (for [[k spec] order] (param-line k spec (contains? req (name k))))
+                        ["      (no params)"])
+                      [(str "      e.g. " (example-call tool-name cmd doc))]))))
+
+(defn format-documented-help
+  "Root help for HANDLERS with per-command DOCS ({\"cmd\" CommandDoc}): every
+   command the tree routes, each with its one-line purpose and, up to
+   `full-help-max-commands` commands, every param and an example call (past
+   that, the param names and a pointer to `<command> help`). A command DOCS
+   says nothing about is listed bare, as `format-help` lists it."
+  [handlers docs tool-name]
+  (let [names (sort (map #(str/join " " (map name %)) (collect-command-paths handlers [])))
+        full? (<= (count names) full-help-max-commands)]
+    (str "Available commands:\n"
+         (str/join "\n"
+                   (for [cmd names
+                         :let [doc (get docs cmd)]]
+                     (cond
+                       (nil? doc) (str "  - " cmd)
+                       full?      (format-command-help tool-name cmd doc)
+                       :else      (str (command-heading cmd doc)
+                                       (when (seq (:params doc))
+                                         (str " (params: "
+                                              (str/join ", " (map name (keys (:params doc))))
+                                              ")"))))))
+         "\n\n"
+         (if full?
+           "One command alone: command=\"<command> help\"."
+           "Params, bounds and an example for one command: command=\"<command> help\"."))))
+
+(defn- command-docs
+  "The {\"cmd\" CommandDoc} map HANDLERS' ::command-docs port answers, or nil
+   when the tree has no port or the port throws."
+  [handlers]
+  (let [port (::command-docs (meta handlers))]
+    (when (ifn? port)
+      (not-empty (swallow/attempt (port))))))
+
+(defn- documented-root-help
+  "Root `help` for HANDLERS: `format-documented-help` when the tree documents
+   its commands, else the bare `format-help` listing."
+  [handlers]
+  (if-let [docs (command-docs handlers)]
+    (format-documented-help handlers docs (::tool-name (meta handlers)))
+    (format-help handlers)))
+
+(defn- leaf-command-help
+  "`format-command-help` for command CMD as a help response when the tree
+   documents CMD as a leaf (:leaf?); nil otherwise, so an opaque subdomain
+   keeps answering its own `<subdomain> help`."
+  [handlers cmd]
+  (when-let [doc (get (command-docs handlers) cmd)]
+    (when (:leaf? doc)
+      {:type "text" :text (format-command-help (::tool-name (meta handlers)) cmd doc)})))
+
+;; =============================================================================
 ;; Command Parsing
 ;; =============================================================================
 
@@ -496,7 +681,12 @@
 
            ;; Help at root level
            (= [:help] path)
-           (with-degraded-notice {:type "text" :text (format-help handlers)})
+           (with-degraded-notice {:type "text" :text (documented-root-help handlers)})
+
+           ;; `help <command>` on a tree that routes no `help` of its own
+           (and (= 2 (count path)) (= :help (first path)) (not (contains? handlers :help))
+                (leaf-command-help handlers (name (second path))))
+           (leaf-command-help handlers (name (second path)))
 
            ;; Normal dispatch via n-depth resolve-handler
            :else
@@ -506,10 +696,13 @@
                             (subdomain-help-handler handlers path-used))
                  listing  (when (and (not sub-help) (seq path-used)
                                      (or (and (not handler) tree) help?))
-                            (subtree-listing-help handlers path-used))]
+                            (subtree-listing-help handlers path-used))
+                 cmd-help (when (and help? handler (= 1 (count path-used)))
+                            (leaf-command-help handlers (name (first path-used))))]
              (cond
                sub-help (run sub-help params)
                listing  (with-degraded-notice listing)
+               cmd-help cmd-help
                handler  (run handler params)
                :else
                (let [qualified (auto-qualified-command (str/trim cmd-str) handlers)
@@ -623,6 +816,15 @@
 (m/=> format-help [:=> [:cat HandlerTree] :string])
 
 (m/=> parse-command [:=> [:cat [:maybe :string]] [:maybe [:vector :keyword]]])
+
+(m/=> param-line [:=> [:cat [:or :string :keyword] :map :boolean] :string])
+
+(m/=> example-call [:=> [:cat [:maybe :string] :string CommandDoc] :string])
+
+(m/=> format-command-help [:=> [:cat [:maybe :string] :string CommandDoc] :string])
+
+(m/=> format-documented-help
+      [:=> [:cat HandlerTree [:map-of :string CommandDoc] [:maybe :string]] :string])
 
 (m/=> resolve-handler [:=> [:cat HandlerTree [:sequential :any]] Resolution])
 
