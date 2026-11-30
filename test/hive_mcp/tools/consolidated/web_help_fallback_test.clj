@@ -189,15 +189,34 @@
             (is (:isError r))
             (is (str/includes? t "failed on every backend"))
             (is (str/includes? t "egress mullvad (web/search-empty-backend"))
-            (is (str/includes? t ":web-search/done"))
+            (is (str/includes? t "No core web search backend on this host")
+                "the dead :web-search/done delegate is named as what it is")
+            (is (not (str/includes? t ":web-search/done")))
             (is (str/includes? t "web scrape url=<url>") "says what to do instead")))))))
 
 (deftest no-core-delegate-is-also-reported
   (with-contributions (addon-search empty-backend)
     (fn []
       (let [t (text (web! {:command "search" :query "clojure"}))]
-        (is (str/includes? t "web_search tool not available"))
+        (is (str/includes? t "No core web search backend on this host"))
         (is (str/includes? t "web/search-empty-backend"))))))
+
+(deftest without-any-search-backend-the-core-answers-one-actionable-error
+  (doseq [[label answer] [["NullWebSearcher" (fn [_] {:isError true :content [{:type "text" :text "No web search backend configured. Install a provider downstream and call basic-tools-mcp.web.api/set-default-searcher!."}]})]
+                          ["missing done handler" (fn [_] (throw (ex-info "No handler registered for event: :web-search/done" {})))]]]
+    (stub-tool "web_search" answer
+      (fn []
+        (let [r (web! {:command "search" :query "q"})
+              t (text r)]
+          (is (:isError r) label)
+          (is (str/includes? t "No core web search backend on this host") label)
+          (is (str/includes? t "hive-ingestor-firecrawl") label)
+          (is (str/includes? t "web fetch url=<url>") label)))))
+  (testing "with no web_search tool at all"
+    (is (str/includes? (text (web! {:command "search" :query "q"}))
+                       "No core web search backend on this host")))
+  (testing "help says so"
+    (is (str/includes? (text (web! {:command "search help"})) "the core has no search backend of its own"))))
 
 (deftest addon-success-and-input-errors-pass-through-untouched
   (let [calls (atom 0)]
