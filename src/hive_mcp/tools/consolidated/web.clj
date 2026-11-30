@@ -37,7 +37,61 @@
 ;; Canonical Handlers (core — addons can override via contribute-commands!)
 ;; =============================================================================
 
+(def command-specs
+  "The core `web` commands as data: purpose, params (JSON schema) and the
+   params a call needs. The ONE source of both the advertised inputSchema
+   (`composite/specs->input-schema`) and `web help`
+   (`composite/command-docs`). Params mirror what the standalone tools
+   delegated to read (basic-tools-mcp web_fetch / web_search)."
+  {"fetch"  {:summary  "Retrieve the contents of a URL (direct HTTP from the host, HTML stripped to text by default)."
+             :params   {"url"        {:type "string" :description "Absolute http(s) URL to retrieve"}
+                        "timeout_ms" {:type "integer" :minimum 1 :default 30000
+                                      :description "Read timeout in ms"}
+                        "as_text"    {:type "boolean" :default true
+                                      :description "Strip HTML to plain text; false returns the raw body"}
+                        "prompt"     {:type "string"
+                                      :description "Optional extraction prompt (the basic-tools fetcher ignores it)"}}
+             :required ["url"]}
+   "search" {:summary  "Run a web search query through the host's configured search backend."
+             :params   {"query"           {:type "string" :minLength 1 :description "Search query"}
+                        "max_results"     {:type "integer" :minimum 1 :default 10
+                                           :description "Max results to return"}
+                        "allowed_domains" {:type "array" :items {:type "string"}
+                                           :description "Restrict results to these hosts"}
+                        "blocked_domains" {:type "array" :items {:type "string"}
+                                           :description "Exclude these hosts"}}
+             :required ["query"]}})
+
+(def addon-backend-failure
+  "Error texts that say an addon's search BACKEND could not answer, as opposed
+   to a refused input: the categories hive-ingestor-firecrawl names
+   (:web/search-empty-backend, :web/search-failed,
+   :web/search-unrecognized-response), an exhausted egress, an uninitialized
+   addon, and its fixed generic request failure. An input error (bad query,
+   unexpected param) is not matched: the core backend would refuse it too."
+  #"(?i)web/search-(empty-backend|failed|unrecognized-response)|no egress route|request failed|not initialized|backend.{0,40}unavailable")
+
+(defn addon-search-failed?
+  "True when RESULT, an addon's `web search` answer, is an error whose text
+   names a backend failure (`addon-backend-failure`)."
+  [result]
+  (boolean (and (map? result) (:isError result)
+                (re-find addon-backend-failure (composite/response-text result)))))
+
+(def search-fallback
+  "How `web search` falls back when an addon answers it and its backend
+   fails: the core delegate (standalone web_search) is asked, and the answer
+   says which backend failed and which served."
+  {:addon-failed? addon-search-failed?
+   :backend       "addon search backend"
+   :core-backend  "core web_search backend (basic-tools-mcp IWebSearcher)"
+   :next-steps    (str "read a page you already know with `web scrape url=<url>` (Firecrawl egress) "
+                       "or `web fetch url=<url>` (direct), list a site's pages with `web map url=<site>`, "
+                       "or retry the search later / narrow it with allowed_domains.")})
+
 (def canonical-handlers
+  ^{::composite/command-specs #'command-specs
+    ::composite/fallback      {:search #'search-fallback}}
   {:fetch  (delegate-to-standalone "web_fetch")
    :search (delegate-to-standalone "web_search")})
 
@@ -57,20 +111,8 @@
 (def tool-def
   {:name         "web"
    :consolidated true
-   :description  "Web operations: fetch (retrieve the contents of a URL), search (run a web search query). Use command='help' to list all."
-   :inputSchema  {:type       "object"
-                  :properties {"command"     {:type "string"
-                                              :enum ["fetch" "search" "help"]
-                                              :description "Web operation to perform"}
-                               "url"         {:type "string"
-                                              :description "[fetch] URL to retrieve"}
-                               "query"       {:type "string"
-                                              :description "[search] Search query"}
-                               "prompt"      {:type "string"
-                                              :description "[fetch] Optional extraction prompt"}
-                               "max_results" {:type "integer"
-                                              :description "[search] Max results to return"}}
-                  :required   ["command"]}
+   :description  "Web operations: fetch (retrieve the contents of a URL), search (run a web search query). `web help` lists every command with its params, bounds, defaults and an example; `web help <command>` (or `<command> help`) shows one."
+   :inputSchema  (composite/specs->input-schema command-specs)
    :handler      #'handle-web})
 
 (def tools [tool-def])
