@@ -52,7 +52,9 @@
                         "prompt"     {:type "string"
                                       :description "Optional extraction prompt (the basic-tools fetcher ignores it)"}}
              :required ["url"]}
-   "search" {:summary  "Run a web search query through the host's configured search backend."
+   "search" {:summary  (str "Run a web search query. An addon that contributes `search` (hive-ingestor-firecrawl) answers it; "
+                            "the core has no search backend of its own (basic-tools-mcp NullWebSearcher), so without "
+                            "that addon it answers one error naming what to use instead.")
              :params   {"query"           {:type "string" :minLength 1 :description "Search query"}
                         "max_results"     {:type "integer" :minimum 1 :default 10
                                            :description "Max results to return"}
@@ -91,11 +93,35 @@
                        "or `web fetch url=<url>` (direct), list a site's pages with `web map url=<site>`, "
                        "or retry the search later / narrow it with allowed_domains.")})
 
+(def ^:private no-core-backend
+  "What the core delegate answers when the host has no search backend: the
+   standalone tool is absent, basic-tools-mcp's NullWebSearcher refuses
+   (:web/no-searcher), or its emitter has no :web-search/done handler."
+  #"(?i)web_search tool not available|no web search backend configured|web/no-searcher|no handler registered for event: :web-search")
+
+(def ^:private no-core-backend-message
+  (str "No core web search backend on this host: basic-tools-mcp's default searcher is "
+       "NullWebSearcher and nothing installs a real one. `web search` is answered by an addon "
+       "that contributes it (hive-ingestor-firecrawl). Mount that addon, or read a known page "
+       "with `web fetch url=<url>` (or `web scrape url=<url>` when the addon is mounted)."))
+
+(defn- core-search
+  "The core `web search`: the standalone web_search delegate, its dead-backend
+   answers (`no-core-backend`), thrown or returned, replaced by ONE actionable
+   error. A host that installs a real searcher is answered by it unchanged."
+  [params]
+  (let [result (try ((delegate-to-standalone "web_search") params)
+                    (catch Exception e (mcp-error (str "web_search threw: " (ex-message e)))))]
+    (if (and (composite/response-error? result)
+             (re-find no-core-backend (composite/response-text result)))
+      (mcp-error no-core-backend-message)
+      result)))
+
 (def canonical-handlers
   ^{::composite/command-specs #'command-specs
     ::composite/fallback      {:search #'search-fallback}}
   {:fetch  (delegate-to-standalone "web_fetch")
-   :search (delegate-to-standalone "web_search")})
+   :search #'core-search})
 
 (def handlers canonical-handlers)
 

@@ -116,6 +116,45 @@
   (is (= "      n (integer|string)"
          (cli/param-line "n" {:anyOf [{:type "integer"} {:type "string"}]} false))))
 
+(deftest param-line-states-array-item-enum-and-bounds
+  (is (= (str "      categories (array of string; max items 10; item max length 253; "
+              "items one of github, pdf): Narrow")
+         (cli/param-line "categories" {:type "array" :maxItems 10
+                                       :items {:type "string" :maxLength 253 :enum ["github" "pdf"]}
+                                       :description "Narrow"} false)))
+  (is (= "      d (array of string)"
+         (cli/param-line "d" {:type "array" :items {:type "string"}} false))
+      "items with no bound and no enum add nothing"))
+
+(def ^:private constrained-search
+  {"search" {:handler (fn [_] {:type "text" :text "ok"})
+             :description "Search with constraints."
+             :params {"query" {:type "string" :description "Search query"}
+                      "max_results" {:type "integer" :minimum 1 :maximum 10}
+                      "scrape_results" {:type "boolean" :default false}
+                      "allowed_domains" {:type "array" :items {:type "string"}}
+                      "blocked_domains" {:type "array" :items {:type "string"}}}
+             :required ["query"]
+             :exclusive [["allowed_domains" "blocked_domains"]]
+             :conditional [{:param "max_results" :when {"scrape_results" true} :maximum 3
+                            :note "each hit is a page scrape"}]
+             :examples ["web {\"command\": \"search\", \"query\": \"malli\"}"
+                        "web {\"command\": \"search\", \"query\": \"malli\", \"scrape_results\": true, \"max_results\": 3}"]}})
+
+(deftest a-contribution-states-exclusion-conditional-bounds-and-examples
+  (with-contributions constrained-search
+    (fn []
+      (doseq [t [(text (web! {:command "help"})) (text (web! {:command "search help"}))]]
+        (is (str/includes? t "      not together: allowed_domains, blocked_domains"))
+        (is (str/includes? t "      max_results: max 3 when scrape_results=true (each hit is a page scrape)"))
+        (is (str/includes? t "e.g. web {\"command\": \"search\", \"query\": \"malli\"}"))
+        (is (str/includes? t "\"scrape_results\": true, \"max_results\": 3}"))
+        (is (not (str/includes? t "\"query\":\"<query>\"")) "examples replace the synthesized call")))))
+
+(deftest a-doc-without-constraints-renders-as-before
+  (is (= (str "  - c: C\n      q (string)\n      e.g. t {\"command\":\"c\",\"q\":\"<q>\"}")
+         (cli/format-command-help "t" "c" {:summary "C" :params {"q" {:type "string"}}}))))
+
 ;; =============================================================================
 ;; Fallback
 ;; =============================================================================
@@ -150,15 +189,34 @@
             (is (:isError r))
             (is (str/includes? t "failed on every backend"))
             (is (str/includes? t "egress mullvad (web/search-empty-backend"))
-            (is (str/includes? t ":web-search/done"))
+            (is (str/includes? t "No core web search backend on this host")
+                "the dead :web-search/done delegate is named as what it is")
+            (is (not (str/includes? t ":web-search/done")))
             (is (str/includes? t "web scrape url=<url>") "says what to do instead")))))))
 
 (deftest no-core-delegate-is-also-reported
   (with-contributions (addon-search empty-backend)
     (fn []
       (let [t (text (web! {:command "search" :query "clojure"}))]
-        (is (str/includes? t "web_search tool not available"))
+        (is (str/includes? t "No core web search backend on this host"))
         (is (str/includes? t "web/search-empty-backend"))))))
+
+(deftest without-any-search-backend-the-core-answers-one-actionable-error
+  (doseq [[label answer] [["NullWebSearcher" (fn [_] {:isError true :content [{:type "text" :text "No web search backend configured. Install a provider downstream and call basic-tools-mcp.web.api/set-default-searcher!."}]})]
+                          ["missing done handler" (fn [_] (throw (ex-info "No handler registered for event: :web-search/done" {})))]]]
+    (stub-tool "web_search" answer
+      (fn []
+        (let [r (web! {:command "search" :query "q"})
+              t (text r)]
+          (is (:isError r) label)
+          (is (str/includes? t "No core web search backend on this host") label)
+          (is (str/includes? t "hive-ingestor-firecrawl") label)
+          (is (str/includes? t "web fetch url=<url>") label)))))
+  (testing "with no web_search tool at all"
+    (is (str/includes? (text (web! {:command "search" :query "q"}))
+                       "No core web search backend on this host")))
+  (testing "help says so"
+    (is (str/includes? (text (web! {:command "search help"})) "the core has no search backend of its own"))))
 
 (deftest addon-success-and-input-errors-pass-through-untouched
   (let [calls (atom 0)]

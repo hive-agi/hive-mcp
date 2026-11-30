@@ -82,18 +82,38 @@
 ;; bare `format-help` listing, exactly as before.
 ;; =============================================================================
 
+(def ConditionalBound
+  "A bound on :param that holds only while every param of :when has the
+   given value: any JSON-schema bound key (:minimum, :maximum, :maxLength,
+   :maxItems, ...) or :enum, plus an optional :note."
+  [:map
+   [:param :string]
+   [:when [:map-of :string :any]]
+   [:note {:optional true} [:maybe :string]]])
+
 (def CommandDoc
   "What help knows about one command. :params are JSON-schema properties
    (name -> spec), :required the param names a call needs, :example a literal
    call that replaces the synthesized one, :source who answers it (\"core\" or
    an addon id), :replaces the source it overrides, :leaf? true when
    `<command> help` is answered here rather than routed to the command (an
-   opaque subdomain answers its own help)."
+   opaque subdomain answers its own help).
+
+   Constraints one param spec cannot state, as data:
+     :exclusive    groups of params a call must not send together,
+                   e.g. [[\"allowed_domains\" \"blocked_domains\"]]
+     :conditional  bounds that hold only while other params have a value,
+                   e.g. [{:param \"max_results\" :when {\"scrape_results\" true}
+                          :maximum 3}] (any JSON-schema bound key, or :enum)
+     :examples     more than one literal call; wins over :example."
   [:map
    [:summary {:optional true} [:maybe :string]]
    [:params {:optional true} [:maybe :map]]
    [:required {:optional true} [:maybe [:sequential :any]]]
    [:example {:optional true} [:maybe :string]]
+   [:examples {:optional true} [:maybe [:sequential :string]]]
+   [:exclusive {:optional true} [:maybe [:sequential [:sequential :string]]]]
+   [:conditional {:optional true} [:maybe [:sequential ConditionalBound]]]
    [:source {:optional true} :any]
    [:replaces {:optional true} :any]
    [:leaf? {:optional true} [:maybe :boolean]]])
@@ -134,18 +154,37 @@
 (defn- has-default? [spec]
   (or (contains? spec :default) (contains? spec "default")))
 
+(defn- bound-facts
+  "Every bound SPEC declares, each as `<label><value>` with PREFIX before it."
+  [spec prefix]
+  (for [[k label] bound-keys
+        :let [v (prop-get spec k)]
+        :when (some? v)]
+    (str prefix label v)))
+
+(defn- enum-fact [prefix enum]
+  (when (seq enum) [(str prefix "one of " (str/join ", " (map str enum)))]))
+
+(defn- item-facts
+  "The bounds and enum of an array SPEC's :items, as `item max length 253`
+   and `items one of a, b`; nothing when the items declare neither."
+  [spec]
+  (let [items (prop-get spec :items)]
+    (when (map? items)
+      (concat (bound-facts items "item ")
+              (enum-fact "items " (prop-get items :enum))))))
+
 (defn param-line
   "One help line for param PNAME with JSON-schema SPEC: its type, every bound
-   the spec declares (min/max, lengths, items, pattern), its enum, its
-   default, whether it is REQUIRED?, then its description."
+   the spec declares (min/max, lengths, items, pattern), the bounds and enum
+   of its array items, its enum, its default, whether it is REQUIRED?, then
+   its description."
   [pname spec required?]
   (let [enum  (prop-get spec :enum)
         facts (concat [(type-label spec)]
-                      (for [[k label] bound-keys
-                            :let [v (prop-get spec k)]
-                            :when (some? v)]
-                        (str label v))
-                      (when (seq enum) [(str "one of " (str/join ", " (map str enum)))])
+                      (bound-facts spec "")
+                      (item-facts spec)
+                      (enum-fact "" enum)
                       (when (has-default? spec) [(str "default " (pr-str (prop-get spec :default)))])
                       (when required? ["required"]))
         desc  (some-> (prop-get spec :description) str str/trim not-empty)]
@@ -192,9 +231,40 @@
               (when replaces (str "; replaces the " (source-label replaces) " " cmd))
               "]"))))
 
+(defn- when-clause
+  "`scrape_results=true` for a :when map, its params alphabetical."
+  [when-map]
+  (str/join ", " (for [[k v] (sort-by (comp name key) when-map)]
+                   (str (name k) "=" (if (string? v) v (json/write-str v))))))
+
+(defn- conditional-line
+  "One help line for a ConditionalBound: `max_results: max 3 when
+   scrape_results=true`, its note appended."
+  [{:keys [param note] :as bound}]
+  (let [facts (concat (bound-facts bound "") (enum-fact "" (:enum bound)))]
+    (str "      " param ": " (str/join "; " facts)
+         " when " (when-clause (:when bound))
+         (when-let [n (not-empty note)] (str " (" n ")")))))
+
+(defn- constraint-lines
+  "The help lines for DOC's :exclusive groups and :conditional bounds."
+  [{:keys [exclusive conditional]}]
+  (concat
+   (for [group exclusive :when (seq group)]
+     (str "      not together: " (str/join ", " group)))
+   (map conditional-line conditional)))
+
+(defn- example-lines
+  "`e.g.` lines: every one of DOC's :examples, else its one `example-call`."
+  [tool-name cmd {:keys [examples] :as doc}]
+  (for [e (or (seq (remove str/blank? examples)) [(example-call tool-name cmd doc)])]
+    (str "      e.g. " e)))
+
 (defn format-command-help
   "Help for ONE command CMD of TOOL-NAME from its DOC: the heading, a line per
-   param (`param-line`, required ones first) and an example call."
+   param (`param-line`, required ones first), a line per constraint the
+   params cannot state alone (:exclusive groups, :conditional bounds) and
+   its example calls (:examples, else one `example-call`)."
   [tool-name cmd {:keys [params required] :as doc}]
   (let [req   (set (map name required))
         order (sort-by (fn [[k _]] (if (contains? req (name k)) 0 1)) (seq params))]
@@ -203,7 +273,8 @@
                       (if (seq order)
                         (for [[k spec] order] (param-line k spec (contains? req (name k))))
                         ["      (no params)"])
-                      [(str "      e.g. " (example-call tool-name cmd doc))]))))
+                      (constraint-lines doc)
+                      (example-lines tool-name cmd doc)))))
 
 (defn format-documented-help
   "Root help for HANDLERS with per-command DOCS ({\"cmd\" CommandDoc}): every
