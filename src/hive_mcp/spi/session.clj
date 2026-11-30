@@ -105,6 +105,10 @@
   ^{:doc "Session ids seen since boot and not ended."}
   (atom #{}))
 
+(defonce ^:private last-seen*
+  ^{:doc "{session-id ms}: when each known session last made a request."}
+  (atom {}))
+
 (defonce ^:private observers*
   ^{:doc "{key {:start (fn [id]) :end (fn [id reason])}}"}
   (atom {}))
@@ -145,6 +149,8 @@
    every observer's :start (see `add-session-observer!`)."
   [agent-id]
   (note-start! agent-id)
+  (when (contains? @known-sessions* agent-id)
+    (swap! last-seen* assoc agent-id (System/currentTimeMillis)))
   (-record-session-start! (current) agent-id))
 
 (defn record-session-end!
@@ -154,8 +160,22 @@
   [id reason]
   (let [[old _] (swap-vals! known-sessions* disj id)]
     (when (contains? old id)
+      (swap! last-seen* dissoc id)
       (fire! :end id reason)
       true)))
+
+(defn idle-sessions
+  "The known sessions whose last request is at least `idle-ms` before
+   `now-ms`, as a set. A session is seen on every `record-session-start!`;
+   one known but never stamped (none in practice) counts as idle. There is
+   no disconnect event for one coordinator session, so an idle sweep
+   (hive-mcp.nats.session-mailbox) ends these through `record-session-end!`;
+   a session that calls again is a new start."
+  [now-ms idle-ms]
+  (let [seen @last-seen*]
+    (into #{}
+          (filter #(<= (or (get seen %) 0) (- now-ms idle-ms)))
+          @known-sessions*)))
 
 (defn end-all-sessions!
   "`record-session-end!` every known session: the host's :session-end hook
@@ -211,3 +231,13 @@
 ;; nil, not false, for an id that was not known
 (m/=> record-session-end! [:=> [:cat SessionId EndReason] [:maybe [:= true]]])
 (m/=> end-all-sessions! [:=> [:cat EndReason] [:int {:min 0}]])
+
+(def EpochMs
+  "A wall-clock instant in epoch milliseconds."
+  :int)
+
+(def IdleMs
+  "How long a session may go without a request before it counts as idle."
+  [:int {:min 0}])
+
+(m/=> idle-sessions [:=> [:cat EpochMs IdleMs] [:set SessionId]])

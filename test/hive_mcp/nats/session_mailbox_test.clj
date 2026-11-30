@@ -3,9 +3,12 @@
    The broker is a stub :consume port: an in-memory stream per inbox that
    hands its backlog to a new listener and every later send to the live one,
    the way the HIVE_INBOX durable does. No with-redefs."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [hive-mcp.channel.blocks :as blocks]
+            [hive-mcp.nats.inbox :as inbox-store]
+            [hive-mcp.tools.consolidated.inbox :as tool]
             [hive-mcp.nats.session-mailbox :as mb]
             [hive-mcp.spi.session :as session]
             [malli.instrument :as mi]))
@@ -193,6 +196,45 @@
   (session/record-session-start! caller)
   ((:send! *broker*) (mb/inbox-of-caller "coordinator:ef0b5cd5") "colon form")
   (is (str/includes? (inbox-block caller) "colon form")))
+
+(defn- send-answer
+  "`inbox send` through the handler, the bus stubbed: inbox/send! publishes
+   to the stub broker, so a bound target's listener stores the message."
+  [params]
+  (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                inbox-store/send! (fn [_ {:keys [to body]}]
+                                    (let [to (inbox-store/encode-inbox-id to)
+                                          s  ((:send! *broker*) to body)]
+                                      {:id (str "m-" s) :to to :subject (inbox-store/subject to)
+                                       :seq s :duplicate? false}))]
+    (let [r (tool/handle-send params)]
+      (is (not (:isError r)) (pr-str r))
+      (json/read-str (:text r) :key-fn keyword))))
+
+(deftest inbox-send-answers-what-the-sender-can-expect
+  (testing "stored-only: no listener for the target in this host"
+    (let [a (send-answer {:to "coordinator:ef0b5cd5" :body "hello" :from "me"})]
+      (is (= "stored-only" (:reach a)))
+      (is (= inbox (:to a)) "the colon spelling is encoded")
+      (is (str/includes? (:expect a) "until the target binds"))))
+  (testing "live: the target session is bound"
+    (session/record-session-start! caller)
+    (let [a (send-answer {:to inbox :body "next call" :from "me"})]
+      (is (= "live" (:reach a)))
+      (is (str/includes? (:expect a) "---INBOX---")))
+    (is (str/includes? (inbox-block caller) "next call")))
+  (testing "parked: a wait is woken now"
+    (let [parked (future (mb/park-for-caller! caller 5000))]
+      (loop [n 0] (when (and (< n 200) (not= :parked (mb/reach-of inbox)))
+                    (Thread/sleep 5) (recur (inc n))))
+      (let [a (send-answer {:to inbox :body "wake" :from "me"})]
+        (is (= "parked" (:reach a)))
+        (is (str/includes? (:expect a) "woken now")))
+      (is (true? (deref parked 2000 ::timeout)))))
+  (testing "the receipt rides along"
+    (let [a (send-answer {:to "coordinator-deadbeef" :message "alias" :from "me"})]
+      (is (= #{:id :to :subject :seq :duplicate? :reach :expect} (set (keys a))))
+      (is (false? (:duplicate? a))))))
 
 (deftest an-unknown-target-is-stored-only
   (is (= :stored-only (mb/reach-of "coordinator-deadbeef")))

@@ -13,9 +13,15 @@
      - a parked `ss wait` (hive-agent), woken by `park!` the moment mail lands
      - an explicit `inbox read`
 
-   Delivery guarantee: the broker keeps a message unacked until the listener
-   has stored it here (consume! acks after the handler returns), so mail sent
-   before the session existed, or while it was unbound, arrives on bind. From
+   Delivery guarantee: the broker keeps a message unacked until a READER has
+   taken it from here. The listener answers :hold (inbox-consumer), keeps the
+   message's broker ack handle beside it, and `take!` acks what it hands
+   over. Mail sent before the session existed, or while it was unbound,
+   arrives on bind; mail this host held undelivered when it died is
+   redelivered by the broker (after the durable's ack wait) to the listener
+   of the next host. The price: a held message is redelivered once per ack
+   wait while it waits (dropped here as a seq already seen, its handle
+   refreshed), and the inbox's ack-pending grows with its unread mail. From
    the mailbox to the model it is AT-MOST-ONCE per hand-off: `take!` marks a
    message delivered as it is put in a tool result. A result the client drops
    does not lose the mail silently: the last `delivered-cap` delivered
@@ -107,6 +113,7 @@
   [:map [:bound? :boolean] [:pending [:int {:min 0}]]
    [:delivered-kept [:int {:min 0}]] [:parked [:int {:min 0}]]
    [:bound-since {:optional true} :int]
+   [:held {:optional true} [:int {:min 0}]]
    [:listener {:optional true} :keyword]
    [:caller {:optional true} :string]])
 
@@ -227,7 +234,10 @@
 
 ;; {inbox-id {:inbox :caller :bound? :bound-since :listener :stop!
 ;;            :pending [Mail] :delivered [Mail+] :seen #{seq} :parked n
-;;            :monitor Object}}
+;;            :handles {seq {:ack! f :nak! f}} :monitor Object}}
+;; :handles holds the broker handles of every pending message the listener
+;; answered :hold for: `take!` acks one once it is handed over, `unbind!`
+;; naks every one still pending (the broker hands them to the next reader).
 (defonce ^:private mailboxes* (atom {}))
 
 (defn reset-all!
@@ -244,26 +254,46 @@
   (if (get m id)
     m
     (assoc m id {:inbox id :pending [] :delivered [] :seen #{} :parked 0
-                 :bound? false :monitor (Object.)})))
+                 :handles {} :bound? false :monitor (Object.)})))
 
 (defn- notify! [id]
   (when-let [mon (get-in @mailboxes* [id :monitor])]
     (locking mon (.notifyAll ^Object mon))))
 
+(defn- pending-seq? [box s]
+  (boolean (some #(= s (:seq %)) (:pending box))))
+
 (defn- offer!
-  "Listener handler body: store `mail` once (a broker redelivery of a seq
-   already seen is dropped) and wake any parked reader. Answers :ack."
+  "Listener handler body: store `mail` once and wake any parked reader.
+   Mail that carries its broker ack (`(:ack! (meta mail))`, set by
+   inbox-consumer) is held: its handle is kept for `take!` and the answer
+   is :hold, so the broker keeps it until a reader takes it. A redelivery
+   of a seq still pending refreshes the handle and is held again; one of a
+   seq already delivered is acked (its earlier ack was lost). Mail without
+   a handle is acked at once (:ack), as before."
   [id mail]
-  (swap! mailboxes*
-         (fn [m]
-           (let [m (ensure-box m id)]
-             (if (contains? (get-in m [id :seen]) (:seq mail))
-               m
-               (-> m
-                   (update-in [id :pending] conj mail)
-                   (update-in [id :seen] conj (:seq mail)))))))
-  (notify! id)
-  :ack)
+  (let [s     (:seq mail)
+        ack!  (:ack! (meta mail))
+        h     (when ack! {:ack! ack! :nak! (:nak! (meta mail))})
+        [old] (swap-vals! mailboxes*
+                          (fn [m]
+                            (let [m   (ensure-box m id)
+                                  box (get m id)]
+                              (cond
+                                (not (contains? (:seen box) s))
+                                (cond-> (-> m
+                                            (update-in [id :pending] conj (with-meta mail nil))
+                                            (update-in [id :seen] conj s))
+                                  h (assoc-in [id :handles s] h))
+
+                                (and h (pending-seq? box s))
+                                (assoc-in m [id :handles s] h)
+
+                                :else m))))
+        box   (get old id)
+        held? (and ack! (or (not (contains? (:seen box) s)) (pending-seq? box s)))]
+    (notify! id)
+    (if held? :hold :ack)))
 
 (defn bind!
   "Bind `caller` (a coordinator session id) to the listener of its own
@@ -297,17 +327,33 @@
 
 (m/=> bind! [:=> [:cat Caller] Binding])
 
+(defn- release-held
+  "Pure over one mailbox: drop the pending mail the broker still holds (it
+   has a handle), so the broker is its one keeper while nobody listens."
+  [box]
+  (let [held (set (keys (:handles box)))]
+    (-> box
+        (update :pending #(vec (remove (comp held :seq) %)))
+        (update :seen #(reduce disj % held))
+        (assoc :handles {}))))
+
 (defn unbind!
-  "Release `caller`'s listener (session end). Undelivered mail stays in the
-   mailbox and is handed over on the next bind. -> {:inbox id :released? bool}."
+  "Release `caller`'s listener (session end, idle sweep). Held mail (not yet
+   taken, still unacked at the broker) is nak'd back to the broker, so the
+   next reader (a rebind, or an `inbox read` of the durable) gets it once.
+   Mail without a broker handle stays here for the next bind.
+   -> {:inbox id :released? bool}."
   [caller]
   (if-let [id (inbox-of-caller caller)]
     (let [[old _] (swap-vals! mailboxes*
                               (fn [m] (if (get m id)
-                                        (update m id assoc :bound? false :stop! nil)
+                                        (update m id #(-> (release-held %)
+                                                          (assoc :bound? false :stop! nil)))
                                         m)))
           stop! (get-in old [id :stop!])]
       (when stop! (try (stop!) (catch Throwable _ nil)))
+      (doseq [{:keys [nak!]} (vals (get-in old [id :handles]))]
+        (when nak! (try (nak!) (catch Throwable _ nil))))
       (notify! id)
       {:inbox id :released? (boolean (get-in old [id :bound?]))})
     {:inbox nil :released? false}))
@@ -329,13 +375,21 @@
                 (if (empty? pending)
                   (do (vreset! out {:mail [] :remaining 0}) m)
                   (let [[taken rest] (if budget (fit-block pending budget) [(vec pending) []])
-                        marked (mapv #(assoc % :delivered-by reader :delivered-at now) taken)]
-                    (vreset! out {:mail taken :remaining (count rest)})
+                        marked (mapv #(assoc % :delivered-by reader :delivered-at now) taken)
+                        seqs   (map :seq taken)]
+                    (vreset! out {:mail taken :remaining (count rest)
+                                  :acks (keep #(get-in m [id :handles % :ack!]) seqs)})
                     (-> m
                         (assoc-in [id :pending] rest)
+                        (update-in [id :handles] #(apply dissoc % seqs))
                         (update-in [id :delivered]
                                    #(vec (take-last delivered-cap (into % marked))))))))))
-     @out)))
+     ;; ack after the swap: the message is handed over, the broker may drop
+     ;; it. A failed ack is redelivered later and acked by `offer!`.
+     (doseq [ack! (:acks @out)]
+       (try (ack!) (catch Throwable t
+                     (log/debug "[session-mailbox] ack failed for" id (.getMessage t)))))
+     (dissoc @out :acks))))
 
 (m/=> take! [:function
              [:=> [:cat InboxId Reader] Taken]
@@ -374,6 +428,7 @@
   (when-let [b (get @mailboxes* id)]
     (cond-> {:bound? (:bound? b) :pending (count (:pending b))
              :delivered-kept (count (:delivered b)) :parked (:parked b)}
+      (seq (:handles b)) (assoc :held (count (:handles b)))
       (:bound-since b) (assoc :bound-since (:bound-since b))
       (:listener b) (assoc :listener (:listener b))
       (:caller b) (assoc :caller (:caller b)))))
@@ -431,6 +486,61 @@
 (m/=> render-block [:=> [:cat blocks/BlockCtx] [:maybe :string]])
 
 ;; =============================================================================
+;; Idle sweep: the per-session end signal
+;; =============================================================================
+
+(def idle-ms
+  "A coordinator session with no request for this long is ended by the
+   sweep, which releases its listener. Its mail is not lost: held mail goes
+   back to the broker, and the session's next call binds it again."
+  (* 30 60 1000))
+
+(def sweep-every-ms
+  "How often the idle sweep runs."
+  60000)
+
+(defn sweep-idle!
+  "End (`hive-mcp.spi.session/record-session-end!`, reason :idle) every
+   coordinator session idle for `idle` ms at `now`, unless a reader is
+   parked on its inbox (a running `ss wait` is a live session). The :end
+   observer releases its listener. Answers the ids ended."
+  [now idle]
+  (into #{}
+        (filter (fn [sid]
+                  (when-let [id (inbox-of-caller sid)]
+                    (and (not (pos? (or (get-in @mailboxes* [id :parked]) 0)))
+                         (session/record-session-end! sid :idle)))))
+        (session/idle-sessions now idle)))
+
+(m/=> sweep-idle! [:=> [:cat session/EpochMs session/IdleMs] [:set session/SessionId]])
+
+(defonce ^:private sweeper* (atom nil))
+
+(defn- start-sweeper! []
+  (when-not @sweeper*
+    (let [ex (java.util.concurrent.Executors/newSingleThreadScheduledExecutor
+              (reify java.util.concurrent.ThreadFactory
+                (newThread [_ r]
+                  (doto (Thread. ^Runnable r "hive-session-mailbox-idle-sweep")
+                    (.setDaemon true)))))]
+      (.scheduleWithFixedDelay
+       ex
+       ^Runnable (fn []
+                   (try (let [ended (sweep-idle! (System/currentTimeMillis) idle-ms)]
+                          (when (seq ended)
+                            (log/info "[session-mailbox] idle sweep ended" ended)))
+                        (catch Throwable t
+                          (log/warn "[session-mailbox] idle sweep failed:" (.getMessage t)))))
+       (long sweep-every-ms) (long sweep-every-ms)
+       java.util.concurrent.TimeUnit/MILLISECONDS)
+      (reset! sweeper* ex))))
+
+(defn- stop-sweeper! []
+  (when-let [^java.util.concurrent.ExecutorService ex @sweeper*]
+    (.shutdownNow ex)
+    (reset! sweeper* nil)))
+
+;; =============================================================================
 ;; Install: the session-lifecycle hook
 ;; =============================================================================
 
@@ -440,11 +550,13 @@
   "Hook the mailbox onto the session lifecycle and the piggyback blocks.
    Idempotent. Every coordinator session the host already knows is bound
    now; every later one is bound on its first call (:start), and released on
-   `hive-mcp.spi.session/record-session-end!` (:end)."
+   `hive-mcp.spi.session/record-session-end!` (:end): at host shutdown, and
+   when the idle sweep (`sweep-idle!`, every `sweep-every-ms`) finds it idle."
   []
   (session/add-session-observer! observer-key {:start #(bind! %)
                                                :end   (fn [id _reason] (unbind! id))})
   (ext/register! :block/inbox #'render-block)
+  (start-sweeper!)
   (doseq [id (session/known-sessions)]
     (when (inbox-of-caller id) (bind! id)))
   {:installed? true})
@@ -455,6 +567,7 @@
   "Undo `install!` and release every listener. Returns nil."
   []
   (session/remove-session-observer! observer-key)
+  (stop-sweeper!)
   (reset-all!)
   nil)
 

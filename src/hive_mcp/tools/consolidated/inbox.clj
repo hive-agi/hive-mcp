@@ -161,13 +161,15 @@
       :else
       (with-conn "send"
         (fn [conn]
-          (let [receipt (inbox/send! conn (cond-> {:to to :body body
+          ;; reach is read BEFORE the publish: a fast listener would already
+          ;; have woken a parked wait, and the answer would say :live
+          (let [reach   (mailbox/reach-of (or (inbox/safe-encode-inbox-id to) to))
+                receipt (inbox/send! conn (cond-> {:to to :body body
                                                    :from (or (blank->nil from)
                                                              (resolve-inbox-id params (env-inbox))
                                                              (blank->nil (:_caller_id params)))}
                                             (map? meta) (assoc :meta meta)
-                                            (blank->nil (:msg_id params)) (assoc :id (:msg_id params))))
-                reach   (mailbox/reach-of (:to receipt))]
+                                            (blank->nil (:msg_id params)) (assoc :id (:msg_id params))))]
             (assoc receipt
                    :reach reach
                    :expect (case reach
