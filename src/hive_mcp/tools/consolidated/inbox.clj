@@ -15,7 +15,8 @@
             [hive-mcp.tools.core :refer [mcp-json mcp-error]]
             [malli.core :as m]
             [hive-mcp.nats.sense-republish :as sense-republish]
-            [hive-mcp.nats.sense-adapters :as sense-adapters]))
+            [hive-mcp.nats.sense-adapters :as sense-adapters]
+            [hive-mcp.nats.session-mailbox :as mailbox]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -136,6 +137,11 @@
                       (when caller (sense-republish/bind-inbox! caller id))
                       (sense-adapters/start!)
                       (cond-> (assoc armed
+                                     :session-binding
+                                     (if (and caller (= id (mailbox/inbox-of-caller caller)))
+                                       (mailbox/bind! caller)
+                                       {:bound? (boolean (:bound? (mailbox/status id)))
+                                        :note "push delivery binds a coordinator session to its own inbox on its first call"})
                                      :monitor (monitor-for id (channel-port))
                                      :how-to-receive
                                      (str "Push: start a Monitor with :monitor :command (one SSE"
@@ -155,20 +161,48 @@
       :else
       (with-conn "send"
         (fn [conn]
-          (inbox/send! conn (cond-> {:to to :body body
-                                     :from (or (blank->nil from)
-                                               (resolve-inbox-id params (env-inbox)))}
-                              (map? meta) (assoc :meta meta)
-                              (blank->nil (:msg_id params)) (assoc :id (:msg_id params)))))))))
+          (let [receipt (inbox/send! conn (cond-> {:to to :body body
+                                                   :from (or (blank->nil from)
+                                                             (resolve-inbox-id params (env-inbox))
+                                                             (blank->nil (:_caller_id params)))}
+                                            (map? meta) (assoc :meta meta)
+                                            (blank->nil (:msg_id params)) (assoc :id (:msg_id params))))
+                reach   (mailbox/reach-of (:to receipt))]
+            (assoc receipt
+                   :reach reach
+                   :expect (case reach
+                             :parked      "the target is parked in a wait: it is woken now and handed this message"
+                             :live        "the target session is bound: its next hive tool call carries this message in an ---INBOX--- block"
+                             :stored-only "no listener in this host: stored in HIVE_INBOX until the target binds (its next call) or reads it"))))))))
+
+(defn- truthy? [v]
+  (or (true? v) (and (string? v) (contains? #{"true" "yes" "1"} (str/lower-case (str/trim v))))))
 
 (defn handle-read
-  "Pull and ack up to `n` messages; `wait_ms` long-polls for the first one."
+  "Pull and ack up to `n` messages; `wait_ms` long-polls for the first one.
+   An inbox bound to a session listener (hive-mcp.nats.session-mailbox) is
+   read from that mailbox instead, so a message is handed over once across
+   `inbox read`, the ---INBOX--- piggyback and a woken `ss wait`;
+   `recent=true` also returns the last messages already delivered, each
+   flagged with the reader that took it."
   [params]
   (need-inbox "read" params
               (fn [id]
-                (with-conn "read"
-                  #(inbox/read! % id {:n (->int (or (:n params) (:limit params)))
-                                      :wait-ms (->int (or (:wait_ms params) (:wait-ms params)))})))))
+                (if (:bound? (mailbox/status id))
+                  (let [wait (->int (or (:wait_ms params) (:wait-ms params)))
+                        _    (when (and wait (pos? wait)) (mailbox/park! id (min 30000 wait)))
+                        got  (mailbox/take! id :read)]
+                    (mcp-json (cond-> {:inbox id :via "session-mailbox"
+                                       :messages (mapv mailbox/mail->wire (:mail got))
+                                       :pending (:remaining got)}
+                                (truthy? (:recent params))
+                                (assoc :recent (mapv #(assoc (mailbox/mail->wire %)
+                                                             "delivered-by" (some-> (:delivered-by %) name)
+                                                             "delivered-at" (:delivered-at %))
+                                                     (mailbox/recent id))))))
+                  (with-conn "read"
+                    #(inbox/read! % id {:n (->int (or (:n params) (:limit params)))
+                                        :wait-ms (->int (or (:wait_ms params) (:wait-ms params)))}))))))
 
 (defn handle-status
   "One inbox's cursor, or every armed inbox when none is named, with the
@@ -179,7 +213,9 @@
                                         :sense-republish (sense-republish/status))
                            (inbox/safe-encode-inbox-id id)
                            (assoc :reader (inbox-stream/stream-status
-                                           (inbox/safe-encode-inbox-id id)))))))
+                                           (inbox/safe-encode-inbox-id id)))
+                           (some-> (inbox/safe-encode-inbox-id id) mailbox/status)
+                           (assoc :binding (mailbox/status (inbox/safe-encode-inbox-id id)))))))
 
 (def ^:private Reply hive-mcp.tools.core/McpResponse)
 (m/=> handle-arm    [:=> [:cat [:maybe :map]] Reply])
@@ -204,6 +240,7 @@
                               "meta"    {:type "object" :description "[send] Extra metadata"}
                               "msg_id"  {:type "string" :description "[send] Idempotency id; a resend inside 2 min is stored once"}
                               "n"       {:type "integer" :description "[read] Max messages (default 10, max 256)"}
-                              "wait_ms" {:type "integer" :description "[read] Long-poll for the first message, ms (max 30000)"}}}})
+                              "wait_ms" {:type "integer" :description "[read] Long-poll for the first message, ms (max 30000)"}
+                              "recent"  {:type "boolean" :description "[read] Also return the last messages already delivered to your session (piggyback, ss wait or read), flagged with who took them"}}}})
 
 (def tools [tool-def])

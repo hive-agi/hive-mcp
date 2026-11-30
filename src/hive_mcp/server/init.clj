@@ -844,7 +844,12 @@
                      (let [connect!  (requiring-resolve 'hive-mcp.nats.bus/connect!)
                            once      (requiring-resolve 'hive-mcp.nats.bus/once-per-connection)
                            bridge!   (requiring-resolve 'hive-mcp.nats.bridge/start-subscriptions!)
-                           senses!   (requiring-resolve 'hive-mcp.nats.sense-adapters/start!)]
+                           senses!   (requiring-resolve 'hive-mcp.nats.sense-adapters/start!)
+                           mailbox!  (requiring-resolve 'hive-mcp.nats.session-mailbox/install!)]
+                       ;; push delivery: every coordinator session is bound to
+                       ;; its own inbox listener on its first call (spi.session
+                       ;; observer), and its mail rides ---INBOX--- / wakes ss wait
+                       (mailbox!)
                        ;; sense republish is idempotent, so every (re)connect
                        ;; also picks up a hive-agent that mounted late
                        (connect! nats-config
