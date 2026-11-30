@@ -186,10 +186,28 @@
 ;; be nil (no swarm) and the registry is the host's opaque hook registry
 (m/=> record-session-start! [:=> [:cat [:maybe :string]] :any])
 (m/=> register-session-hooks! [:=> [:cat :any] :any])
+
+(def SessionId
+  "A session id as the kernel tracks it: the caller id of the session's
+   requests (`coordinator:<s>`, a ling id, ...)."
+  :string)
+
+(def EndReason
+  "Why a session ended (`:disconnect`, `:jvm-shutdown`, \"session-end\")."
+  [:or :keyword :string])
+
+(def ObserverKey
+  "The key an observer is registered under; registering again replaces."
+  :keyword)
+
 (def SessionObserver
-  "What an observer registers: either phase may be absent."
+  "What an observer registers: either phase may be absent.
+   :start is called (f session-id), :end (g session-id reason)."
   [:map [:start {:optional true} ifn?] [:end {:optional true} ifn?]])
-(m/=> add-session-observer! [:=> [:cat :any SessionObserver] :any])
-(m/=> remove-session-observer! [:=> [:cat :any] :nil])
-(m/=> known-sessions [:=> [:cat] [:set :string]])
-(m/=> record-session-end! [:=> [:cat :any :any] [:maybe :boolean]])
+
+(m/=> add-session-observer! [:=> [:cat ObserverKey SessionObserver] ObserverKey])
+(m/=> remove-session-observer! [:=> [:cat ObserverKey] :nil])
+(m/=> known-sessions [:=> [:cat] [:set SessionId]])
+;; nil, not false, for an id that was not known
+(m/=> record-session-end! [:=> [:cat SessionId EndReason] [:maybe [:= true]]])
+(m/=> end-all-sessions! [:=> [:cat EndReason] [:int {:min 0}]])

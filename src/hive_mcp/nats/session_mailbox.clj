@@ -32,6 +32,7 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [hive-mcp.channel.audience :as audience]
+            [hive-mcp.channel.blocks :as blocks]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.nats.inbox :as inbox]
             [hive-mcp.spi.session :as session]
@@ -57,6 +58,63 @@
    the next tool call carries it), :stored-only (no listener in this host)."
   [:enum :parked :live :stored-only])
 
+(def Caller
+  "A caller id as the host passes it (`coordinator:<s>`, a ling id), or nil."
+  [:maybe :string])
+
+(def InboxId
+  "A HIVE_INBOX id (`coordinator-<s>`)."
+  :string)
+
+(def Reader
+  "Which reader took a message."
+  [:enum :piggyback :wait :read])
+
+(def DeliveredMail
+  "A message `take!` handed over, kept readable by `recent`."
+  (into Mail [[:delivered-by Reader] [:delivered-at :int]]))
+
+(def WireMail
+  "A message as the JSON a reader is handed (`mail->wire`)."
+  [:map ["seq" :int] ["id" [:maybe :string]] ["from" [:maybe :string]]
+   ["time" [:maybe :int]] ["body" :any] ["meta" {:optional true} :map]])
+
+(def CallerMail
+  "A wire message handed to a caller (`take-for-caller!`): it also names
+   its inbox and how to reply."
+  (into WireMail [["reply" :string] ["inbox" InboxId]]))
+
+(def Taken
+  "What one `take!` handed over and how many stay pending."
+  [:map [:mail [:vector Mail]] [:remaining [:int {:min 0}]]])
+
+(def Binding
+  "The answer of `bind!`: bound (and whether this call created the
+   listener), or not bound and why."
+  [:or
+   [:map [:bound? [:= true]] [:inbox InboxId] [:created? :boolean]]
+   [:map [:bound? [:= false]] [:inbox {:optional true} InboxId]
+    [:reason [:enum :not-a-coordinator-session :listener-failed]]
+    [:error {:optional true} [:maybe :string]]]])
+
+(def Release
+  "The answer of `unbind!`: the caller's inbox (nil for no inbox) and
+   whether a bound listener was released."
+  [:map [:inbox [:maybe InboxId]] [:released? :boolean]])
+
+(def Status
+  "The binding of one inbox as `status` reports it."
+  [:map [:bound? :boolean] [:pending [:int {:min 0}]]
+   [:delivered-kept [:int {:min 0}]] [:parked [:int {:min 0}]]
+   [:bound-since {:optional true} :int]
+   [:listener {:optional true} :keyword]
+   [:caller {:optional true} :string]])
+
+(def Ports
+  "The swappable effects: :consume (fn [inbox handler opts] -> stop-fn),
+   :now-ms (fn [] -> ms). Either may be absent (the default stays)."
+  [:map [:consume {:optional true} ifn?] [:now-ms {:optional true} ifn?]])
+
 (def delivered-cap
   "Delivered messages kept readable per inbox."
   50)
@@ -79,7 +137,7 @@
   (when-let [s (audience/coordinator-session caller)]
     (inbox/safe-encode-inbox-id (str "coordinator:" s))))
 
-(m/=> inbox-of-caller [:=> [:cat :any] [:maybe :string]])
+(m/=> inbox-of-caller [:=> [:cat :any] [:maybe InboxId]])
 
 (defn mail->wire
   "A message as the JSON a reader is handed."
@@ -87,7 +145,7 @@
   (cond-> {"seq" (:seq mail) "id" id "from" from "time" ts "body" body}
     (seq meta) (assoc "meta" meta)))
 
-(m/=> mail->wire [:=> [:cat Mail] [:map-of :string :any]])
+(m/=> mail->wire [:=> [:cat Mail] WireMail])
 
 (defn reply-hint
   "One line telling the reader how to answer `from`."
@@ -126,7 +184,7 @@
          ":\n"
          (str/join "\n" (map mail-text mails)))))
 
-(m/=> block-text [:=> [:cat :string [:sequential Mail] :int] [:maybe :string]])
+(m/=> block-text [:=> [:cat InboxId [:sequential Mail] :int] [:maybe :string]])
 
 (defn reach
   "Pure: what a sender to `inbox-id` can expect from `mailbox` (or nil)."
@@ -153,11 +211,15 @@
 
 (defn with-ports
   "Run (f) with `ports` merged over the defaults; restores them after. The
-   test seam: :consume (fn [inbox handler opts] -> stop-fn) and :now-ms."
+   test seam: :consume (fn [inbox handler opts] -> stop-fn) and :now-ms.
+   Answers what (f) answers."
   [ports f]
   (let [old @ports*]
     (reset! ports* (merge default-ports ports))
     (try (f) (finally (reset! ports* old)))))
+
+;; (f) is the caller's thunk; its answer is passed through untouched
+(m/=> with-ports [:=> [:cat Ports ifn?] :any])
 
 ;; =============================================================================
 ;; Boundary: state
@@ -175,6 +237,8 @@
     (when stop! (try (stop!) (catch Throwable _ nil))))
   (reset! mailboxes* {})
   nil)
+
+(m/=> reset-all! [:=> [:cat] :nil])
 
 (defn- ensure-box [m id]
   (if (get m id)
@@ -231,7 +295,7 @@
             {:bound? false :inbox id :reason :listener-failed :error (.getMessage t)}))))
     {:bound? false :reason :not-a-coordinator-session}))
 
-(m/=> bind! [:=> [:cat :any] :map])
+(m/=> bind! [:=> [:cat Caller] Binding])
 
 (defn unbind!
   "Release `caller`'s listener (session end). Undelivered mail stays in the
@@ -248,7 +312,7 @@
       {:inbox id :released? (boolean (get-in old [id :bound?]))})
     {:inbox nil :released? false}))
 
-(m/=> unbind! [:=> [:cat :any] :map])
+(m/=> unbind! [:=> [:cat Caller] Release])
 
 (defn take!
   "Hand over undelivered mail of inbox `id`, oldest first, marking it
@@ -274,9 +338,8 @@
      @out)))
 
 (m/=> take! [:function
-             [:=> [:cat :string :keyword] [:map [:mail [:vector Mail]] [:remaining :int]]]
-             [:=> [:cat :string :keyword [:maybe :int]]
-              [:map [:mail [:vector Mail]] [:remaining :int]]]])
+             [:=> [:cat InboxId Reader] Taken]
+             [:=> [:cat InboxId Reader [:maybe :int]] Taken]])
 
 (defn park!
   "Block up to `ms` until inbox `id` has undelivered mail (or is unbound).
@@ -295,12 +358,14 @@
             (finally (swap! mailboxes* update-in [id :parked] dec)))
           (boolean (pending?))))))
 
-(m/=> park! [:=> [:cat :string :int] :boolean])
+(m/=> park! [:=> [:cat InboxId :int] :boolean])
 
 (defn recent
   "The last delivered messages of inbox `id`, flagged with who took them."
   [id]
   (vec (get-in @mailboxes* [id :delivered])))
+
+(m/=> recent [:=> [:cat InboxId] [:vector DeliveredMail]])
 
 (defn status
   "The binding of inbox `id`: bound?, bound-since, listener kind, caller,
@@ -313,12 +378,14 @@
       (:listener b) (assoc :listener (:listener b))
       (:caller b) (assoc :caller (:caller b)))))
 
+(m/=> status [:=> [:cat InboxId] [:maybe Status]])
+
 (defn reach-of
   "`reach` of inbox `id` now."
   [id]
   (reach (get @mailboxes* id)))
 
-(m/=> reach-of [:=> [:cat :string] Reach])
+(m/=> reach-of [:=> [:cat InboxId] Reach])
 
 ;; =============================================================================
 ;; Caller-keyed helpers (the hive-agent `ss wait` mail port resolves these)
@@ -334,12 +401,18 @@
            (:mail (take! id reader)))
      [])))
 
+(m/=> take-for-caller! [:function
+                        [:=> [:cat Caller] [:vector CallerMail]]
+                        [:=> [:cat Caller Reader] [:vector CallerMail]]])
+
 (defn park-for-caller!
   "`park!` on `caller`'s inbox; false at once for a caller with none."
   [caller ms]
   (if-let [id (inbox-of-caller caller)]
     (park! id (long ms))
     false))
+
+(m/=> park-for-caller! [:=> [:cat Caller :int] :boolean])
 
 ;; =============================================================================
 ;; Piggyback block
@@ -353,6 +426,9 @@
     (when (seq (get-in @mailboxes* [id :pending]))
       (let [{:keys [mail remaining]} (take! id :piggyback block-budget)]
         (block-text id mail remaining)))))
+
+;; the ctx every block emitter is handed (only :caller-id is read)
+(m/=> render-block [:=> [:cat blocks/BlockCtx] [:maybe :string]])
 
 ;; =============================================================================
 ;; Install: the session-lifecycle hook
@@ -373,9 +449,13 @@
     (when (inbox-of-caller id) (bind! id)))
   {:installed? true})
 
+(m/=> install! [:=> [:cat] [:map [:installed? [:= true]]]])
+
 (defn uninstall!
   "Undo `install!` and release every listener. Returns nil."
   []
   (session/remove-session-observer! observer-key)
   (reset-all!)
   nil)
+
+(m/=> uninstall! [:=> [:cat] :nil])

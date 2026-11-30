@@ -7,7 +7,8 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [hive-mcp.channel.blocks :as blocks]
             [hive-mcp.nats.session-mailbox :as mb]
-            [hive-mcp.spi.session :as session]))
+            [hive-mcp.spi.session :as session]
+            [malli.instrument :as mi]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -50,9 +51,14 @@
 
 (def ^:dynamic *broker* nil)
 
+(def ^:private contracted
+  "Every fn this suite drives runs under its m/=> contract."
+  [(mi/-filter-ns 'hive-mcp.nats.session-mailbox 'hive-mcp.spi.session)])
+
 (use-fixtures :each
   (fn [t]
     (let [b (stub-broker)]
+      (mi/instrument! {:filters contracted})
       (session/install! session/noop)
       (try
         (mb/with-ports {:consume (:consume b) :now-ms (constantly 42)}
@@ -62,7 +68,8 @@
         (finally
           (doseq [id (session/known-sessions)] (session/record-session-end! id :test))
           (mb/uninstall!)
-          (session/uninstall!))))))
+          (session/uninstall!)
+          (mi/unstrument! {:filters contracted}))))))
 
 (def caller "coordinator:ef0b5cd5")
 (def inbox  "coordinator-ef0b5cd5")
