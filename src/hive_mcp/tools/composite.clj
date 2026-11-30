@@ -432,6 +432,9 @@
                          (nil? (contributed-verbs tool-name cmd)))}
     (:required spec) (assoc :required (:required spec))
     (:example spec)  (assoc :example (:example spec))
+    (seq (:examples spec))    (assoc :examples (vec (:examples spec)))
+    (seq (:exclusive spec))   (assoc :exclusive (mapv vec (:exclusive spec)))
+    (seq (:conditional spec)) (assoc :conditional (vec (:conditional spec)))
     core-doc         (assoc :replaces "core"
                             :required (or (:required spec) (:required core-doc)))))
 
@@ -951,7 +954,10 @@
    [:map
     [:summary {:optional true} [:maybe :string]]
     [:params {:optional true} [:maybe [:map-of :string [:map-of :keyword :any]]]]
-    [:required {:optional true} [:maybe [:sequential :string]]]]])
+    [:required {:optional true} [:maybe [:sequential :string]]]
+    [:examples {:optional true} [:maybe [:sequential :string]]]
+    [:exclusive {:optional true} [:maybe [:sequential [:sequential :string]]]]
+    [:conditional {:optional true} [:maybe [:sequential cli/ConditionalBound]]]]])
 
 (def FallbackPolicy
   "How an addon command falls back to the core handler (`fallback-answer`)."

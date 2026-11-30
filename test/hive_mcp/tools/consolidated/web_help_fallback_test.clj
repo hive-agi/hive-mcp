@@ -116,6 +116,45 @@
   (is (= "      n (integer|string)"
          (cli/param-line "n" {:anyOf [{:type "integer"} {:type "string"}]} false))))
 
+(deftest param-line-states-array-item-enum-and-bounds
+  (is (= (str "      categories (array of string; max items 10; item max length 253; "
+              "items one of github, pdf): Narrow")
+         (cli/param-line "categories" {:type "array" :maxItems 10
+                                       :items {:type "string" :maxLength 253 :enum ["github" "pdf"]}
+                                       :description "Narrow"} false)))
+  (is (= "      d (array of string)"
+         (cli/param-line "d" {:type "array" :items {:type "string"}} false))
+      "items with no bound and no enum add nothing"))
+
+(def ^:private constrained-search
+  {"search" {:handler (fn [_] {:type "text" :text "ok"})
+             :description "Search with constraints."
+             :params {"query" {:type "string" :description "Search query"}
+                      "max_results" {:type "integer" :minimum 1 :maximum 10}
+                      "scrape_results" {:type "boolean" :default false}
+                      "allowed_domains" {:type "array" :items {:type "string"}}
+                      "blocked_domains" {:type "array" :items {:type "string"}}}
+             :required ["query"]
+             :exclusive [["allowed_domains" "blocked_domains"]]
+             :conditional [{:param "max_results" :when {"scrape_results" true} :maximum 3
+                            :note "each hit is a page scrape"}]
+             :examples ["web {\"command\": \"search\", \"query\": \"malli\"}"
+                        "web {\"command\": \"search\", \"query\": \"malli\", \"scrape_results\": true, \"max_results\": 3}"]}})
+
+(deftest a-contribution-states-exclusion-conditional-bounds-and-examples
+  (with-contributions constrained-search
+    (fn []
+      (doseq [t [(text (web! {:command "help"})) (text (web! {:command "search help"}))]]
+        (is (str/includes? t "      not together: allowed_domains, blocked_domains"))
+        (is (str/includes? t "      max_results: max 3 when scrape_results=true (each hit is a page scrape)"))
+        (is (str/includes? t "e.g. web {\"command\": \"search\", \"query\": \"malli\"}"))
+        (is (str/includes? t "\"scrape_results\": true, \"max_results\": 3}"))
+        (is (not (str/includes? t "\"query\":\"<query>\"")) "examples replace the synthesized call")))))
+
+(deftest a-doc-without-constraints-renders-as-before
+  (is (= (str "  - c: C\n      q (string)\n      e.g. t {\"command\":\"c\",\"q\":\"<q>\"}")
+         (cli/format-command-help "t" "c" {:summary "C" :params {"q" {:type "string"}}}))))
+
 ;; =============================================================================
 ;; Fallback
 ;; =============================================================================
