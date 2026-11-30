@@ -1,6 +1,7 @@
 (ns hive-mcp.tools.consolidated.migration
   "Consolidated Migration CLI tool."
-  (:require [hive-mcp.tools.cli :refer [make-cli-handler]]
+  (:require [hive-mcp.tools.cli :as cli :refer [make-cli-handler]]
+            [hive-mcp.tools.composite :as composite]
             [hive-mcp.tools.migration :as migration-handlers]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -24,9 +25,65 @@
           params
           keyword-params))
 
+(def ^:private p
+  "The `migration` params as the advertised schema declares them."
+  {"scope"               {:type "string" :enum ["kg" "memory" "full"] :default "kg"
+                          :description "What to back up or export"}
+   "dir"                 {:type "string" :default "data/backups" :description "Backup directory"}
+   "adapter"             {:type "string" :enum ["edn" "json"] :default "edn"
+                          :description "Export/import format"}
+   "path"                {:type "string" :description "Backup or export file path"}
+   "latest"              {:type "string" :enum ["kg" "memory"]
+                          :description "Restore the newest backup of this scope"}
+   "dry-run"             {:type "boolean" :default false :description "Preview without applying"}
+   "target"              {:type "string" :enum ["datascript" "datalevin" "datahike"]
+                          :description "Backend to switch or sync to"}
+   "db-path"             {:type "string" :description "Database path for a persistent backend"}
+   "backup"              {:type "boolean" :default true :description "Back up before switching"}
+   "backend"             {:type "string" :description "Only backups of this backend"}
+   "limit"               {:type "integer" :default 20 :description "Most backups to list"}
+   "directory"           {:type "string" :description "Working directory the project-id is derived from"}
+   "project-id"          {:type "string" :description "Explicit project-id scope"}
+   "force-cross-project" {:type "boolean" :default false
+                          :description "Allow restoring a backup taken in another project"}})
+
+(def command-specs
+  "The `migration` commands as data, the source of `migration help`
+   (`composite/command-docs`). The advertised inputSchema stays the
+   hand-written one below."
+  {"status"   {:summary "Show the active KG/memory backend and its counts."}
+   "backup"   {:summary "Write a timestamped snapshot."
+               :params  (select-keys p ["scope" "dir" "adapter" "directory" "project-id"])}
+   "restore"  {:summary  "Restore a backup, from a path or the newest of a scope."
+               :params   (select-keys p ["path" "latest" "adapter" "dry-run" "directory" "project-id" "force-cross-project"])
+               :exclusive [["path" "latest"]]
+               :examples ["migration {\"command\": \"restore\", \"latest\": \"kg\", \"dry-run\": true}"
+                          "migration {\"command\": \"restore\", \"path\": \"data/backups/kg-2026-11-30.edn\"}"]}
+   "list"     {:summary "List the available backups."
+               :params  (select-keys p ["dir" "scope" "backend" "limit" "directory" "project-id"])}
+   "switch"   {:summary  "Change the KG backend, backing up first by default."
+               :params   (select-keys p ["target" "db-path" "backup" "dry-run"])
+               :required ["target"]}
+   "sync"     {:summary  "Mirror the KG to a secondary backend."
+               :params   (select-keys p ["target"])
+               :required ["target"]}
+   "export"   {:summary "Export to a file through an adapter."
+               :params  (select-keys p ["path" "adapter" "scope"])}
+   "import"   {:summary  "Import a file through an adapter."
+               :params   (select-keys p ["path" "adapter" "dry-run"])
+               :required ["path"]}
+   "validate" {:summary  "Check a backup file's integrity."
+               :params   (select-keys p ["path"])
+               :required ["path"]}
+   "adapters" {:summary "List the export/import adapters."}})
+
 (def handlers
   "The `migration` verbs, stored as VARS so a reload of
-   `hive-mcp.tools.migration` reaches this table (20260817195749-0d407e9c)."
+   `hive-mcp.tools.migration` reaches this table (20260817195749-0d407e9c).
+   Opted into documented help through ::composite/command-specs."
+  ^{::composite/command-specs #'command-specs
+    ::cli/tool-name           "migration"
+    ::cli/command-docs        #(composite/command-docs "migration" handlers)}
   {:status   #'migration-handlers/cmd-status
    :backup   #'migration-handlers/cmd-backup
    :restore  #'migration-handlers/cmd-restore
