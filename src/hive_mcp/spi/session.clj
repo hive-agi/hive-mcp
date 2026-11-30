@@ -18,8 +18,10 @@
 
    With no memory domain both calls are no-ops: sessions are still served, and
    nothing is crystallized because there is nowhere to crystallize into."
-  (:require [hive-mcp.extensions.soft :as soft]
-            [malli.core :as m]))
+  (:require [clojure.string :as str]
+            [hive-mcp.extensions.soft :as soft]
+            [malli.core :as m]
+            [taoensso.timbre :as log]))
 
 (defprotocol ISessionLifecycle
   (-record-session-start! [this agent-id]
@@ -88,10 +90,79 @@
   []
   (or @installed host-adapter))
 
+;; -- Session observers ---------------------------------------------------------
+;;
+;; KNOWING a session started is the kernel's business (see the ns doc), so the
+;; kernel also tells whoever asked: an observer registers {:start f :end g}
+;; under a key and hears (f session-id) the FIRST time a session id is seen
+;; (the first request it makes), and (g session-id reason) when the session is
+;; ended through `record-session-end!`. An ended id that calls again is a new
+;; start, so a reconnect of the same session re-fires :start. Observers are
+;; called synchronously on the request thread: they must be cheap and they
+;; never throw into it (a throwing observer is logged and skipped).
+
+(defonce ^:private known-sessions*
+  ^{:doc "Session ids seen since boot and not ended."}
+  (atom #{}))
+
+(defonce ^:private observers*
+  ^{:doc "{key {:start (fn [id]) :end (fn [id reason])}}"}
+  (atom {}))
+
+(defn- fire! [phase id & args]
+  (doseq [[k obs] @observers*]
+    (when-let [f (get obs phase)]
+      (try (apply f id args)
+           (catch Throwable t
+             (log/warn "[spi.session] observer" k phase "threw:" (.getMessage t)))))))
+
+(defn add-session-observer!
+  "Register observer `obs` {:start (fn [id]) :end (fn [id reason])} under
+   `k` (same key replaces). Returns `k`."
+  [k obs]
+  (swap! observers* assoc k obs)
+  k)
+
+(defn remove-session-observer!
+  "Remove the observer under `k`. Idempotent. Returns nil."
+  [k]
+  (swap! observers* dissoc k)
+  nil)
+
+(defn known-sessions
+  "Session ids seen and not ended, as a set."
+  []
+  @known-sessions*)
+
+(defn- note-start! [id]
+  (when (and (string? id) (not (str/blank? id)) (not (contains? @known-sessions* id)))
+    (let [[old _] (swap-vals! known-sessions* conj id)]
+      (when-not (contains? old id)
+        (fire! :start id)))))
+
 (defn record-session-start!
-  "Note that AGENT-ID started a session."
+  "Note that AGENT-ID started a session. The first call for an id also fires
+   every observer's :start (see `add-session-observer!`)."
   [agent-id]
+  (note-start! agent-id)
   (-record-session-start! (current) agent-id))
+
+(defn record-session-end!
+  "Note that session `id` ended (`reason` a keyword or string): forget it and
+   fire every observer's :end. An id not known is a no-op. Returns true when
+   the session was known."
+  [id reason]
+  (let [[old _] (swap-vals! known-sessions* disj id)]
+    (when (contains? old id)
+      (fire! :end id reason)
+      true)))
+
+(defn end-all-sessions!
+  "`record-session-end!` every known session: the host's :session-end hook
+   (shutdown, integrant halt) calls it so no observer resource outlives the
+   host. Returns the count ended."
+  [reason]
+  (count (filter #(record-session-end! % reason) (known-sessions))))
 
 (defn register-session-hooks!
   "Install the session hooks into REGISTRY."
@@ -115,3 +186,10 @@
 ;; be nil (no swarm) and the registry is the host's opaque hook registry
 (m/=> record-session-start! [:=> [:cat [:maybe :string]] :any])
 (m/=> register-session-hooks! [:=> [:cat :any] :any])
+(def SessionObserver
+  "What an observer registers: either phase may be absent."
+  [:map [:start {:optional true} ifn?] [:end {:optional true} ifn?]])
+(m/=> add-session-observer! [:=> [:cat :any SessionObserver] :any])
+(m/=> remove-session-observer! [:=> [:cat :any] :nil])
+(m/=> known-sessions [:=> [:cat] [:set :string]])
+(m/=> record-session-end! [:=> [:cat :any :any] [:maybe :boolean]])
