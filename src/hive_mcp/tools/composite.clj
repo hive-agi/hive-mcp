@@ -384,22 +384,37 @@
    a `command` enum of every spec plus `help`, and every param once, its
    description tagged `[cmd, ...]` with the commands that take it. The one
    source `command-docs` documents the same commands from, so the schema and
-   `help` cannot drift apart."
-  [specs]
-  (let [owners (reduce-kv (fn [acc cmd {:keys [params]}]
-                            (reduce (fn [a p] (update a (name p) (fnil conj []) cmd)) acc (keys params)))
-                          {} (into (sorted-map) specs))
-        props  (reduce-kv (fn [acc _ {:keys [params]}]
-                            (reduce-kv (fn [a p spec] (if (contains? a (name p)) a (assoc a (name p) spec)))
-                                       acc params))
-                          {} (into (sorted-map) specs))]
-    {:type       "object"
-     :properties (into {"command" {:type "string"
-                                   :enum (conj (vec (sort (keys specs))) "help")}}
-                       (for [[p spec] props]
-                         [p (update spec :description
-                                    #(str "[" (str/join ", " (get owners p)) "] " %))]))
-     :required   ["command"]}))
+   `help` cannot drift apart.
+
+   OPTS:
+     :command-description  the `command` property's own description (every
+                           root property hive-mcp owns is described; default
+                           \"Operation to perform\").
+     :property-order       param names advertised first, in this order (a
+                           tool keeps the order it advertised before); the
+                           rest follow in spec order, commands alphabetical.
+   Properties are an insertion-ordered map with `command` first."
+  ([specs] (specs->input-schema specs nil))
+  ([specs {:keys [command-description property-order]}]
+   (let [sorted  (into (sorted-map) specs)
+         owners  (reduce-kv (fn [acc cmd {:keys [params]}]
+                              (reduce (fn [a p] (update a (name p) (fnil conj []) cmd)) acc (keys params)))
+                            {} sorted)
+         spec-of (fn [p] (some (fn [[_ {:keys [params]}]]
+                                 (or (get params p) (get params (keyword p))))
+                               sorted))
+         order   (distinct (concat (filter owners (map name property-order))
+                                   (for [[_ {:keys [params]}] sorted, p (keys params)] (name p))))]
+     {:type       "object"
+      :properties (apply array-map
+                         "command" {:type        "string"
+                                    :enum        (conj (vec (keys sorted)) "help")
+                                    :description (or command-description "Operation to perform")}
+                         (mapcat (fn [p]
+                                   [p (update (spec-of p) :description
+                                              #(str "[" (str/join ", " (get owners p)) "] " %))])
+                                 order))
+      :required   ["command"]})))
 
 (defn- contribution-doc
   "The CommandDoc (hive-mcp.tools.cli/CommandDoc) of addon contribution SPEC
@@ -541,7 +556,11 @@
     (-> (merge canonical addon-cmds)
         (wrap-addon-fallbacks canonical (acmds/get-commands tool-name))
         (with-contribution-meta tool-name (or addon-cmds {}))
-        (vary-meta assoc ::cli/command-docs #(command-docs tool-name canonical)))))
+        ;; Documented help is opt-in: only a core tree that declares its
+        ;; ::command-specs gets the ::cli/command-docs port. Every other tool
+        ;; keeps the bare `format-help` listing, contributions included.
+        (cond-> (contains? (meta canonical) ::command-specs)
+          (vary-meta assoc ::cli/command-docs #(command-docs tool-name canonical))))))
 
 (defn build-merged-handler
   "Build a handler fn that merges core handlers with addon contributions.
@@ -924,6 +943,49 @@
 (m/=> subdomain-handler [:=> [:cat :string core/ToolHandler] core/ToolHandler])
 
 (m/=> effective-handlers [:=> [:cat :string CanonicalHandlers] [:maybe :map]])
+
+(def CommandSpecs
+  "Core commands as data: {\"cmd\" {:summary s :params {\"p\" json-schema}
+   :required [\"p\"]}}, the source of `specs->input-schema` and `command-docs`."
+  [:map-of :string
+   [:map
+    [:summary {:optional true} [:maybe :string]]
+    [:params {:optional true} [:maybe [:map-of :string [:map-of :keyword :any]]]]
+    [:required {:optional true} [:maybe [:sequential :string]]]]])
+
+(def FallbackPolicy
+  "How an addon command falls back to the core handler (`fallback-answer`)."
+  [:map
+   [:addon-failed? [:fn {:gen/elements [(constantly true) (constantly false)]} ifn?]]
+   [:backend {:optional true} [:maybe :string]]
+   [:core-backend {:optional true} [:maybe :string]]
+   [:next-steps {:optional true} [:maybe :string]]])
+
+(def ToolResponse
+  "A handler answer as `response-text` / `response-error?` / `fallback-answer`
+   read it: usually an MCP response map, but any value is tolerated (a
+   non-map has no text and is no error)."
+  :any)
+
+(m/=> specs->input-schema
+      [:function
+       [:=> [:cat CommandSpecs] :map]
+       [:=> [:cat CommandSpecs [:maybe [:map
+                                        [:command-description {:optional true} [:maybe :string]]
+                                        [:property-order {:optional true} [:maybe [:sequential :string]]]]]]
+        :map]])
+
+(m/=> command-docs [:=> [:cat :string CanonicalHandlers] [:map-of :string cli/CommandDoc]])
+
+(m/=> response-text [:=> [:cat ToolResponse] :string])
+
+(m/=> response-error? [:=> [:cat ToolResponse] :boolean])
+
+(m/=> fallback-answer
+      [:=> [:cat :string ToolResponse
+            [:fn {:gen/elements [(constantly {:type "text" :text "core"})]} ifn?]
+            FallbackPolicy]
+       ToolResponse])
 
 (m/=> build-merged-handler
       [:function

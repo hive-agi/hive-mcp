@@ -94,7 +94,15 @@
     (is (every? #(contains? props %) (mapcat (comp keys :params val) web/command-specs)))
     (is (str/starts-with? (get-in props ["url" :description]) "[fetch] "))
     (is (str/starts-with? (get-in props ["query" :description]) "[search] "))
-    (is (= 10 (get-in props ["max_results" :default])))))
+    (is (= 10 (get-in props ["max_results" :default])))
+    (testing "the `command` property and the leading order are the ones web advertised before"
+      (is (= "Web operation to perform" (get-in props ["command" :description])))
+      (is (= ["command" "url" "query" "prompt" "max_results"] (take 5 (keys props)))))))
+
+(deftest a-tool-without-command-specs-keeps-the-bare-listing
+  (let [h (composite/build-merged-handler "web-help-fallback-test-bare" {:a (fn [_] nil)})]
+    (is (= "Available commands:\n  - a" (:text (h {:command "help"})))
+        "documented help is opt-in through ::command-specs")))
 
 (deftest a-tree-without-docs-keeps-the-bare-listing
   (let [h (cli/make-cli-handler {:a (fn [_] nil) :b {:c (fn [_] nil)}})]

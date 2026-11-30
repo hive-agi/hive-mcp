@@ -78,6 +78,8 @@
   (boolean (and (map? result) (:isError result)
                 (re-find addon-backend-failure (composite/response-text result)))))
 
+(m/=> addon-search-failed? [:=> [:cat :any] :boolean])
+
 (def search-fallback
   "How `web search` falls back when an addon answers it and its backend
    fails: the core delegate (standalone web_search) is asked, and the answer
@@ -112,7 +114,12 @@
   {:name         "web"
    :consolidated true
    :description  "Web operations: fetch (retrieve the contents of a URL), search (run a web search query). `web help` lists every command with its params, bounds, defaults and an example; `web help <command>` (or `<command> help`) shows one."
-   :inputSchema  (composite/specs->input-schema command-specs)
+   ;; The `command` description and the leading property order are the ones
+   ;; `web` advertised before its schema was built from command-specs.
+   :inputSchema  (composite/specs->input-schema
+                  command-specs
+                  {:command-description "Web operation to perform"
+                   :property-order      ["url" "query" "prompt" "max_results"]})
    :handler      #'handle-web})
 
 (def tools [tool-def])
