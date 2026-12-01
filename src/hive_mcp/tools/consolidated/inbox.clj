@@ -20,7 +20,8 @@
             [hive-mcp.context.request :as request]
             [hive-mcp.project.scope :as project-scope]
             [hive-mcp.presence.domain :as presence-domain]
-            [hive-mcp.presence.store :as presence-store]))
+            [hive-mcp.presence.store :as presence-store]
+            [hive-mcp.presence.hooks :as presence-hooks]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -41,31 +42,39 @@
                      :else [])]
     (->> values (keep #(some-> % str/trim blank->nil)) distinct vec)))
 
-(defn- presence-card [id caller title owns]
+(defn- presence-card [id caller title owns title-source]
   (when-let [session (audience/coordinator-session caller)]
     (let [directory (request/current-directory)
           project-id (or (when (seq directory) (project-scope/get-current-project-id directory))
                          (request/current-project-id))]
       (presence-domain/card
-       {:inbox id
-        :agent-id (str "coordinator:" session)
-        :title title
-        :owns (if (some? owns)
-                (owns-values owns)
-                (when (and project-id (not= "global" project-id))
-                  [(project-scope/scope->tag project-id)]))
-        :cwd (or directory "")
-        :updated-at (java.util.Date.)}))))
+       (cond-> {:inbox id
+                :agent-id (str "coordinator:" session)
+                :title title
+                :owns (if (some? owns)
+                        (owns-values owns)
+                        (when (and project-id (not= "global" project-id))
+                          [(project-scope/scope->tag project-id)]))
+                :cwd (or directory "")
+                :updated-at (java.util.Date.)}
+         title-source (assoc :title-source title-source))))))
 
 (defn- publish-presence! [id caller title owns]
   (try
     (if-let [session (audience/coordinator-session caller)]
       (let [previous (presence-store/fetch-card id)
+            title-source (cond
+                           (some? title) :explicit
+                           (= :claim (:title-source previous)) :claim
+                           (:title-source previous) (:title-source previous)
+                           :else nil)
             card (presence-card id caller
                                 (if (some? title) title (:title previous))
-                                (if (some? owns) owns (:owns previous)))]
-        (presence-store/put-card! card)
-        {:published? true})
+                                (if (some? owns) owns (:owns previous))
+                                title-source)]
+        (if (some? title)
+          (do (presence-store/put-card! card) {:published? true})
+          {:published? true :refreshed? (:refreshed? (presence-hooks/refresh! card))}))
       {:published? false :reason :not-a-coordinator-session})
     (catch Throwable t
       {:published? false
@@ -116,26 +125,24 @@
                     " or set HIVE_INBOX_ID"))))
 
 (defn auto-arm!
-  "Bind a coordinator caller to its own inbox without an explicit `inbox arm`.
-   `caller` is the transport's caller id; only a coordinator lane that names a
-   session (`coordinator:<pid>` or `coordinator:<8 hex of the session id>`)
-   is armed, under its encoded id (`coordinator-<session>`). Arms the durable, binds the caller so the senses of
-   its lings are republished there, and starts the sense adapters. Never
-   throws: -> {:armed? true :inbox id} | {:armed? false :reason kw}."
+  "Bind a coordinator caller to its inbox and refresh presence no more than once a minute."
   [caller]
   (try
     (let [session (audience/coordinator-session caller)
-          id      (when session (inbox/safe-encode-inbox-id (str "coordinator:" session)))
-          conn    (when id (connection))]
+          id (when session (inbox/safe-encode-inbox-id (str "coordinator:" session)))
+          conn (when id (connection))]
       (cond
-        (nil? id)   {:armed? false :reason :not-a-coordinator-session}
+        (nil? id) {:armed? false :reason :not-a-coordinator-session}
         (nil? conn) {:armed? false :reason :no-bus :inbox id}
         :else
         (do (inbox/arm! conn id)
             (sense-republish/bind-inbox! caller id)
             (sense-adapters/start!)
             {:armed? true :inbox id
-             :presence (publish-presence! id caller nil nil)})))
+             :presence (let [result (publish-presence! id caller nil nil)]
+                         (if (:published? result)
+                           (assoc result :refreshed? true)
+                           result))})))
     (catch Throwable t
       {:armed? false :reason :arm-failed :error (.getMessage t)})))
 
@@ -191,71 +198,63 @@
 (defn- send-to-inbox [conn to body from meta msg-id]
   ;; reach is read BEFORE the publish: a fast listener would already
   ;; have woken a parked wait, and the answer would say :live
-  (let [reach   (mailbox/reach-of (or (inbox/safe-encode-inbox-id to) to))
+  (let [reach (mailbox/reach-of (or (inbox/safe-encode-inbox-id to) to))
         receipt (inbox/send! conn (cond-> {:to to :body body :from from}
                                     (map? meta) (assoc :meta meta)
                                     (blank->nil msg-id) (assoc :id msg-id)))]
     (assoc receipt
            :reach reach
            :expect (case reach
-                     :parked      "the target is parked in a wait: it is woken now and handed this message"
-                     :live        "the target session is bound: its next hive tool call carries this message in an ---INBOX--- block"
+                     :parked "the target is parked in a wait: it is woken now and handed this message"
+                     :live "the target session is bound: its next hive tool call carries this message in an ---INBOX--- block"
                      :stored-only "no listener in this host: stored in HIVE_INBOX until the target binds (its next call) or reads it"))))
 
 (defn handle-send
   "Publish `body` (alias `message`) to inbox `to`, or resolve a project owner with `to_owner`."
   [{:keys [to to_owner all body message from meta] :as params}]
-  (let [to       (blank->nil to)
+  (let [to (blank->nil to)
         to-owner (blank->nil to_owner)
-        body     (if (some? body) body message)
-        from     (or (blank->nil from)
-                     (resolve-inbox-id params (env-inbox))
-                     (blank->nil (:_caller_id params)))
+        body (if (some? body) body message)
+        from (or (blank->nil from) (resolve-inbox-id params (env-inbox))
+                 (blank->nil (:_caller_id params)))
         send-all? (or (true? all)
                       (and (string? all)
                            (contains? #{"true" "yes" "1"}
-                                      (str/lower-case (str/trim all))))) ]
+                                      (str/lower-case (str/trim all)))))]
     (cond
       (and to to-owner)
       (mcp-error "inbox send: `to` and `to_owner` cannot be used together [:inbox/conflicting-targets]")
-
       (and (nil? to) (nil? to-owner))
       (mcp-error "inbox send: `to` (target inbox id) or `to_owner` (project id) is required")
-
       (nil? body)
       (mcp-error "inbox send: `body` (or `message`) is required")
-
       to
-      (with-conn "send"
-        (fn [conn]
-          (send-to-inbox conn to body from meta (:msg_id params))))
-
+      (with-conn "send" #(send-to-inbox % to body from meta (:msg_id params)))
       :else
       (let [project (presence-domain/canonical-project to-owner)
             now (java.util.Date.)
             owners (->> (presence-domain/owners-of (presence-store/all-cards) project)
-                        (filter #(presence-domain/live? % now presence-ttl-ms))
-                        vec)]
+                        (filter #(presence-domain/live? % now presence-ttl-ms)) vec)]
         (cond
           (empty? owners)
-          (mcp-error (str "inbox send: no live coordinator owns " (pr-str to-owner)
+          (mcp-error (str "inbox send: no live coordinator owns " (pr-str to_owner)
                           "; file a kanban card on that project scope [:inbox/no-live-owner]"))
-
           (and (> (count owners) 1) (not send-all?))
-          (mcp-error (str "inbox send: multiple live coordinators own " (pr-str to-owner)
+          (mcp-error (str "inbox send: multiple live coordinators own " (pr-str to_owner)
                           "; pass all=true to send to each [:inbox/ambiguous-owner] "
                           (pr-str (mapv #(select-keys % [:inbox :title]) owners))))
-
           :else
           (with-conn "send"
             (fn [conn]
-              (let [sent (mapv (fn [{:keys [inbox title]}]
-                                 (assoc (send-to-inbox conn inbox body from meta (:msg_id params))
+              (let [multi-owner? (> (count owners) 1)
+                    sent (mapv (fn [{:keys [inbox title]}]
+                                 (assoc (send-to-inbox conn inbox body from meta
+                                                       (if (and multi-owner? (some? (:msg_id params)))
+                                                         (str (:msg_id params) "-" inbox)
+                                                         (:msg_id params)))
                                         :title title))
                                owners)]
-                (if (= 1 (count sent))
-                  (first sent)
-                  {:sent sent :count (count sent)})))))))))
+                (if (= 1 (count sent)) (first sent) {:sent sent :count (count sent)})))))))))
 
 (defn- truthy? [v]
   (or (true? v) (and (string? v) (contains? #{"true" "yes" "1"} (str/lower-case (str/trim v))))))

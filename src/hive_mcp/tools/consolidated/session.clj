@@ -16,7 +16,8 @@
             [hive-mcp.embeddings.shared-gate :as embed-gate]
             [malli.core :as m]
             [hive-mcp.crystal.history :as history]
-            [hive-mcp.crystal.trajectory :as trajectory]))
+            [hive-mcp.crystal.trajectory :as trajectory]
+            [hive-mcp.presence.hooks :as presence-hooks]))
 
 ;; Loading the session tool makes the memory domain the `trajectory` catchup
 ;; block's contributor (SYNTHESIS-HISTORY slice (d)); the kernel catchup only
@@ -181,8 +182,9 @@
    background crystallization use that one value. Kanban 20261002152638-34671747."
   [{:keys [directory] :as params}]
   (let [directory (or directory (ctx/current-directory))
-        agent-id  (crystal/resolve-agent params)]
+        agent-id (crystal/resolve-agent params)]
     (log/info "session-wrap: START (async)" {:agent agent-id :directory directory})
+    (presence-hooks/remove-for-agent! agent-id)
     (wrap-async! agent-id directory)
     (mcp-json {:status "wrap-started"
                :agent-id agent-id
@@ -280,6 +282,7 @@
         eviction (evict-agent-context! effective-agent)]
     (when eviction
       (log/info "session-complete: context eviction" eviction))
+    (presence-hooks/remove-for-agent! effective-agent)
     result))
 
 (m/=> handle-complete [:=> [:cat [:maybe :map]] :map])

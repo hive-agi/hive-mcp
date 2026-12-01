@@ -31,6 +31,7 @@
    [:inbox NonBlank]
    [:agent-id NonBlank]
    [:title [:maybe [:string {:max title-max-length}]]]
+   [:title-source {:optional true} [:enum :explicit :claim]]
    [:owns [:vector NonBlank]]
    [:cwd :string]
    [:updated-at inst?]])
@@ -55,6 +56,7 @@
    [:inbox NonBlank]
    [:agent-id NonBlank]
    [:title {:optional true} [:maybe :string]]
+   [:title-source {:optional true} [:enum :explicit :claim]]
    [:owns {:optional true} [:maybe [:sequential :string]]]
    [:cwd {:optional true} [:maybe :string]]
    [:updated-at inst?]])
@@ -111,14 +113,15 @@
 ;; =============================================================================
 
 (defn card
-  "Build a normalised PresenceCard: title is one-line, trimmed (blank or absent is nil, cut at 120 characters), owns trimmed, de-blanked and de-duplicated, cwd defaults to \"\"."
-  [{:keys [inbox agent-id title owns cwd updated-at]}]
-  {:inbox inbox
-   :agent-id agent-id
-   :title (normalise-title title)
-   :owns (normalise-owns owns)
-   :cwd (or (some-> cwd str/trim) "")
-   :updated-at updated-at})
+  "Build a normalised PresenceCard."
+  [{:keys [inbox agent-id title title-source owns cwd updated-at]}]
+  (cond-> {:inbox inbox
+           :agent-id agent-id
+           :title (normalise-title title)
+           :owns (normalise-owns owns)
+           :cwd (or (some-> cwd str/trim) "")
+           :updated-at updated-at}
+    title-source (assoc :title-source title-source)))
 
 (m/=> card [:=> [:cat CardInput] PresenceCard])
 

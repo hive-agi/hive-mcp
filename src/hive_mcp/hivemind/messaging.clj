@@ -26,7 +26,8 @@
             [hive-mcp.channel.broadcast-ledger :as bledger]
             [hive-mcp.swarm.delegate :as delegate]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow])
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presence.hooks :as presence-hooks])
   (:import [java.lang Exception]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -414,32 +415,21 @@
                              :deliberate? :to :context-id :status-neutral?)}))
 
 (defn- collect-shout-context
-  "Collect stage of a shout: every ambient read (slave row, IVessel context,
-   broadcast ledger, context store) resolved once into a ShoutContext map."
+  "Collect stage of a shout, resolving its ambient context once."
   [agent-id data now]
-  (let [slave      (queries/get-slave-by-name-or-id agent-id)
-        slave-id   (or (:slave/id slave) agent-id)
-        ;; IVessel resolution: the formal answer to the project-id coupling
-        ;; bug (vessel owns context). Priority: explicit > vessel > slave row
-        ;; > directory > global.
+  (let [slave (queries/get-slave-by-name-or-id agent-id)
+        slave-id (or (:slave/id slave) agent-id)
         vessel-ctx (vessel/resolve-agent-context slave-id)
         project-id (resolve-shout-project-id
-                    (:project-id data)
-                    (:project-id vessel-ctx)
-                    (:slave/project-id slave)
-                    (:directory data))]
+                    (:project-id data) (:project-id vessel-ctx)
+                    (:slave/project-id slave) (:directory data))]
     (merge
-     {:slave       slave
-      :slave-id    slave-id
-      :project-id  project-id
-      ;; Spawner identity — the reader whose context this shout enters when
-      ;; nothing more specific addresses it (hive-mcp.channel.audience routes
-      ;; on it). Explicit wins so a caller with no DataScript row can still
-      ;; address its reader.
-      :parent-id   (or (:parent-id data) (:slave/parent slave))
-      ;; A shout the agent CHOSE to make, as opposed to runtime telemetry
-      ;; emitted on its behalf; the piggyback digest never collapses it.
-      :deliberate? (boolean (:deliberate? data))}
+     {:slave slave
+      :slave-id slave-id
+      :project-id project-id
+      :parent-id (or (:parent-id data) (:slave/parent slave))
+      :deliberate? (boolean (:deliberate? data))
+      :title (or (:title data) (presence-hooks/title-for-agent agent-id))}
      (shout-addressing agent-id data project-id now)
      (shout-payload data))))
 
@@ -463,31 +453,33 @@
   [{:keys [project-id capped-task capped-message payload-data] :as sctx}
    event-type shout-id now]
   (cond-> (merge {:event-type event-type
-                  :timestamp  now
+                  :timestamp now
                   :project-id project-id
-                  :shout-id   shout-id
-                  :data       payload-data}
+                  :shout-id shout-id
+                  :data payload-data}
                  (shout-routing-extras sctx))
-    capped-task    (assoc :task capped-task)
+    (or (:title sctx) (some-> payload-data :title))
+    (assoc :title (or (:title sctx) (:title payload-data)))
+    capped-task (assoc :task capped-task)
     capped-message (assoc :message capped-message)))
 
 (m/=> shout-ring-message [:=> [:cat :map :any :string :int] RingMessage])
 
 (defn shout-backbone-payload
-  "Pure: the flat, self-contained payload fanned out to channels and the
-   backbone. No internal references; :shout-id enables cross-path dedup (the
-   ring and the backbone deliver the same shout)."
+  "Pure: the flat, self-contained payload fanned out to channels and the backbone."
   [{:keys [project-id capped-task capped-message payload-data] :as sctx}
    agent-id event-type shout-id now]
-  (merge {:agent-id   agent-id
-          :event-type event-type
-          :timestamp  now
-          :project-id project-id
-          :shout-id   shout-id
-          :message    capped-message
-          :task       capped-task
-          :data       payload-data}
-         (shout-routing-extras sctx)))
+  (cond-> (merge {:agent-id agent-id
+                  :event-type event-type
+                  :timestamp now
+                  :project-id project-id
+                  :shout-id shout-id
+                  :message capped-message
+                  :task capped-task
+                  :data payload-data}
+                 (shout-routing-extras sctx))
+    (or (:title sctx) (some-> payload-data :title))
+    (assoc :title (or (:title sctx) (:title payload-data)))))
 
 (m/=> shout-backbone-payload [:=> [:cat :map :string :any :string :int] :map])
 

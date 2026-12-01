@@ -131,20 +131,24 @@
     (is (= 1735689600123 (:updated-at (presence-kv/encode-card card))))))
 
 (deftest auto-arm-publishes-default-presence-card
-  (let [stored (atom nil)]
+  (let [stored (atom nil)
+        isolated (presence-store/atom-store)]
     (binding [hive-mcp.context.request/*request-ctx* {:directory "/tmp/hive-mcp" :project-id "hive-mcp"}]
-      (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
-                    inbox/arm! (fn [_ id] {:inbox id :armed? true})
-                    presence-store/put-card! (fn [card] (reset! stored card) card)
-                    sense-adapters/start! (fn [& _] nil)]
-        (let [result (tool/auto-arm! "coordinator:abc123")]
-          (is (:armed? result))
-          (is (= {:published? true} (:presence result)))
-          (is (= "coordinator-abc123" (:inbox @stored)))
-          (is (= "coordinator:abc123" (:agent-id @stored)))
-          (is (nil? (:title @stored)))
-          (is (= ["scope:project:hive-mcp"] (:owns @stored)))
-          (is (= "/tmp/hive-mcp" (:cwd @stored))))))))
+      (presence-store/with-store isolated
+        (fn []
+          (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                        inbox/arm! (fn [_ id] {:inbox id :armed? true})
+                        sense-adapters/start! (fn [& _] nil)]
+            (let [result (tool/auto-arm! "coordinator:abc123")
+                  card (presence-store/fetch-card "coordinator-abc123")]
+              (reset! stored card)
+              (is (:armed? result))
+              (is (= {:published? true :refreshed? true} (:presence result)))
+              (is (= "coordinator-abc123" (:inbox card)))
+              (is (= "coordinator:abc123" (:agent-id card)))
+              (is (nil? (:title card)))
+              (is (= ["scope:project:hive-mcp"] (:owns card)))
+              (is (= "/tmp/hive-mcp" (:cwd card))))))))))
 
 (deftest auto-arm-presence-store-failure-does-not-fail-arm
   (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
@@ -248,10 +252,11 @@
       (fn []
         (with-redefs [tool/connection (constantly ::conn)
                       inbox/send! (fn [_ msg]
-                                    (swap! sent conj msg)
-                                    {:id (or (:id msg) "test-id")
-                                     :to (:to msg) :subject (str "hive.v1.inbox." (:to msg))
-                                     :seq (count @sent) :duplicate? false})
+                                   (swap! sent conj msg)
+                                   {:id (or (:id msg) "test-id")
+                                    :to (:to msg)
+                                    :subject (str "hive.v1.inbox." (:to msg))
+                                    :seq (count @sent) :duplicate? false})
                       mailbox/reach-of (constantly :stored-only)]
           [(tool/handle-send params) @sent])))))
 
@@ -325,8 +330,26 @@
     (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
                   inbox/arm! (fn [_ id] (reset! armed id) {:inbox id :armed? true})
                   sense-adapters/start! (fn [& _] nil)]
-      (is (= {:armed? true :inbox "coordinator-134462" :presence {:published? true}} (tool/auto-arm! "coordinator:134462")))
+      (is (= {:armed? true :inbox "coordinator-134462"
+              :presence {:published? true :refreshed? true}}
+             (tool/auto-arm! "coordinator:134462")))
       (is (= "coordinator-134462" @armed))
       (is (= "coordinator-134462"
              (get (sense-republish/bindings) "coordinator:134462")))
       (sense-republish/unbind-inbox! "coordinator:134462"))))
+
+(deftest inbox-send-multi-owner-suffixes-message-id-per-inbox
+  (let [now (java.util.Date.)
+        cards [(owner-card "coordinator-a" "First" ["scope:project:alpha"] now)
+               (owner-card "coordinator-b" "Second" ["scope:project:alpha"] now)]
+        [response sent] (owner-send cards {:to_owner "alpha" :all true
+                                           :body "hello" :msg_id "origin-id"})
+        result (json-payload response)]
+    (is (= 2 (:count result)))
+    (is (= {"coordinator-a" "origin-id-coordinator-a"
+            "coordinator-b" "origin-id-coordinator-b"}
+           (into {} (map (juxt :to :id) sent)))))
+  (let [now (java.util.Date.)
+        [_ sent] (owner-send [(owner-card "coordinator-single" "One" ["scope:project:alpha"] now)]
+                             {:to_owner "alpha" :body "hello" :msg_id "origin-id"})]
+    (is (= "origin-id" (:id (first sent))))))
