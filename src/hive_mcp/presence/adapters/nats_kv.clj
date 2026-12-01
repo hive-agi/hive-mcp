@@ -32,6 +32,9 @@
 (defn decode-card [card]
   (update card :updated-at #(Date/from (Instant/ofEpochMilli (long %)))))
 
+(m/=> encode-card [:=> [:cat :map] :map])
+(m/=> decode-card [:=> [:cat :map] :map])
+
 (defn- kv-not-found? [^JetStreamApiException e]
   (contains? #{bucket-not-found key-not-found} (.getApiErrorCode e)))
 

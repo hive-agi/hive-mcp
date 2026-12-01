@@ -2,7 +2,8 @@
   "Presence lifecycle hooks. Store-port-only operations shared by coordinator
    request, kanban, session, and shout boundaries; no NATS dependency."
   (:require [hive-mcp.presence.store :as store]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -51,3 +52,8 @@
   (when (and (string? agent-id) (str/starts-with? agent-id "coordinator:"))
     (let [inbox (str/replace-first agent-id ":" "-")]
       (:title (store/fetch-card inbox)))))
+
+(m/=> refresh! [:=> [:cat :map] [:map [:refreshed? :boolean]]])
+(m/=> claim-title! [:=> [:cat :any :any] [:maybe :boolean]])
+(m/=> remove-for-agent! [:=> [:cat :any] [:maybe :int]])
+(m/=> title-for-agent [:=> [:cat :any] [:maybe :string]])

@@ -21,6 +21,7 @@
   "channel"
   "delivery"
   "nats"
+  "presence"
   "await"
   "messaging"
   "events"

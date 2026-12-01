@@ -97,3 +97,11 @@
 (m/=> fetch-card [:=> [:cat :string] [:maybe domain/PresenceCard]])
 (m/=> all-cards [:=> [:cat] [:sequential domain/PresenceCard]])
 (m/=> remove-card! [:=> [:cat :string] [:maybe domain/PresenceCard]])
+
+(m/=> atom-store [:function
+                  [:=> [:cat] :any]
+                  [:=> [:cat [:sequential :map]] :any]])
+(m/=> default-store [:=> [:cat] :any])
+(m/=> store [:=> [:cat] :any])
+(m/=> install-default! [:=> [:cat :any] :any])
+(m/=> with-store [:=> [:cat :any ifn?] :any])
