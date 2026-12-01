@@ -275,6 +275,7 @@
                               "wait_ms" {:type "integer" :description "[read] Long-poll for the first message, ms (max 30000)"}
                               "recent"  {:type "boolean" :description "[read] Also return the last messages already delivered to your session (piggyback, ss wait or read), flagged with who took them"}
                               "title"   {:type "string" :description "[arm] Current coordinator work title"}
-                              "owns"    {:type "array" :items {:type "string"} :description "[arm] Owned project scope ids or comma-separated list"}}}})
+                              "owns"    {:oneOf [{:type "array" :items {:type "string"}} {:type "string"}]
+                                          :description "[arm] Owned project scope ids, as an array or comma-separated list"}}}})
 
 (def tools [tool-def])

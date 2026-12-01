@@ -25,7 +25,8 @@
             (cond
               (instance? Instant updated-at) (.toEpochMilli ^Instant updated-at)
               (instance? Date updated-at) (.getTime ^Date updated-at)
-              :else (throw (ex-info "presence updated-at must be a Date or Instant"
+              (number? updated-at) (long updated-at)
+              :else (throw (ex-info "presence updated-at must be a Date, Instant or epoch millis"
                                     {:updated-at updated-at}))))))
 
 (defn decode-card [card]
