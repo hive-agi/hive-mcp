@@ -6,9 +6,12 @@
             [clojure.string :as str]
             [hive-mcp.nats.inbox :as inbox]
             [hive-mcp.nats.sense-adapters :as sense-adapters]
+            [hive-mcp.presence.adapters.nats-kv :as presence-kv]
+            [hive-mcp.presence.store :as presence-store]
             [hive-mcp.nats.sense-republish :as sense-republish]
             [hive-mcp.tools.consolidated.inbox :as tool]
-            [hive-mcp.tools.consolidated.swarm :as swarm]))
+            [hive-mcp.tools.consolidated.swarm :as swarm]
+            [hive-mcp.nats.session-mailbox :as mailbox]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -116,8 +119,64 @@
       (is (:isError r))
       (is (str/includes? (:text r) "inbox/invalid-id")))))
 
+(deftest nats-kv-card-codec-round-trips-date-and-instant
+  (let [millis 1735689600123
+        card {:inbox "coordinator-test" :updated-at (java.util.Date. millis)}]
+    (is (= card (-> card presence-kv/encode-card presence-kv/decode-card))))
+  (let [instant (java.time.Instant/ofEpochMilli 1735689600123)
+        card {:inbox "coordinator-test" :updated-at instant}
+        decoded (-> card presence-kv/encode-card presence-kv/decode-card)]
+    (is (= (java.util.Date/from instant) (:updated-at decoded)))
+    (is (= 1735689600123 (:updated-at (presence-kv/encode-card card))))))
+
+(deftest auto-arm-publishes-default-presence-card
+  (let [stored (atom nil)]
+    (binding [hive-mcp.context.request/*request-ctx* {:directory "/tmp/hive-mcp" :project-id "hive-mcp"}]
+      (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                    inbox/arm! (fn [_ id] {:inbox id :armed? true})
+                    presence-store/put-card! (fn [card] (reset! stored card) card)
+                    sense-adapters/start! (fn [& _] nil)]
+        (let [result (tool/auto-arm! "coordinator:abc123")]
+          (is (:armed? result))
+          (is (= {:published? true} (:presence result)))
+          (is (= "coordinator-abc123" (:inbox @stored)))
+          (is (= "coordinator:abc123" (:agent-id @stored)))
+          (is (nil? (:title @stored)))
+          (is (= ["scope:project:hive-mcp"] (:owns @stored)))
+          (is (= "/tmp/hive-mcp" (:cwd @stored))))))))
+
+(deftest auto-arm-presence-store-failure-does-not-fail-arm
+  (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                inbox/arm! (fn [_ id] {:inbox id :armed? true})
+                presence-store/put-card! (fn [_] (throw (ex-info "down" {:error :store-down})))
+                sense-adapters/start! (fn [& _] nil)]
+    (let [result (tool/auto-arm! "coordinator:abc123")]
+      (is (:armed? result))
+      (is (= {:published? false :reason :store-down} (:presence result))))))
+
+(deftest explicit-inbox-arm-publishes-title-and-owns
+  (let [stored (atom nil)]
+    (binding [hive-mcp.context.request/*request-ctx* {:directory "/tmp/hive-mcp" :project-id "hive-mcp"}]
+      (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                    inbox/arm! (fn [_ id] {:inbox id :armed? true})
+                    presence-store/put-card! (fn [card] (reset! stored card) card)
+                    sense-republish/bind-inbox! (fn [& _] nil)
+                    sense-adapters/start! (fn [& _] nil)
+                    hive-mcp.tools.consolidated.inbox/channel-port (constantly nil)
+                    mailbox/inbox-of-caller (fn [_] nil)
+                    mailbox/status (fn [& _] {:bound? false})]
+        (tool/handle-arm {:inbox "coordinator:abc123" :_caller_id "coordinator:abc123"
+                          :title "  Doing work " :owns ["scope:project:a" "scope:project:b"]})
+        (is (= "Doing work" (:title @stored)))
+        (is (= ["scope:project:a" "scope:project:b"] (:owns @stored)))
+        (is (= "coordinator:abc123" (:agent-id @stored)))
+        (is (= "/tmp/hive-mcp" (:cwd @stored)))))))
+
 (deftest auto-arm-only-arms-coordinator-sessions
-  (is (= {:armed? false :reason :not-a-coordinator-session} (tool/auto-arm! "ling-7")))
+  (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                inbox/arm! (fn [& _] {:armed? true})
+                sense-adapters/start! (fn [& _] nil)]
+    (is (= :not-a-coordinator-session (:reason (tool/auto-arm! "ling-7")))))
   (is (= {:armed? false :reason :not-a-coordinator-session} (tool/auto-arm! nil)))
   (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly nil)]
     (is (= {:armed? false :reason :no-bus :inbox "coordinator-134462"}
@@ -126,7 +185,7 @@
     (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
                   inbox/arm! (fn [_ id] (reset! armed id) {:inbox id :armed? true})
                   sense-adapters/start! (fn [& _] nil)]
-      (is (= {:armed? true :inbox "coordinator-134462"} (tool/auto-arm! "coordinator:134462")))
+      (is (= {:armed? true :inbox "coordinator-134462" :presence {:published? true}} (tool/auto-arm! "coordinator:134462")))
       (is (= "coordinator-134462" @armed))
       (is (= "coordinator-134462"
              (get (sense-republish/bindings) "coordinator:134462")))

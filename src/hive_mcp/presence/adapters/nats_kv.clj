@@ -7,7 +7,8 @@
             [malli.core :as m])
   (:import [io.nats.client Connection KeyValue JetStreamApiException]
            [io.nats.client.api KeyValueConfiguration KeyValueOperation]
-           [java.time Duration]))
+           [java.time Duration Instant]
+           [java.util Date]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -17,6 +18,18 @@
 (def default-ttl-ms (* 15 60 1000))
 (def ^:private bucket-not-found 10059)
 (def ^:private key-not-found 10037)
+
+(defn encode-card [card]
+  (update card :updated-at
+          (fn [updated-at]
+            (cond
+              (instance? Instant updated-at) (.toEpochMilli ^Instant updated-at)
+              (instance? Date updated-at) (.getTime ^Date updated-at)
+              :else (throw (ex-info "presence updated-at must be a Date or Instant"
+                                    {:updated-at updated-at}))))))
+
+(defn decode-card [card]
+  (update card :updated-at #(Date/from (Instant/ofEpochMilli (long %)))))
 
 (defn- kv-not-found? [^JetStreamApiException e]
   (contains? #{bucket-not-found key-not-found} (.getApiErrorCode e)))
@@ -46,13 +59,13 @@
 (defrecord NatsKvPresenceStore [^KeyValue kv]
   store/PresenceStore
   (put! [_ card]
-    (.put kv ^String (:inbox card) ^bytes (.getBytes (pr-str card) "UTF-8"))
+    (.put kv ^String (:inbox card) ^bytes (.getBytes (pr-str (encode-card card)) "UTF-8"))
     card)
   (fetch [_ inbox]
     (try
       (let [entry (.get kv inbox)]
         (when (and entry (= KeyValueOperation/PUT (.getOperation entry)))
-          (edn/read-string (.getValueAsString entry))))
+          (decode-card (edn/read-string (.getValueAsString entry)))))
       (catch JetStreamApiException e
         (if (kv-not-found? e) nil (throw e)))))
   (all [_]
@@ -61,7 +74,7 @@
                  (try
                    (let [entry (.get kv ^String key)]
                      (when (and entry (= KeyValueOperation/PUT (.getOperation entry)))
-                       (edn/read-string (.getValueAsString entry))))
+                       (decode-card (edn/read-string (.getValueAsString entry)))))
                    (catch JetStreamApiException e
                      (if (kv-not-found? e) nil (throw e))))))
          vec))

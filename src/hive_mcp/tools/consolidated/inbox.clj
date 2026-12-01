@@ -16,7 +16,11 @@
             [malli.core :as m]
             [hive-mcp.nats.sense-republish :as sense-republish]
             [hive-mcp.nats.sense-adapters :as sense-adapters]
-            [hive-mcp.nats.session-mailbox :as mailbox]))
+            [hive-mcp.nats.session-mailbox :as mailbox]
+            [hive-mcp.context.request :as request]
+            [hive-mcp.project.scope :as project-scope]
+            [hive-mcp.presence.domain :as presence-domain]
+            [hive-mcp.presence.store :as presence-store]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -30,6 +34,36 @@
 (defn- env-inbox [] (System/getenv "HIVE_INBOX_ID"))
 
 (defn- blank->nil [s] (when-not (str/blank? (str s)) (str s)))
+
+(defn- owns-values [owns]
+  (let [values (cond (string? owns) (str/split owns #",")
+                     (sequential? owns) owns
+                     :else [])]
+    (->> values (keep #(some-> % str/trim blank->nil)) distinct vec)))
+
+(defn- presence-card [id caller title owns]
+  (when-let [session (audience/coordinator-session caller)]
+    (let [directory (request/current-directory)
+          project-id (or (when (seq directory) (project-scope/get-current-project-id directory))
+                         (request/current-project-id))]
+      (presence-domain/card
+       {:inbox id
+        :agent-id (str "coordinator:" session)
+        :title title
+        :owns (or (seq (owns-values owns))
+                  (when (and project-id (not= "global" project-id))
+                    [(project-scope/scope->tag project-id)]))
+        :cwd (or directory "")
+        :updated-at (java.util.Date.)}))))
+
+(defn- publish-presence! [id caller title owns]
+  (try
+    (if-let [card (presence-card id caller title owns)]
+      (do (presence-store/put-card! card) {:published? true})
+      {:published? false :reason :not-a-coordinator-session})
+    (catch Throwable t
+      {:published? false
+       :reason (or (:error (ex-data t)) :presence/store-failed)})))
 
 (m/=> blank->nil [:=> [:cat :any] [:maybe :string]])
 
@@ -94,7 +128,8 @@
         (do (inbox/arm! conn id)
             (sense-republish/bind-inbox! caller id)
             (sense-adapters/start!)
-            {:armed? true :inbox id})))
+            {:armed? true :inbox id
+             :presence (publish-presence! id caller nil nil)})))
     (catch Throwable t
       {:armed? false :reason :arm-failed :error (.getMessage t)})))
 
@@ -123,32 +158,27 @@
 (m/=> monitor-for [:=> [:cat :string [:maybe :int]] :map])
 
 (defn handle-arm
-  "Create or keep the durable for an inbox. Re-arm keeps the cursor. The
-   caller (`_caller_id`) is bound to the inbox, so the terminal and attention
-   senses of the lings it spawns are republished there
-   (hive-mcp.nats.sense-republish)."
-  [params]
+  "Create or keep the durable for an inbox. Re-arm keeps the cursor."
+  [{:keys [title owns] :as params}]
   (need-inbox "arm" params
               (fn [id]
                 (with-conn "arm"
                   (fn [conn]
-                    (let [armed  (inbox/arm! conn id)
+                    (let [armed (inbox/arm! conn id)
                           caller (blank->nil (:_caller_id params))]
                       (when caller (sense-republish/bind-inbox! caller id))
                       (sense-adapters/start!)
                       (cond-> (assoc armed
-                                     :session-binding
-                                     (if (and caller (= id (mailbox/inbox-of-caller caller)))
-                                       (mailbox/bind! caller)
-                                       {:bound? (boolean (:bound? (mailbox/status id)))
-                                        :note "push delivery binds a coordinator session to its own inbox on its first call"})
+                                     :presence (publish-presence! id caller title owns)
+                                     :session-binding (if (and caller (= id (mailbox/inbox-of-caller caller)))
+                                                        (mailbox/bind! caller)
+                                                        {:bound? (boolean (:bound? (mailbox/status id)))
+                                                         :note "push delivery binds a coordinator session to its own inbox on its first call"})
                                      :monitor (monitor-for id (channel-port))
-                                     :how-to-receive
-                                     (str "Push: start a Monitor with :monitor :command (one SSE"
-                                          " `data:` JSON line per message, acked after it is written)."
-                                          " Pull: inbox read inbox=" id " (wait_ms long-polls)."))
-                        caller (assoc :senses-from-lings-of
-                                      (sense-republish/binding-key caller)))))))))
+                                     :how-to-receive (str "Push: start a Monitor with :monitor :command (one SSE"
+                                                          " `data:` JSON line per message, acked after it is written)."
+                                                          " Pull: inbox read inbox=" id " (wait_ms long-polls)."))
+                        caller (assoc :senses-from-lings-of (sense-republish/binding-key caller)))))))))
 
 (defn handle-send
   "Publish `body` (alias `message`) to inbox `to`."
@@ -233,7 +263,7 @@
 
 (def tool-def
   {:name "inbox"
-   :description "Session inbox on HIVE_INBOX (JetStream): arm (ensure your durable; re-arm keeps the cursor), send (to=<inbox> body), read (pull+ack, n, wait_ms), status (cursor, pending)."
+   :description "Session inbox on HIVE_INBOX (JetStream): arm (ensure durable; re-arm keeps cursor; optional title and owns), send (to=<inbox> body), read (pull+ack, n, wait_ms), status (cursor, pending)."
    :inputSchema {:type "object"
                  :properties {"inbox"   {:type "string" :description "[arm/read/status] Your stable inbox id (coordinator name). Default: HIVE_INBOX_ID"}
                               "to"      {:type "string" :description "[send] Target inbox id"}
@@ -243,6 +273,8 @@
                               "msg_id"  {:type "string" :description "[send] Idempotency id; a resend inside 2 min is stored once"}
                               "n"       {:type "integer" :description "[read] Max messages (default 10, max 256)"}
                               "wait_ms" {:type "integer" :description "[read] Long-poll for the first message, ms (max 30000)"}
-                              "recent"  {:type "boolean" :description "[read] Also return the last messages already delivered to your session (piggyback, ss wait or read), flagged with who took them"}}}})
+                              "recent"  {:type "boolean" :description "[read] Also return the last messages already delivered to your session (piggyback, ss wait or read), flagged with who took them"}
+                              "title"   {:type "string" :description "[arm] Current coordinator work title"}
+                              "owns"    {:type "array" :items {:type "string"} :description "[arm] Owned project scope ids or comma-separated list"}}}})
 
 (def tools [tool-def])
