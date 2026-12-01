@@ -186,32 +186,76 @@
                                                           " Pull: inbox read inbox=" id " (wait_ms long-polls)."))
                         caller (assoc :senses-from-lings-of (sense-republish/binding-key caller)))))))))
 
+(declare presence-ttl-ms)
+
+(defn- send-to-inbox [conn to body from meta msg-id]
+  ;; reach is read BEFORE the publish: a fast listener would already
+  ;; have woken a parked wait, and the answer would say :live
+  (let [reach   (mailbox/reach-of (or (inbox/safe-encode-inbox-id to) to))
+        receipt (inbox/send! conn (cond-> {:to to :body body :from from}
+                                    (map? meta) (assoc :meta meta)
+                                    (blank->nil msg-id) (assoc :id msg-id)))]
+    (assoc receipt
+           :reach reach
+           :expect (case reach
+                     :parked      "the target is parked in a wait: it is woken now and handed this message"
+                     :live        "the target session is bound: its next hive tool call carries this message in an ---INBOX--- block"
+                     :stored-only "no listener in this host: stored in HIVE_INBOX until the target binds (its next call) or reads it"))))
+
 (defn handle-send
-  "Publish `body` (alias `message`) to inbox `to`."
-  [{:keys [to body message from meta] :as params}]
-  (let [to   (blank->nil to)
-        body (if (some? body) body message)]
+  "Publish `body` (alias `message`) to inbox `to`, or resolve a project owner with `to_owner`."
+  [{:keys [to to_owner all body message from meta] :as params}]
+  (let [to       (blank->nil to)
+        to-owner (blank->nil to_owner)
+        body     (if (some? body) body message)
+        from     (or (blank->nil from)
+                     (resolve-inbox-id params (env-inbox))
+                     (blank->nil (:_caller_id params)))
+        send-all? (or (true? all)
+                      (and (string? all)
+                           (contains? #{"true" "yes" "1"}
+                                      (str/lower-case (str/trim all))))) ]
     (cond
-      (nil? to)   (mcp-error "inbox send: `to` (target inbox id) is required")
-      (nil? body) (mcp-error "inbox send: `body` (or `message`) is required")
-      :else
+      (and to to-owner)
+      (mcp-error "inbox send: `to` and `to_owner` cannot be used together [:inbox/conflicting-targets]")
+
+      (and (nil? to) (nil? to-owner))
+      (mcp-error "inbox send: `to` (target inbox id) or `to_owner` (project id) is required")
+
+      (nil? body)
+      (mcp-error "inbox send: `body` (or `message`) is required")
+
+      to
       (with-conn "send"
         (fn [conn]
-          ;; reach is read BEFORE the publish: a fast listener would already
-          ;; have woken a parked wait, and the answer would say :live
-          (let [reach   (mailbox/reach-of (or (inbox/safe-encode-inbox-id to) to))
-                receipt (inbox/send! conn (cond-> {:to to :body body
-                                                   :from (or (blank->nil from)
-                                                             (resolve-inbox-id params (env-inbox))
-                                                             (blank->nil (:_caller_id params)))}
-                                            (map? meta) (assoc :meta meta)
-                                            (blank->nil (:msg_id params)) (assoc :id (:msg_id params))))]
-            (assoc receipt
-                   :reach reach
-                   :expect (case reach
-                             :parked      "the target is parked in a wait: it is woken now and handed this message"
-                             :live        "the target session is bound: its next hive tool call carries this message in an ---INBOX--- block"
-                             :stored-only "no listener in this host: stored in HIVE_INBOX until the target binds (its next call) or reads it"))))))))
+          (send-to-inbox conn to body from meta (:msg_id params))))
+
+      :else
+      (let [project (presence-domain/canonical-project to-owner)
+            now (java.util.Date.)
+            owners (->> (presence-domain/owners-of (presence-store/all-cards) project)
+                        (filter #(presence-domain/live? % now presence-ttl-ms))
+                        vec)]
+        (cond
+          (empty? owners)
+          (mcp-error (str "inbox send: no live coordinator owns " (pr-str to-owner)
+                          "; file a kanban card on that project scope [:inbox/no-live-owner]"))
+
+          (and (> (count owners) 1) (not send-all?))
+          (mcp-error (str "inbox send: multiple live coordinators own " (pr-str to-owner)
+                          "; pass all=true to send to each [:inbox/ambiguous-owner] "
+                          (pr-str (mapv #(select-keys % [:inbox :title]) owners))))
+
+          :else
+          (with-conn "send"
+            (fn [conn]
+              (let [sent (mapv (fn [{:keys [inbox title]}]
+                                 (assoc (send-to-inbox conn inbox body from meta (:msg_id params))
+                                        :title title))
+                               owners)]
+                (if (= 1 (count sent))
+                  (first sent)
+                  {:sent sent :count (count sent)})))))))))
 
 (defn- truthy? [v]
   (or (true? v) (and (string? v) (contains? #{"true" "yes" "1"} (str/lower-case (str/trim v))))))
@@ -290,10 +334,12 @@
 
 (def tool-def
   {:name "inbox"
-   :description "Session inbox on HIVE_INBOX (JetStream): arm (ensure durable; re-arm keeps cursor; optional title and owns), send (to=<inbox> body), read (pull+ack, n, wait_ms), status (cursor, pending), who (list live coordinators by project or query)."
+   :description "Session inbox on HIVE_INBOX (JetStream): arm (ensure durable; re-arm keeps cursor; optional title and owns), send (to=<inbox> or to_owner=<project> body; all=true sends to every live owner when ambiguous), read (pull+ack, n, wait_ms), status (cursor, pending), who (list live coordinators by project or query)."
    :inputSchema {:type "object"
                  :properties {"inbox"   {:type "string" :description "[arm/read/status] Your stable inbox id (coordinator name). Default: HIVE_INBOX_ID"}
                               "to"      {:type "string" :description "[send] Target inbox id"}
+                              "to_owner" {:type "string" :description "[send] Resolve the live coordinator owning a project id or scope tag; use all=true when several owners should receive the message"}
+                              "all"     {:type "boolean" :description "[send] Send to every live owner when to_owner matches several coordinators"}
                               "body"    {:description "[send] Message body (any JSON value)"}
                               "from"    {:type "string" :description "[send] Sender inbox id (default: inbox)"}
                               "meta"    {:type "object" :description "[send] Extra metadata"}

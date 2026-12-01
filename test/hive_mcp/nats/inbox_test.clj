@@ -242,6 +242,76 @@
         (is (= {:coordinators [] :count 0}
                (json-payload (tool/handle-who {}))))))))
 
+(defn- owner-send [cards params]
+  (let [sent (atom [])]
+    (presence-store/with-store (presence-store/atom-store cards)
+      (fn []
+        (with-redefs [tool/connection (constantly ::conn)
+                      inbox/send! (fn [_ msg]
+                                    (swap! sent conj msg)
+                                    {:id (or (:id msg) "test-id")
+                                     :to (:to msg) :subject (str "hive.v1.inbox." (:to msg))
+                                     :seq (count @sent) :duplicate? false})
+                      mailbox/reach-of (constantly :stored-only)]
+          [(tool/handle-send params) @sent])))))
+
+(defn- owner-card [inbox title owns updated-at]
+  {:inbox inbox :agent-id (str "coordinator:" inbox) :title title
+   :owns owns :cwd "" :updated-at updated-at})
+
+(deftest inbox-send-resolves-only-live-project-owners
+  (let [now (java.util.Date.)
+        expired (java.util.Date. (- (.getTime now) (* 16 60 1000)))
+        cards [(owner-card "coordinator-live" "Live owner" ["scope:project:alpha"] now)
+               (owner-card "coordinator-old" "Expired owner" ["scope:project:alpha"] expired)
+               (owner-card "coordinator-other" "Other" ["beta"] now)]
+        [response sent] (owner-send cards {:to_owner "scope:project:alpha" :body "hello"})
+        result (json-payload response)]
+    (is (= ["coordinator-live"] (mapv :to sent)))
+    (is (= "coordinator-live" (:to result)))
+    (is (= "Live owner" (:title result)))
+    (is (= "hello" (:body (first sent))))))
+
+(deftest inbox-send-owner-refuses-no-live-owner
+  (let [now (java.util.Date.)
+        expired (java.util.Date. (- (.getTime now) (* 16 60 1000)))
+        [response sent] (owner-send [(owner-card "coordinator-old" "Old" ["alpha"] expired)]
+                                   {:to_owner "alpha" :body "hello"})]
+    (is (:isError response))
+    (is (str/includes? (:text response) ":inbox/no-live-owner"))
+    (is (str/includes? (:text response) "kanban card"))
+    (is (empty? sent))))
+
+(deftest inbox-send-owner-refuses-ambiguous-live-owners-unless-all
+  (let [now (java.util.Date.)
+        cards [(owner-card "coordinator-a" "First" ["scope:project:alpha"] now)
+               (owner-card "coordinator-b" "Second" ["scope:project:alpha"] now)]
+        [response sent] (owner-send cards {:to_owner "alpha" :body "hello"})]
+    (is (:isError response))
+    (is (str/includes? (:text response) ":inbox/ambiguous-owner"))
+    (is (str/includes? (:text response) "coordinator-a"))
+    (is (str/includes? (:text response) "First"))
+    (is (str/includes? (:text response) "coordinator-b"))
+    (is (str/includes? (:text response) "Second"))
+    (is (empty? sent)))
+  (let [now (java.util.Date.)
+        cards [(owner-card "coordinator-a" "First" ["scope:project:alpha"] now)
+               (owner-card "coordinator-b" "Second" ["scope:project:alpha"] now)]
+        [response sent] (owner-send cards {:to_owner "scope:project:alpha" :all true
+                                           :body "hello"})
+        result (json-payload response)]
+    (is (= 2 (:count result)))
+    (is (= #{"coordinator-a" "coordinator-b"} (set (map :to sent))))
+    (is (= #{"First" "Second"} (set (map :title (:sent result)))))))
+
+(deftest inbox-send-refuses-to-and-to-owner-together
+  (let [now (java.util.Date.)
+        [response sent] (owner-send [(owner-card "coordinator-a" "Owner" ["alpha"] now)]
+                                   {:to "coordinator-explicit" :to_owner "alpha" :body "hello"})]
+    (is (:isError response))
+    (is (str/includes? (:text response) ":inbox/conflicting-targets"))
+    (is (empty? sent))))
+
 (deftest auto-arm-only-arms-coordinator-sessions
   (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
                 inbox/arm! (fn [& _] {:armed? true})
