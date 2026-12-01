@@ -59,7 +59,8 @@
       (is (re-find #"`body`" (err-text (tool/handle-send {:to "x"})))))))
 
 (deftest swarm-routes-the-inbox-subdomain
-  (is (= #{:arm :send :read :status} (set (keys (:inbox swarm/canonical-handlers))))))
+  (is (= #{:arm :send :read :status :who} (set (keys (:inbox swarm/canonical-handlers)))))
+  (is (contains? (get-in swarm/tool-def [:inputSchema :properties]) "command")))
 
 ;; -- TC-S3: canonical inbox id encoding --------------------------------------
 
@@ -203,6 +204,43 @@
         (is (= ["scope:project:keep"] (:owns @stored)))
         (is (= "/tmp/new-cwd" (:cwd @stored)))
         (is (not= (:updated-at previous) (:updated-at @stored)))))))
+
+(defn- json-payload [response]
+  (json/read-str (:text response) :key-fn keyword))
+
+(deftest inbox-who-filters-project-query-expired-and-empty-roster
+  (let [now (java.util.Date.)
+        live-a {:inbox "coordinator-a" :agent-id "coordinator:a"
+                :title "Working on alpha" :owns ["scope:project:alpha"]
+                :cwd "/alpha" :updated-at now}
+        live-b {:inbox "coordinator-b" :agent-id "coordinator:b"
+                :title "Fixing beta" :owns ["scope:project:beta"]
+                :cwd "/beta" :updated-at now}
+        expired (assoc live-a :inbox "coordinator-old"
+                       :title "Old alpha" :updated-at (java.util.Date. (- (.getTime now) (* 16 60 1000))))
+        cards [live-a live-b expired]]
+    (presence-store/with-store (presence-store/atom-store cards)
+      (fn []
+        (testing "project filter"
+          (let [{:keys [coordinators count]} (json-payload (tool/handle-who {:project "alpha"}))]
+            (is (= 1 count))
+            (is (= ["coordinator-a"] (mapv :inbox coordinators)))))
+        (testing "query filter"
+          (let [{:keys [coordinators count]} (json-payload (tool/handle-who {:query "fixing"}))]
+            (is (= 1 count))
+            (is (= ["coordinator-b"] (mapv :inbox coordinators)))))
+        (testing "expired cards are hidden"
+          (let [{:keys [coordinators count]} (json-payload (tool/handle-who {:query "old"}))]
+            (is (zero? count))
+            (is (empty? coordinators))))
+        (testing "default limit is bounded and age is reported"
+          (let [{:keys [coordinators count]} (json-payload (tool/handle-who {}))]
+            (is (= 2 count))
+            (is (every? #(number? (:age-s %)) coordinators))))))
+    (presence-store/with-store (presence-store/atom-store [])
+      (fn []
+        (is (= {:coordinators [] :count 0}
+               (json-payload (tool/handle-who {}))))))))
 
 (deftest auto-arm-only-arms-coordinator-sessions
   (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)

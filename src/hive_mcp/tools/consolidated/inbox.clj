@@ -255,21 +255,42 @@
                            (some-> (inbox/safe-encode-inbox-id id) mailbox/status)
                            (assoc :binding (mailbox/status (inbox/safe-encode-inbox-id id)))))))
 
+(def ^:private presence-ttl-ms (* 15 60 1000))
+(defn handle-who
+  "List live coordinator presence cards, optionally filtered by project or query."
+  [{:keys [project query limit]}]
+  (let [now (java.util.Date.)
+        limit (or (->int limit) 25)
+        coordinators (->> (presence-domain/roster
+                           (presence-store/all-cards)
+                           now presence-ttl-ms
+                           {:project project :query query})
+                          (take (max 0 limit))
+                          (mapv (fn [card]
+                                  (assoc card :age-s
+                                         (/ (- (inst-ms now)
+                                               (inst-ms (:updated-at card)))
+                                            1000.0)))))]
+    (mcp-json {:coordinators coordinators
+               :count (count coordinators)})))
+
 (def ^:private Reply hive-mcp.tools.core/McpResponse)
 (m/=> handle-arm    [:=> [:cat [:maybe :map]] Reply])
 (m/=> handle-send   [:=> [:cat [:maybe :map]] Reply])
 (m/=> handle-read   [:=> [:cat [:maybe :map]] Reply])
 (m/=> handle-status [:=> [:cat [:maybe :map]] Reply])
+(m/=> handle-who [:=> [:cat [:maybe :map]] Reply])
 
 (def handlers
   {:arm    #'handle-arm
    :send   #'handle-send
    :read   #'handle-read
-   :status #'handle-status})
+   :status #'handle-status
+   :who    #'handle-who})
 
 (def tool-def
   {:name "inbox"
-   :description "Session inbox on HIVE_INBOX (JetStream): arm (ensure durable; re-arm keeps cursor; optional title and owns), send (to=<inbox> body), read (pull+ack, n, wait_ms), status (cursor, pending)."
+   :description "Session inbox on HIVE_INBOX (JetStream): arm (ensure durable; re-arm keeps cursor; optional title and owns), send (to=<inbox> body), read (pull+ack, n, wait_ms), status (cursor, pending), who (list live coordinators by project or query)."
    :inputSchema {:type "object"
                  :properties {"inbox"   {:type "string" :description "[arm/read/status] Your stable inbox id (coordinator name). Default: HIVE_INBOX_ID"}
                               "to"      {:type "string" :description "[send] Target inbox id"}
@@ -280,6 +301,9 @@
                               "n"       {:type "integer" :description "[read] Max messages (default 10, max 256)"}
                               "wait_ms" {:type "integer" :description "[read] Long-poll for the first message, ms (max 30000)"}
                               "recent"  {:type "boolean" :description "[read] Also return the last messages already delivered to your session (piggyback, ss wait or read), flagged with who took them"}
+                              "project" {:type "string" :description "[who] Filter coordinators by project id or scope tag"}
+                              "query"   {:type "string" :description "[who] Case-insensitive substring in title, owned projects or inbox"}
+                              "limit"   {:type "integer" :description "[who] Maximum coordinators (default 25)"}
                               "title"   {:type "string" :description "[arm] Current coordinator work title"}
                               "owns"    {:oneOf [{:type "array" :items {:type "string"}} {:type "string"}]
                                           :description "[arm] Owned project scope ids, as an array or comma-separated list"}}}})
