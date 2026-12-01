@@ -38,7 +38,8 @@
             [hive-mcp.tools.kanban.update :as kanban-update]
             [hive-mcp.tools.kanban.children :as children]
             [hive-mcp.tools.kanban.create-scope :as create-scope]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presence.hooks :as presence-hooks]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -331,15 +332,17 @@
   [{:keys [task_id new_status status id directory] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
-        result     (kanban-events/dispatch-move!
-                    (merge {:task-id task-id :new-status new-status :directory directory}
-                           (claim-params params)))]
+        result (kanban-events/dispatch-move!
+                (merge {:task-id task-id :new-status new-status :directory directory}
+                       (claim-params params)))]
     (if (r/ok? result)
-      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])]
+      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
+            claim (:claim content)]
+        (when (:owner claim)
+          (presence-hooks/claim-title! (:owner claim) (:title content)))
         (mcp-json (with-open-children (kt/task->slim {:id task-id :content content :tags tags})
                     task-id new-status)))
-      (mcp-error (or (:message result)
-                     (str "Move failed: " (:error result)))))))
+      (mcp-error (or (:message result) (str "Move failed: " (:error result)))))))
 
 (defn- edit*
   "Edit a kanban task's title/description/priority via the event bus, and
@@ -353,28 +356,26 @@
   (let [task-id    (or task_id id)
         new-status (or new_status status)
         tag-deltas? (or (seq add_tags) (seq remove_tags))
-        payload    {:task-id            task-id
-                    :title              title
-                    :description        description
-                    :append-description append_description
-                    :priority           priority
-                    ;; passed as given: dispatch coerces a tag string to [tag]
-                    ;; and refuses a bad shape or a reserved tag
-                    :add-tags           add_tags
-                    :remove-tags        remove_tags
-                    :agent-id           (or agent_id (swallow/attempt (ctx/current-agent-id)))
-                    :directory          directory}
-        result     (if new-status
-                     (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status)
-                                                            (claim-params params)))
-                     (kanban-events/dispatch-edit! payload))]
+        payload {:task-id task-id :title title :description description
+                 :append-description append_description :priority priority
+                 ;; passed as given: dispatch coerces a tag string to [tag]
+                 ;; and refuses a bad shape or a reserved tag
+                 :add-tags add_tags :remove-tags remove_tags
+                 :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
+                 :directory directory}
+        result (if new-status
+                 (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status)
+                                                        (claim-params params)))
+                 (kanban-events/dispatch-edit! payload))]
     (if (r/ok? result)
-      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])]
+      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
+            claim (:claim content)]
+        (when (:owner claim)
+          (presence-hooks/claim-title! (:owner claim) (:title content)))
         (mcp-json (with-open-children (cond-> (kt/task->slim {:id task-id :content content :tags tags})
                                         tag-deltas? (assoc :tags tags))
                     task-id new-status)))
-      (mcp-error (or (:message result)
-                     (str "Edit failed: " (:error result)))))))
+      (mcp-error (or (:message result) (str "Edit failed: " (:error result)))))))
 
 (defn- update*
   "Route a `kanban update` call to a status move, a content edit, or both.
