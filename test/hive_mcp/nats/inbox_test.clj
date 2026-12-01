@@ -155,10 +155,17 @@
       (is (= {:published? false :reason :store-down} (:presence result))))))
 
 (deftest explicit-inbox-arm-publishes-title-and-owns
-  (let [stored (atom nil)]
+  (let [stored (atom nil)
+        previous {:inbox "coordinator-abc123"
+                  :agent-id "coordinator:abc123"
+                  :title "Prior work"
+                  :owns ["scope:project:prior"]
+                  :cwd "/old"
+                  :updated-at #inst "2026-12-01T11:00:00.000-00:00"}]
     (binding [hive-mcp.context.request/*request-ctx* {:directory "/tmp/hive-mcp" :project-id "hive-mcp"}]
       (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
                     inbox/arm! (fn [_ id] {:inbox id :armed? true})
+                    presence-store/fetch-card (fn [_] previous)
                     presence-store/put-card! (fn [card] (reset! stored card) card)
                     sense-republish/bind-inbox! (fn [& _] nil)
                     sense-adapters/start! (fn [& _] nil)
@@ -166,11 +173,36 @@
                     mailbox/inbox-of-caller (fn [_] nil)
                     mailbox/status (fn [& _] {:bound? false})]
         (tool/handle-arm {:inbox "coordinator:abc123" :_caller_id "coordinator:abc123"
-                          :title "  Doing work " :owns ["scope:project:a" "scope:project:b"]})
+                          :title "  Doing work " :owns ["a" "scope:project:b"]})
         (is (= "Doing work" (:title @stored)))
         (is (= ["scope:project:a" "scope:project:b"] (:owns @stored)))
         (is (= "coordinator:abc123" (:agent-id @stored)))
-        (is (= "/tmp/hive-mcp" (:cwd @stored)))))))
+        (is (= "/tmp/hive-mcp" (:cwd @stored)))
+        (is (instance? java.util.Date (:updated-at @stored)))))))
+
+(deftest explicit-inbox-arm-preserves-omitted-title-and-owns
+  (let [stored (atom nil)
+        previous {:inbox "coordinator-abc123"
+                  :agent-id "coordinator:abc123"
+                  :title "Keep this title"
+                  :owns ["scope:project:keep"]
+                  :cwd "/old"
+                  :updated-at #inst "2026-12-01T11:00:00.000-00:00"}]
+    (binding [hive-mcp.context.request/*request-ctx* {:directory "/tmp/new-cwd" :project-id "new-project"}]
+      (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                    inbox/arm! (fn [_ id] {:inbox id :armed? true})
+                    presence-store/fetch-card (fn [_] previous)
+                    presence-store/put-card! (fn [card] (reset! stored card) card)
+                    sense-republish/bind-inbox! (fn [& _] nil)
+                    sense-adapters/start! (fn [& _] nil)
+                    hive-mcp.tools.consolidated.inbox/channel-port (constantly nil)
+                    mailbox/inbox-of-caller (fn [_] nil)
+                    mailbox/status (fn [& _] {:bound? false})]
+        (tool/handle-arm {:inbox "coordinator:abc123" :_caller_id "coordinator:abc123"})
+        (is (= "Keep this title" (:title @stored)))
+        (is (= ["scope:project:keep"] (:owns @stored)))
+        (is (= "/tmp/new-cwd" (:cwd @stored)))
+        (is (not= (:updated-at previous) (:updated-at @stored)))))))
 
 (deftest auto-arm-only-arms-coordinator-sessions
   (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)

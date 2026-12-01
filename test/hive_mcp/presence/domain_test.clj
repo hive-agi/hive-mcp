@@ -51,8 +51,9 @@
     (let [c (d/card (mk "a" :title (apply str (repeat 300 "y"))))]
       (is (= d/title-max-length (count (:title c))))
       (is (m/validate d/PresenceCard c))))
-  (testing "owns trimmed, de-blanked, de-duplicated, order kept"
-    (is (= ["b" "a"] (:owns (d/card (mk "x" :owns [" b" "" "a" "b "]))))))
+  (testing "owns values are canonical scope tags, trimmed, de-blanked, de-duplicated"
+    (is (= ["scope:project:b" "scope:project:a"]
+           (:owns (d/card (mk "x" :owns [" b" "" "scope:project:a" "b "]))))))
   (testing "absent owns and cwd get defaults"
     (let [c (d/card (dissoc (mk "x") :owns :cwd))]
       (is (= [] (:owns c)))
@@ -88,13 +89,14 @@
 ;; -----------------------------------------------------------------------------
 
 (deftest matching
-  (let [c (mk "Inbox-Alpha" :title "Fixing ClojureWasm regex" :owns ["cljw" "hive-mcp"])]
+  (let [c (mk "Inbox-Alpha" :title "Fixing ClojureWasm regex" :owns ["scope:project:cljw" "scope:project:hive-mcp"])]
     (testing "empty filter matches everything"
       (is (d/matches? c {}))
       (is (d/matches? c {:project nil :query nil}))
       (is (d/matches? c {:project "" :query "  "})))
-    (testing "project is an exact membership in owns"
+    (testing "project input is canonicalized before exact membership in owns"
       (is (d/matches? c {:project "cljw"}))
+      (is (d/matches? c {:project "scope:project:cljw"}))
       (is (not (d/matches? c {:project "cl"})))
       (is (not (d/matches? c {:project "other"}))))
     (testing "query is a case-insensitive substring over title, owns and inbox"
@@ -114,23 +116,25 @@
 ;; -----------------------------------------------------------------------------
 
 (deftest owners-lookup
-  (let [old (mk "old" :owns ["p"] :updated-at (at -2000))
-        new (mk "new" :owns ["p" "q"] :updated-at (at -10))
-        oth (mk "oth" :owns ["q"])]
+  (let [old (mk "old" :owns ["scope:project:p"] :updated-at (at -2000))
+        new (mk "new" :owns ["scope:project:p" "scope:project:q"] :updated-at (at -10))
+        oth (mk "oth" :owns ["scope:project:q"])]
     (is (= ["new" "old"] (map :inbox (d/owners-of [old oth new] "p"))))
+    (is (= ["new" "old"] (map :inbox (d/owners-of [old oth new] "scope:project:p"))))
     (is (= [] (d/owners-of [old oth new] "zzz")))
     (is (= [] (d/owners-of [] "p")))
     (testing "owners-of ignores liveness; roster applies it"
       (is (= ["new" "old"] (map :inbox (d/owners-of [old new] "p")))))))
 
 (deftest roster-live-filtered-newest-first
-  (let [a (mk "a" :owns ["p"] :updated-at (at -100))
-        b (mk "b" :owns ["p"] :updated-at (at -10) :title "Presence")
-        c (mk "c" :owns ["q"] :updated-at (at -50))
-        stale (mk "stale" :owns ["p"] :updated-at (at -100000))
+  (let [a (mk "a" :owns ["scope:project:p"] :updated-at (at -100))
+        b (mk "b" :owns ["scope:project:p"] :updated-at (at -10) :title "Presence")
+        c (mk "c" :owns ["scope:project:q"] :updated-at (at -50))
+        stale (mk "stale" :owns ["scope:project:p"] :updated-at (at -100000))
         cards [a stale c b]]
     (is (= ["b" "c" "a"] (map :inbox (d/roster cards t0 1000 {}))))
     (is (= ["b" "a"] (map :inbox (d/roster cards t0 1000 {:project "p"}))))
+    (is (= ["b" "a"] (map :inbox (d/roster cards t0 1000 {:project "scope:project:p"}))))
     (is (= ["b"] (map :inbox (d/roster cards t0 1000 {:query "presence"}))))
     (is (= ["b" "c" "a" "stale"] (map :inbox (d/roster cards t0 1000000 {}))))
     (is (= [] (d/roster [] t0 1000 {})))))

@@ -35,6 +35,20 @@
    [:cwd :string]
    [:updated-at inst?]])
 
+(defn canonical-project
+  "Canonicalize a bare project id or `scope:project:<id>` tag to the scope tag."
+  [project]
+  (when (string? project)
+    (let [prefix "scope:project:"
+          value (str/trim project)
+          value (if (str/starts-with? value prefix)
+                  (subs value (count prefix))
+                  value)]
+      (when-not (str/blank? value)
+        (str prefix value)))))
+
+(m/=> canonical-project [:=> [:cat [:maybe :string]] [:maybe :string]])
+
 (def CardInput
   "What `card` accepts: the card keys, loosely typed; it normalises them."
   [:map
@@ -76,10 +90,10 @@
         t))))
 
 (defn- normalise-owns
-  "Trimmed, non-blank, de-duplicated, first-seen order."
+  "Canonical project scope tags, de-blanked, de-duplicated, first-seen order."
   [owns]
   (->> owns
-       (keep #(let [s (some-> % str/trim)] (when-not (str/blank? s) s)))
+       (keep canonical-project)
        distinct
        vec))
 
@@ -116,9 +130,9 @@
 (m/=> live? [:=> [:cat PresenceCard inst? [:int {:min 0}]] :boolean])
 
 (defn matches?
-  "True when the card satisfies the filter. :project is exact membership in :owns; :query is a case-insensitive substring in the title, owns values, or inbox. Missing/nil/blank filter values match all."
+  "True when the card satisfies the filter. :project is canonicalized then matched exactly in :owns; :query is a case-insensitive substring in the title, owns values, or inbox. Missing/nil/blank filter values match all."
   [card {:keys [project query]}]
-  (let [project (blank->nil project)
+  (let [project (canonical-project project)
         query (some-> query str/trim blank->nil str/lower-case)]
     (boolean
      (and (or (nil? project)
@@ -130,12 +144,13 @@
 (m/=> matches? [:=> [:cat PresenceCard Filter] :boolean])
 
 (defn owners-of
-  "Cards whose :owns contains the exact project scope, newest first. This is a pure ownership lookup and does not apply TTL filtering."
+  "Cards whose :owns contains the canonical project scope, newest first. This is a pure ownership lookup and does not apply TTL filtering."
   [cards project]
-  (->> cards
-       (filter #(some #{project} (:owns %)))
-       newest-first
-       vec))
+  (let [project (canonical-project project)]
+    (->> cards
+         (filter #(and project (some #{project} (:owns %))))
+         newest-first
+         vec)))
 
 (m/=> owners-of [:=> [:cat Cards :string] [:vector PresenceCard]])
 

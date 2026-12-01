@@ -50,16 +50,22 @@
        {:inbox id
         :agent-id (str "coordinator:" session)
         :title title
-        :owns (or (seq (owns-values owns))
-                  (when (and project-id (not= "global" project-id))
-                    [(project-scope/scope->tag project-id)]))
+        :owns (if (some? owns)
+                (owns-values owns)
+                (when (and project-id (not= "global" project-id))
+                  [(project-scope/scope->tag project-id)]))
         :cwd (or directory "")
         :updated-at (java.util.Date.)}))))
 
 (defn- publish-presence! [id caller title owns]
   (try
-    (if-let [card (presence-card id caller title owns)]
-      (do (presence-store/put-card! card) {:published? true})
+    (if-let [session (audience/coordinator-session caller)]
+      (let [previous (presence-store/fetch-card id)
+            card (presence-card id caller
+                                (if (some? title) title (:title previous))
+                                (if (some? owns) owns (:owns previous)))]
+        (presence-store/put-card! card)
+        {:published? true})
       {:published? false :reason :not-a-coordinator-session})
     (catch Throwable t
       {:published? false
