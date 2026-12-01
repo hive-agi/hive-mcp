@@ -104,7 +104,7 @@
 (defn- newest-first
   "Newest :updated-at first; ties are deterministically ordered by inbox id."
   [cards]
-  (sort-by (juxt (comp - millis :updated-at) :inbox) cards))
+  (sort-by (juxt (comp -' millis :updated-at) :inbox) cards))
 
 (defn- blank->nil [s] (when-not (str/blank? s) s))
 
@@ -128,7 +128,9 @@
 (defn live?
   "True when the card was updated within `ttl-ms` of `now` (inclusive). Future timestamps count as live; negative TTLs are not accepted by the contract."
   [card now ttl-ms]
-  (<= (- (millis now) (millis (:updated-at card))) ttl-ms))
+  ;; -' promotes instead of throwing: instants at the far ends of the long
+  ;; range (a generated or corrupt card) must not overflow the age.
+  (<= (-' (millis now) (millis (:updated-at card))) ttl-ms))
 
 (m/=> live? [:=> [:cat PresenceCard inst? [:int {:min 0}]] :boolean])
 
