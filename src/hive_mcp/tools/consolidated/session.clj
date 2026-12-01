@@ -182,7 +182,7 @@
    background crystallization use that one value. Kanban 20261002152638-34671747."
   [{:keys [directory] :as params}]
   (let [directory (or directory (ctx/current-directory))
-        agent-id (crystal/resolve-agent params)]
+        agent-id  (crystal/resolve-agent params)]
     (log/info "session-wrap: START (async)" {:agent agent-id :directory directory})
     (presence-hooks/remove-for-agent! agent-id)
     (wrap-async! agent-id directory)

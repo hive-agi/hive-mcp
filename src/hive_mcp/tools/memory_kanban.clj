@@ -323,9 +323,14 @@
 (m/=> claim-params [:=> [:cat [:maybe :map]] [:map [:owner [:maybe :string]] [:steal-claim? :boolean]]])
 
 (defn- move*
-  "Soft-transition a kanban task to a new status via the event bus."
+  "Soft-transition a kanban task to a new status via the event bus.
+   On success, return a slim view derived from the committed effect
+   payload instead of doing an immediate backend read. Some vector
+   backends are read-after-write eventual here, so reading the entry
+   back can echo the old status even though the write succeeded.
+   A move to done also lists the card's open KG children."
   [{:keys [task_id new_status status id directory] :as params}]
-  (let [task-id (or task_id id)
+  (let [task-id    (or task_id id)
         new-status (or new_status status)
         result (kanban-events/dispatch-move!
                 (merge {:task-id task-id :new-status new-status :directory directory}
@@ -340,14 +345,21 @@
       (mcp-error (or (:message result) (str "Move failed: " (:error result)))))))
 
 (defn- edit*
-  "Edit a task and optionally move its status in one commit."
+  "Edit a kanban task's title/description/priority via the event bus, and
+   with a status given move it in the SAME commit (`dispatch-update!`): the
+   store takes the whole update or none of it (kanban 20261020212530-132e3ea7).
+   Like `move*`, the slim view is derived from the committed effect payload
+   rather than a read-back, because some vector backends are eventual here.
+   A move to done also lists the card's open KG children."
   [{:keys [task_id id new_status status title description append_description priority directory agent_id
            add_tags remove_tags] :as params}]
-  (let [task-id (or task_id id)
+  (let [task-id    (or task_id id)
         new-status (or new_status status)
         tag-deltas? (or (seq add_tags) (seq remove_tags))
         payload {:task-id task-id :title title :description description
                  :append-description append_description :priority priority
+                 ;; passed as given: dispatch coerces a tag string to [tag]
+                 ;; and refuses a bad shape or a reserved tag
                  :add-tags add_tags :remove-tags remove_tags
                  :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
                  :directory directory}

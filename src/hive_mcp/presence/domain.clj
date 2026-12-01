@@ -113,7 +113,7 @@
 ;; =============================================================================
 
 (defn card
-  "Build a normalised PresenceCard."
+  "Build a normalised PresenceCard: title is one-line, trimmed (blank or absent is nil, cut at 120 characters), owns trimmed, de-blanked and de-duplicated, cwd defaults to \"\"."
   [{:keys [inbox agent-id title title-source owns cwd updated-at]}]
   (cond-> {:inbox inbox
            :agent-id agent-id

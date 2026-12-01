@@ -209,6 +209,31 @@
         (is (= "/tmp/new-cwd" (:cwd @stored)))
         (is (not= (:updated-at previous) (:updated-at @stored)))))))
 
+(deftest explicit-owns-always-writes-within-refresh-window
+  (let [previous {:inbox "coordinator-abc123"
+                  :agent-id "coordinator:abc123"
+                  :title "Keep this title"
+                  :owns ["scope:project:old"]
+                  :cwd "/old"
+                  :updated-at (java.util.Date. 1000)}
+        isolated (presence-store/atom-store [previous])]
+    (binding [hive-mcp.context.request/*request-ctx* {:directory "/tmp/new-cwd" :project-id "new-project"}]
+      (presence-store/with-store isolated
+        (fn []
+          (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly ::conn)
+                        inbox/arm! (fn [_ id] {:inbox id :armed? true})
+                        sense-republish/bind-inbox! (fn [& _] nil)
+                        sense-adapters/start! (fn [& _] nil)
+                        hive-mcp.tools.consolidated.inbox/channel-port (constantly nil)
+                        mailbox/inbox-of-caller (fn [_] nil)
+                        mailbox/status (fn [& _] {:bound? false})]
+            (tool/handle-arm {:inbox "coordinator:abc123" :_caller_id "coordinator:abc123"
+                              :owns "new-project"})
+            (let [stored (presence-store/fetch-card "coordinator-abc123")]
+              (is (= ["scope:project:new-project"] (:owns stored)))
+              (is (= "Keep this title" (:title stored)))
+              (is (not= (:updated-at previous) (:updated-at stored))))))))))
+
 (defn- json-payload [response]
   (json/read-str (:text response) :key-fn keyword))
 

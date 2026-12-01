@@ -62,3 +62,19 @@
              {:title "Current task" :project-id "hive-mcp"}
              :progress "s-1" (java.util.Date.))]
     (is (= "Current task" (:title row)))))
+
+(deftest title-for-agent-fetches-only-coordinator-inbox
+  (let [calls     (atom [])
+        titled    (card "coordinator-session1" "coordinator:session1" "A title")
+        recording (reify store/PresenceStore
+                    (put! [_ c] c)
+                    (fetch [_ inbox] (swap! calls conj inbox) titled)
+                    (all [_] (throw (ex-info "must not enumerate" {})))
+                    (remove! [_ _] nil))]
+    (store/with-store recording
+      (fn []
+        (is (= "A title" (hooks/title-for-agent "coordinator:session1")))
+        (is (= ["coordinator-session1"] @calls))
+        (reset! calls [])
+        (is (nil? (hooks/title-for-agent "ling:session1")))
+        (is (empty? @calls))))))

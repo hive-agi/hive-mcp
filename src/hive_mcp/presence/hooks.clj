@@ -46,7 +46,8 @@
       (count cards))))
 
 (defn title-for-agent
-  "Current title for an agent's presence card, or nil."
+  "Current title for a coordinator agent's presence card, or nil."
   [agent-id]
-  (some->> (store/all-cards)
-           (some #(when (= agent-id (:agent-id %)) (:title %)))))
+  (when (and (string? agent-id) (str/starts-with? agent-id "coordinator:"))
+    (let [inbox (str/replace-first agent-id ":" "-")]
+      (:title (store/fetch-card inbox)))))
