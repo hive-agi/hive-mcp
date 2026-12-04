@@ -328,6 +328,18 @@
     {:names  (into #{} (map :name) named)
      :hidden (into #{} (comp (filter :deprecated) (map :name)) named)}))
 
+(defn- registered-tool-props
+  "The ::cli/tool-props port: the :inputSchema :properties the advertised tool
+   named TOOL-NAME declares, or nil. Resolved SOFTLY, as
+   `registered-root-names` is; read only when a `<command> help` is answered."
+  [tool-name]
+  (some (fn [t]
+          (when (= tool-name (:name t))
+            (get-in t [:inputSchema :properties])))
+        (or (some-> (requiring-resolve 'hive-mcp.tools.registry/advertised-tool-defs)
+                    (apply []))
+            [])))
+
 (defn- with-contribution-meta
   "HANDLERS with ADDON-CMDS' root keys recorded as ::cli/opaque-roots, the
    ::cli/verb-oracle port bound to TOOL-NAME's contributions, TOOL-NAME as
@@ -339,7 +351,8 @@
                   (update ::cli/opaque-roots (fnil into #{}) (keys addon-cmds))
                   (assoc ::cli/verb-oracle (partial contributed-verbs tool-name)
                          ::cli/tool-name tool-name
-                         ::cli/root-oracle registered-root-names))))
+                         ::cli/root-oracle registered-root-names
+                         ::cli/tool-props (partial registered-tool-props tool-name)))))
 
 (defn build-composite-handler
   "Build a handler fn that dispatches to contributed addon handlers only.
