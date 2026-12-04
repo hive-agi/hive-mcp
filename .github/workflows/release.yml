@@ -32,6 +32,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
       - uses: DeLaGuardo/setup-clojure@13.7.0
         with:
           cli: '1.12.5.1664'
