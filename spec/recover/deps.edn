@@ -30,4 +30,5 @@
   ;; Interactive REPL on the generated spec (dev/ probes).
   :dev
   {:extra-paths ["dev" "lib/clojure/src-generated"]
-   :extra-deps {org.clojure/test.check {:mvn/version "1.1.3"}}}}}
+   :extra-deps {org.clojure/test.check {:mvn/version "1.1.3"}
+                nrepl/nrepl {:mvn/version "1.3.1"}}}}}
