@@ -688,6 +688,94 @@
     (update response :text boot-health/with-notice)
     response))
 
+(defn- tag-tokens
+  "The lower-cased words of the leading `[...]` tag of DESC, or nil when DESC
+   carries no tag."
+  [desc]
+  (when-let [[_ tag] (re-find #"^\s*\[([^\]]*)\]" (str desc))]
+    (set (remove str/blank? (str/split (str/lower-case tag) #"[\s/|,]+")))))
+
+(defn- params-for-verb
+  "{:own {param spec} :shared [param ...]} over the tool PROPS for VERB: :own
+   the params whose leading tag names VERB, :shared the untagged ones."
+  [props verb]
+  (let [verb (str/lower-case (str verb))]
+    (reduce-kv (fn [acc k spec]
+                 (let [tokens (when (map? spec) (tag-tokens (prop-get spec :description)))]
+                   (cond
+                     (nil? tokens)           (update acc :shared conj (name k))
+                     (contains? tokens verb) (assoc-in acc [:own k] spec)
+                     :else                   acc)))
+               {:own {} :shared []}
+               (if (map? props) props {}))))
+
+(defn- doc-summary
+  "The first paragraph of HANDLER's :doc metadata on one line, or nil."
+  [handler]
+  (some-> (:doc (meta handler)) str str/trim not-empty
+          (str/split #"\n\s*\n") first (str/replace #"\s+" " ")))
+
+(defn- command-help-response
+  "Help for the command at PATH, whose handler is HANDLER, without calling it:
+   its CommandDoc from the ::command-docs port when the tree documents it,
+   else its doc and the params of the ::tool-props port tagged with its verb."
+  [handlers path handler]
+  (let [cmd       (str/join " " (map name path))
+        tool-name (::tool-name (meta handlers))
+        doc       (get (command-docs handlers) cmd)]
+    {:type "text"
+     :text (if doc
+             (format-command-help tool-name cmd doc)
+             (let [port  (::tool-props (meta handlers))
+                   props (when (ifn? port) (swallow/attempt (port)))
+                   {:keys [own shared]} (params-for-verb props (name (peek (vec path))))]
+               (str (format-command-help tool-name cmd {:summary (doc-summary handler) :params own})
+                    (when (seq shared)
+                      (str "\n    Shared params: " (str/join ", " (sort shared)))))))}))
+
+(defn- delegates-rest?
+  "Does the handler RESOLUTION reached route the rest of the command itself: a
+   `:_handler` of a subtree that enumerates no verbs, or an opaque root leaf?"
+  [handlers {:keys [handler path-used]}]
+  (let [node (subtree-at handlers path-used)]
+    (boolean
+     (and handler
+          (if (map? node)
+            (empty? (remove #{:_handler :help} (keys node)))
+            (and (= 1 (count path-used))
+                 (contains? (set (delegating-subdomains handlers)) (first path-used))))))))
+
+(defn- trailing-help
+  "The answer to PATH ending in `help` below the root, or nil when the normal
+   dispatch answers it: a `help` leaf of the tree, or a handler that routes the
+   rest of the command itself. A command PATH names answers its help without
+   being called; a PATH whose words before `help` name no command answers an
+   error naming the nearest commands."
+  [handlers path cmd-str {:keys [handler path-used remaining] :as resolution}]
+  (let [prefix     (pop path)
+        prefix-str (str/join " " (map name prefix))
+        leaf-at?   (fn [{:keys [handler path-used remaining]} p]
+                     (and handler (= p path-used) (= [:help] remaining)
+                          (not (map? (subtree-at handlers path-used)))))]
+    (cond
+      (and handler (= :help (peek path-used)) (empty? remaining)) nil
+      (and (= prefix path-used) (map? (subtree-at handlers path-used))) nil
+      (delegates-rest? handlers resolution) nil
+      (leaf-at? resolution prefix) (command-help-response handlers prefix handler)
+      :else
+      (let [whole (auto-qualified-command (str/trim cmd-str) handlers)
+            whole-r (when whole (resolve-handler handlers (parse-command whole)))
+            q     (auto-qualified-command prefix-str handlers)
+            q-path (when q (conj (parse-command q) :help))
+            q-r   (when q (resolve-handler handlers q-path))]
+        (cond
+          (and whole-r (delegates-rest? handlers whole-r)) nil
+          (and q-r (leaf-at? q-r (pop q-path)))
+          (command-help-response handlers (pop q-path) (:handler q-r))
+          :else
+          (with-subtree-listing (unknown-command-error cmd-str handlers)
+            handlers (vec (take (count prefix) path-used))))))))
+
 (defn make-cli-handler
   "Create a CLI-style handler that dispatches on :command param.
 
@@ -758,6 +846,12 @@
            (and (= 2 (count path)) (= :help (first path)) (not (contains? handlers :help))
                 (leaf-command-help handlers (name (second path))))
            (leaf-command-help handlers (name (second path)))
+
+           ;; `<command> help` below the root
+           (and (< 1 (count path)) (= :help (peek path))
+                (trailing-help handlers path cmd-str (resolve-handler handlers path)))
+           (with-degraded-notice
+             (trailing-help handlers path cmd-str (resolve-handler handlers path)))
 
            ;; Normal dispatch via n-depth resolve-handler
            :else
