@@ -133,6 +133,18 @@ jobs:
         with:
           bb: '1.13.230'
 
+      # Caches the resolved dependency tree across runs, keyed on the files
+      # that declare it.
+      - name: Cache Maven and gitlibs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+          key: deps-${{ runner.os }}-${{ hashFiles('deps.edn', 'bb.edn') }}
+          restore-keys: |
+            deps-${{ runner.os }}-
+
       - name: Run launcher test
         run: timeout 300 bin/hive-mcp-launcher-test.sh
 
