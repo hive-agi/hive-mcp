@@ -39,8 +39,8 @@ jobs:
       - name: Setup Clojure
         uses: DeLaGuardo/setup-clojure@13.7.0
         with:
-          cli: '1.12.5.1664'
-          clj-kondo: '2026.07.24'
+          cli: '1.12.7.1681'
+          clj-kondo: '2026.10.26'
 
       # test-swarm/ is linted here although :test-unit never loads it: the
       # lint is static, so it needs no swarm addon on a classpath.
@@ -131,7 +131,7 @@ jobs:
       - name: Setup Babashka
         uses: DeLaGuardo/setup-clojure@13.7.0
         with:
-          bb: 'latest'
+          bb: '1.13.230'
 
       - name: Run launcher test
         run: timeout 300 bin/hive-mcp-launcher-test.sh

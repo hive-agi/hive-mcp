@@ -40,7 +40,7 @@ jobs:
 
       - uses: DeLaGuardo/setup-clojure@13.7.0
         with:
-          cli: '1.12.5.1664'
+          cli: '1.12.7.1681'
 
       # Gate BEFORE the deploy, as every other hive repo does: a published
       # pom is immutable on Clojars, so a red suite must never be able to
