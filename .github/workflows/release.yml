@@ -28,11 +28,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: DeLaGuardo/setup-clojure@13.2
+      - uses: DeLaGuardo/setup-clojure@13.7.0
         with:
           cli: '1.12.5.1664'
 
@@ -108,7 +108,7 @@ jobs:
           fi
 
       - name: GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.notes.outputs.version }}
           name: v${{ steps.notes.outputs.version }}
