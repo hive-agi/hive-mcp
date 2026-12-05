@@ -114,16 +114,22 @@
 
 (deftest subscription-only-models-test
   (let [reg       model/seed-registry
+        ;; Gemini is the fourth subscription family: bare, google/-spelled and
+        ;; gemini/-spelled ids all belong on the CLI login, never a keyed key.
         expensive ["claude-sonnet-5" "claude-opus-4-8" "Claude-Opus-5-5" "anthropic/claude-opus-4-7"
                    "openai-gpt-6-sol" "openai-gpt-55-pro" "gpt-6-luna" "openai/gpt-5.5" "o3"
                    "openai-o4-mini" "openai/o3-mini" "kimi-k3" "kimi-k2-7-code"
-                   "moonshotai/kimi-k2.6" "moonshot-v1-8k"]
+                   "moonshotai/kimi-k2.6" "moonshot-v1-8k"
+                   "gemini-3-8-flash" "google/gemini-2.5-pro" "gemini/gemini-2.5-flash"]
         cheap     ["z-ai-glm-5-3-flash" "deepseek-v4-1-flash" "openai-gpt-oss-120b" "openai/gpt-oss-120b"
                    "qwen3-coder-480b-a35b-instruct-turbo" "mistral-small-3-2-24b-instruct"
-                   "deepseek/deepseek-v3.2" "z-ai/glm-5.1" "minimax/minimax-m2.7" "gemini-3-8-flash"]
+                   "deepseek/deepseek-v3.2" "z-ai/glm-5.1" "minimax/minimax-m2.7"
+                   ;; other Google models are NOT the Gemini family and MUST
+                   ;; keep riding a keyed provider
+                   "google/gemma-3-27b-it" "google/codegemma-7b"]
         keyed     (for [[k e] reg :when (and (model/openai-compat? e) (:secret-key e))] k)]
 
-    (testing "every keyed OpenAI-compat entry refuses the Claude, GPT and Kimi families"
+    (testing "every keyed OpenAI-compat entry refuses the Claude, GPT, Kimi and Gemini families"
       (is (seq keyed))
       (doseq [k keyed m expensive]
         (is (= :model-denied-for-provider (:error (policy/model-refusal reg k m)))
@@ -134,7 +140,8 @@
         (is (nil? (policy/model-refusal reg k m)) (str k " " m))))
 
     (testing "a ling whose agent-type default is Venice sends the families to OAuth, never to Venice"
-      (doseq [[m oauth] [["gpt-6-sol" :chatgpt] ["kimi-k3" :kimi] ["claude-opus-4-8" :anthropic]]]
+      (doseq [[m oauth] [["gpt-6-sol" :chatgpt] ["kimi-k3" :kimi] ["claude-opus-4-8" :anthropic]
+                         ["gemini-3-8-flash" :gemini]]]
         (let [{:keys [provider model]} (policy/resolve-routing
                                         reg {:model m :type-defaults {:provider :venice
                                                                       :model "z-ai-glm-5-3-flash"}})]
@@ -147,8 +154,9 @@
           (is (= :venice provider) m)
           (is (some? (policy/model-refusal reg provider model)) m))))
 
-    (testing "an explicit OpenRouter spawn cannot reach Claude or Kimi either"
-      (doseq [m ["openrouter:anthropic/claude-sonnet-4.6" "openrouter:moonshotai/kimi-k2.6"]]
+    (testing "an explicit OpenRouter spawn cannot reach Claude, Kimi or Gemini either"
+      (doseq [m ["openrouter:anthropic/claude-sonnet-4.6" "openrouter:moonshotai/kimi-k2.6"
+                 "openrouter:google/gemini-2.5-pro"]]
         (let [{:keys [provider model]} (policy/resolve-routing reg {:model m})]
           (is (= :openrouter provider) m)
           (is (some? (policy/model-refusal reg provider model)) m)))

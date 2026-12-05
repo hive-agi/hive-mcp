@@ -196,10 +196,12 @@
    "(^|/)(openai-)?gpt-(?!oss)" "^openai/(?!gpt-oss)" "(^|/)(openai-)?o[1-9](-|$)"
    "chatgpt" "codex"
    "kimi" "moonshot"
-   ;; Gemini: the gemini-* family, bare or as google/ or gemini/ spells it, so
-   ;; a keyed OpenAI-compat provider refuses it unless config says otherwise.
-   ;; The Google OpenAI shim is reachable as :gemini itself, not here.
-   "gemini" "^google/"])
+   ;; Gemini: the gemini-* FAMILY only, bare or as google/ or gemini/ spells
+   ;; it, so a keyed OpenAI-compat provider refuses it unless config says
+   ;; otherwise. Other Google models (gemma-, codegemma-, imagen-) are NOT the
+   ;; Gemini family: they have no subscription route and stay on a keyed
+   ;; provider, so a bare "^google/" would strand them.
+   "^gemini-" "^gemini[:/]" "^google/gemini-"])
 
 (def seed-registry
   "Known LLM providers, as a SEED.

@@ -24,7 +24,14 @@
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
-(def ^:private keys [:gemini :google])
+;; Named `gemini-keys`, not `keys`: a bare `keys` shadowed clojure.core/keys
+;; in this namespace and clj-kondo flagged every use.
+(def ^:private gemini-keys [:gemini :google])
+
+(def ^:private token-shaped
+  "A token-shaped run of at least 30 id characters: what a leaked credential
+   would look like if one ever reached an answer or a log line."
+  #"[A-Za-z0-9_\-]{30,}")
 
 (defn- with-empty-config
   "Run F over a config that seeds nothing of its own, so the assertions read the
@@ -47,7 +54,7 @@
 (deftest both-spellings-are-registered-dispatch-routed-test
   (with-empty-config
     (fn []
-      (doseq [k keys]
+      (doseq [k gemini-keys]
         (testing (str k " is a dispatch-routed, keyless subscription entry")
           (let [entry (get (provider/effective-registry) k)]
             (is (some? entry) "the seed carries it")
@@ -68,7 +75,7 @@
   (with-empty-config
     (fn []
       (let [order (set (provider/effective-priority))]
-        (doseq [k keys]
+        (doseq [k gemini-keys]
           (is (not (contains? order k))
               "a dispatch-routed provider is never auto-selected")))
       (is (not (contains? (set (provider/available-providers)) :gemini))))))
@@ -92,14 +99,34 @@
 (deftest a-keyed-provider-refuses-a-gemini-model-test
   (with-empty-config
     (fn []
-      (let [registry (provider/effective-registry)
-            refusal (policy/model-refusal registry :openrouter "gemini-2.5-pro")]
-        (is (= :model-denied-for-provider (:error refusal)))
-        (is (= "gemini" (:pattern refusal)))
-        (is (re-find #"Gemini" (:fix refusal))))
-      (is (nil? (policy/model-refusal (provider/effective-registry)
-                                      :gemini "gemini-2.5-pro"))
-          "the subscription provider itself refuses nothing"))))
+      (let [registry (provider/effective-registry)]
+        (doseq [[k m] [[:openrouter "gemini-2.5-pro"]
+                       [:venice "google/gemini-2.5-pro"]
+                       [:openrouter "gemini/gemini-2.5-flash"]]]
+          (testing (str k " " m)
+            (let [refusal (policy/model-refusal registry k m)]
+              (is (= :model-denied-for-provider (:error refusal))
+                  "the whole gemini-* family is subscription-only")
+              (is (contains? #{"^gemini-" "^gemini[:/]" "^google/gemini-"} (:pattern refusal))
+                  "claimed by a gemini-family pattern, never by a bare google/")
+              (is (re-find #"Gemini" (:fix refusal))))))
+        (is (nil? (policy/model-refusal registry :gemini "gemini-2.5-pro"))
+            "the subscription provider itself refuses nothing")))))
+
+;; The regression this guards: a bare "^google/" refused EVERY Google model,
+;; stranding gemma, codegemma and imagen on no provider at all, since the
+;; :gemini route ("^google/gemini-") never claimed them either.
+(deftest other-google-models-stay-on-keyed-providers-test
+  (with-empty-config
+    (fn []
+      (let [registry (provider/effective-registry)]
+        (doseq [m ["google/gemma-3-27b-it" "google/codegemma-7b" "google/imagen-3"]]
+          (testing m
+            (is (nil? (policy/model-refusal registry :venice m))
+                "Venice keeps serving the non-Gemini Google models")
+            (is (nil? (policy/model-refusal registry :openrouter m)))
+            (is (nil? (policy/subscription-route registry m))
+                "and no subscription route steals them from it")))))))
 
 (deftest explicit-gemini-provider-wins-over-the-prefix-test
   (with-empty-config
@@ -142,18 +169,34 @@
       (doseq [source [:login-file :api-key]]
         (with-creds source
           (fn []
-            (doseq [k keys]
+            (doseq [k gemini-keys]
               (is (nil? (preflight/refusal k)) (str k " via " source)))))))))
 
 (deftest preflight-never-returns-a-token-test
   (with-empty-config
     (fn []
-      (with-creds :login-file
-        (fn []
-          (let [r (preflight/refusal :gemini)]
-            (is (nil? r))
-            (is (not (re-find #"[A-Za-z0-9_\-]{30,}" (pr-str r)))
-                "the answer is nil here; nothing token-shaped appears")))))))
+      (letfn [(leak [x] (re-find token-shaped (pr-str x)))
+              (answer [source]
+                (with-creds source
+                  (fn []
+                    (let [r     (preflight/refusal :gemini)
+                          probe (preflight/probe-credential {:kind :gemini-login} nil)]
+                      {:refusal r :probe probe :leak (leak [r probe])}))))]
+        (testing "credential PRESENT: no refusal, and neither the answer nor the probe carries a token"
+          (doseq [source [:login-file :api-key]]
+            (let [{:keys [refusal probe leak]} (answer source)]
+              (is (nil? refusal) (str source))
+              (is (= 200 (:status probe)) "the probe only reports a status")
+              (is (= source (:source probe)) "and the SOURCE, never the credential")
+              (is (nil? leak) (str source " leaked a token: " leak)))))
+        (testing "credential ABSENT: the refusal is the whole payload, and it is token-free too"
+          (let [{:keys [refusal probe leak]} (answer nil)]
+            (is (= :provider-credential-rejected (:error refusal)))
+            (is (= 401 (:status probe)))
+            (is (nil? (:source probe)))
+            (is (nil? leak) (str "the refusal leaked a token: " leak))
+            (is (re-find #"GEMINI_API_KEY" (:fix refusal))
+                "the refusal names the env var, never its value")))))))
 
 (deftest credential-probe-answers-without-a-secret-key-test
   (with-empty-config
@@ -179,4 +222,25 @@
   (is (nil? (preflight/gemini-credential-source-of false false))))
 
 (deftest the-login-file-path-follows-gemini-cli-home-test
-  (is (re-find #"\.gemini/oauth_creds\.json$" (str @preflight/gemini-creds-file))))
+  (testing "with no subscriptions entry the path is the CLI's own home, never a bare cwd file"
+    (let [path (str @preflight/gemini-creds-file)]
+      (is (re-find #"\.gemini/oauth_creds\.json$" path) path)
+      (is (re-find (re-pattern (java.util.regex.Pattern/quote
+                                (or (not-empty (System/getenv "GEMINI_CLI_HOME"))
+                                    (System/getProperty "user.home"))))
+                   path)
+          "GEMINI_CLI_HOME, else the user home, exactly as hive-agent resolves it")))
+  (testing "a subscriptions :credentials-file wins, and :oauth-creds is its alias"
+    (is (= "/tmp/creds-a.json"
+           (str (preflight/gemini-creds-file-of {:credentials-file "/tmp/creds-a.json"}))))
+    (is (= "/tmp/creds-b.json"
+           (str (preflight/gemini-creds-file-of {:oauth-creds "/tmp/creds-b.json"}))))
+    (is (= "/tmp/creds-a.json"
+           (str (preflight/gemini-creds-file-of {:credentials-file "/tmp/creds-a.json"
+                                                 :oauth-creds "/tmp/creds-b.json"})))
+        ":credentials-file outranks the alias"))
+  (testing "an empty or absent entry falls back to the CLI home"
+    (is (re-find #"\.gemini/oauth_creds\.json$"
+                 (str (preflight/gemini-creds-file-of nil))))
+    (is (re-find #"\.gemini/oauth_creds\.json$"
+                 (str (preflight/gemini-creds-file-of {}))))))

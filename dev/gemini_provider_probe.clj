@@ -21,13 +21,20 @@
 
    Both spellings exist because vendors-tables and the hive-agent router treat
    gemini and google as one vendor with two names; a probe that checked only
-   one would hide an alias regression."
+   one would hide an alias regression.
+
+   Two names below are deliberately not the obvious ones:
+     `gemini-keys` — a bare `keys` would shadow clojure.core/keys;
+     `:invalid-reason` — `provider/validate-provider` returns NIL when valid
+       and an error map otherwise, so a `:valid?` flag would read as the
+       exact opposite of its own value."
   (:require [hive-mcp.agent.provider :as provider]
             [hive-mcp.agent.provider.policy :as policy]
             [hive-mcp.agent.provider.preflight :as preflight]
             [hive-mcp.agent.cider :as cider]))
 
-(def ^:private keys
+;; Named `gemini-keys`, not `keys`: a bare `keys` shadows clojure.core/keys.
+(def ^:private gemini-keys
   "Every registry key that means Gemini."
   [:gemini :google])
 
@@ -38,16 +45,18 @@
 
 (defn entry-report
   "The registry entry of each key, plus whether it dispatches to the Gemini
-   client. A missing key means the seed edit did not land."
+   client. A missing key means the seed edit did not land. :invalid-reason is
+   nil exactly when `validate-provider` accepted the key: it returns nil on
+   success, so a `:valid?` flag would read as the opposite of its value."
   []
   (into {}
         (map (fn [k]
                (let [e (get (provider/effective-registry) k)]
-                 [k {:present?   (some? e)
-                     :dispatch   (:dispatch e)
-                     :router-key (cider/router-key k)
-                     :valid?     (provider/validate-provider k)}])))
-        keys))
+                 [k {:present?       (some? e)
+                     :dispatch       (:dispatch e)
+                     :router-key     (cider/router-key k)
+                     :invalid-reason (provider/validate-provider k)}])))
+        gemini-keys))
 
 (defn routing-report
   "Where each model spelling routes. Every :provider here must be :gemini
@@ -70,7 +79,7 @@
   (let [registry (provider/effective-registry)
         report   {:entries     (entry-report)
                   :routing     (routing-report registry)
-                  :credentials (into {} (map (fn [k] [k (credential-report k)])) keys)}]
+                  :credentials (into {} (map (fn [k] [k (credential-report k)])) gemini-keys)}]
     (doseq [[label value] report]
       (println (str label ":") (pr-str value)))
     report))

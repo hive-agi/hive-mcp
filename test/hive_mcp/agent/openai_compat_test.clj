@@ -97,7 +97,7 @@
         (is (= "llm-providers.groq.default-model" (:config-key (ex-data ex))))))))
 
 (deftest provider-registry-secret-keys-test
-  (let [oauth-only #{:chatgpt-oauth :subscription}]
+  (let [oauth-only #{:chatgpt-oauth :gemini-oauth :subscription}]
     (testing "ollama-compat has nil secret-key (no auth needed)"
       (is (nil? (get-in openrouter/provider-registry [:ollama-compat :secret-key]))))
     (testing "an OAuth-only subscription entry names no API key, and cannot be given one"

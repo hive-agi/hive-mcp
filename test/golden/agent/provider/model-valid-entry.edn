@@ -1,8 +1,8 @@
 {:case-0
  {:out true,
   :in
-  {:api-url "https://api.openai.com/v1/chat/completions",
-   :secret-key :openai-api-key}},
+  {:api-url "https://api.fireworks.ai/inference/v1/chat/completions",
+   :secret-key :fireworks-api-key}},
  :case-1 {:out false, :in {:api-url "https://x.test/v1/models"}},
  :case-10 {:out false, :in "entry"},
  :case-11 {:out false, :in {:api-url "https://x.test/v1/models"}},
@@ -13,9 +13,7 @@
    :secret-key :venice-api-key}},
  :case-13 {:out false, :in {:dispatch :anthropic-oauth}},
  :case-14 {:out false, :in {:dispatch :subscription}},
- :case-15
- {:out true,
-  :in {:dispatch :anthropic-oauth, :secret-key :anthropic-api-key}},
+ :case-15 {:out true, :in {:dispatch :chatgpt-oauth, :secret-key nil}},
  :case-2 {:out false, :in "entry"},
  :case-3 {:out false, :in {:api-url "https://x.test/v1/models"}},
  :case-4 {:out false, :in {:dispatch :anthropic-oauth}},
