@@ -126,13 +126,20 @@
 
 (defn credential-probe
   "What a credential probe of `provider` needs: {:probe <entry :auth-probe>
-   :secret <configured secret>}, or nil when the entry declares no probe map
-   or its secret is not configured."
+   :secret <configured secret>}, or nil when the entry declares no probe map.
+
+   A keyed entry answers nil while its secret is absent (nothing to probe
+   with). An entry with no :secret-key — a subscription whose credential lives
+   outside the secret store, e.g. :gemini's login file — answers with
+   :secret nil, which its probe kind reads as \"look the credential up
+   yourself\"."
   [provider]
   (let [{:keys [auth-probe secret-key]} (get (effective-registry) provider)]
-    (when (and (map? auth-probe) secret-key)
-      (when-let [secret (collect/secret-value secret-key)]
-        {:probe auth-probe :secret secret}))))
+    (when (map? auth-probe)
+      (if secret-key
+        (when-let [secret (collect/secret-value secret-key)]
+          {:probe auth-probe :secret secret})
+        {:probe auth-probe :secret nil}))))
 
 (defn credential-refusal
   "nil when a probe answer shows a usable credential, else the error map of
@@ -171,7 +178,7 @@
 (m/=> missing-secret [:=> [:cat :any] [:maybe [:map-of :any :any]]])
 
 (m/=> credential-probe
-      [:=> [:cat :any] [:maybe [:map [:probe [:map-of :any :any]] [:secret :any]]]])
+      [:=> [:cat :any] [:maybe [:map [:probe [:map-of :any :any]] [:secret [:maybe :any]]]]])
 
 (m/=> credential-refusal [:=> [:cat :any :any] [:maybe [:map-of :any :any]]])
 

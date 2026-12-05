@@ -156,11 +156,14 @@
    :tools}) returning the OpenAI-format assistant message.
 
    Registry provider keyword -> the :provider key the hive-agent LLMRouter
-   routes on. :codex rides the ChatGPT subscription client."
+   routes on. :codex rides the ChatGPT subscription client, and :google is the
+   Gemini alias for the same Gemini Code Assist client."
   {:anthropic :anthropic
    :chatgpt   :chatgpt
    :codex     :chatgpt
-   :kimi      :kimi})
+   :kimi      :kimi
+   :gemini    :gemini
+   :google    :gemini})
 
 (defn router-key
   "The LLMRouter :provider key for registry provider `provider`, or nil when
@@ -284,8 +287,9 @@
    :provider, so config keys like :models.synthesis-backend can select a
    provider directly without a bespoke case.
 
-   A DISPATCH-routed registry provider (:anthropic :chatgpt :codex :kimi:
-   subscription clients, not chat-completions endpoints) gets a
+   A DISPATCH-routed registry provider (:anthropic :chatgpt :codex :kimi
+   :gemini/:google: subscription clients, not chat-completions endpoints) gets
+   a
    DispatchBackend (this namespace) over the hive-agent
    LLMRouter instead of the \"not an OpenAI-compat provider\" refusal. It is
    built eagerly: with no router reachable, no model, or no router client for

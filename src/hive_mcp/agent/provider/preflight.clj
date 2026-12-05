@@ -11,6 +11,7 @@
    {:status int :body map-or-nil}, read at call time."
   (:require [clj-http.client :as http]
             [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [hive-mcp.agent.provider :as provider]
             [taoensso.timbre :as log]
             [hive-dsl.result :as r]
@@ -61,6 +62,62 @@
     {:status    status
      :remaining (get-in body [:data :limit_remaining])}))
 
+;;; ---------------------------------------------------------------------------
+;;; Gemini: the credential is a file or an env var, not a stored secret
+;;; ---------------------------------------------------------------------------
+
+(def gemini-creds-file
+  "Path of the Gemini CLI login the probe reads: $GEMINI_CLI_HOME/.gemini/
+   oauth_creds.json, else ~/.gemini/oauth_creds.json (the locations
+   hive-agent.auth.gemini uses). Same algorithm, kept local so hive-mcp needs
+   no hive-agent classpath to answer \"is Gemini logged in\"."
+  (delay
+    (let [home (or (not-empty (System/getenv "GEMINI_CLI_HOME"))
+                   (System/getProperty "user.home"))]
+      (io/file home ".gemini" "oauth_creds.json"))))
+
+(defn- gemini-login-present?
+  "True when the Gemini CLI has left a token of its own behind: an
+   oauth_creds.json carrying an access or refresh token. Contents are read,
+   never printed."
+  []
+  (let [f (io/file @gemini-creds-file)]
+    (boolean
+     (when (.isFile f)
+       (let [creds (r/rescue nil (json/read-str (slurp f) :key-fn keyword))]
+         (or (not (str/blank? (:access_token creds)))
+             (not (str/blank? (:refresh_token creds)))))))))
+
+(defn- gemini-api-key-present?
+  "True when GEMINI_API_KEY or GOOGLE_API_KEY holds a non-blank value."
+  []
+  (boolean (some (fn [k] (not (str/blank? (System/getenv k))))
+                 ["GEMINI_API_KEY" "GOOGLE_API_KEY"])))
+
+(defn gemini-credential-source-of
+  "Pure: which of the two Gemini credential sources a pair of presence flags
+   names. The login file wins, since that is the subscription :gemini runs on;
+   an API key is the fallback; neither is nil."
+  [login? api-key?]
+  (cond login?   :login-file
+        api-key? :api-key))
+
+(defn gemini-credential-source
+  "Where a Gemini credential would come from right now: :login-file,
+   :api-key, or nil when neither exists (see `gemini-credential-source-of`)."
+  []
+  (gemini-credential-source-of (gemini-login-present?) (gemini-api-key-present?)))
+
+;; A local probe: it answers 200 with the credential source when a login file or
+;; an API key exists, and 401 with :source nil when neither does, so
+;; `credential-refusal` refuses the spawn instead of letting it fail at the
+;; first turn. Nothing is sent and no token is returned.
+(defmethod probe-credential :gemini-login
+  [_probe _secret]
+  (if-let [source (gemini-credential-source)]
+    {:status 200 :remaining nil :source source}
+    {:status 401 :remaining nil :source nil}))
+
 (defn- probe-refusal
   "The refusal a credential probe of `provider` returns, or nil. A probe that
    cannot complete (network error, timeout) is inconclusive: it logs and passes."
@@ -84,6 +141,25 @@
                           (when-not (str/blank? s) (keyword s)))
     :else               nil))
 
+(def ^:private gemini-providers
+  "The registry keys that run on the Gemini CLI login; all answer the
+   :gemini-login probe and share one refusal message."
+  #{:gemini :google})
+
+(defn- gemini-refusal
+  "The refusal for a Gemini spawn with no login and no API key, or nil when
+   one exists. Names both ways to supply the credential."
+  [provider]
+  (when (and (contains? gemini-providers provider)
+             (nil? (gemini-credential-source)))
+    {:error    :provider-credential-rejected
+     :provider provider
+     :status   401
+     :fix      (str (name provider) " runs on the Gemini CLI login and none was "
+                    "found: run `gemini` to sign in (writing "
+                    (str @gemini-creds-file) "), or export GEMINI_API_KEY, or "
+                    "name another provider for this spawn")}))
+
 (defn refusal
   "nil when `provider` can be called now, else an error map with :error,
    :provider and :fix. Checks the configured secret first, then the provider's
@@ -96,7 +172,14 @@
   [provider]
   (when-let [provider (provider-key provider)]
     (or (provider/missing-secret provider)
+        (gemini-refusal provider)
         (probe-refusal provider))))
+
+(m/=> gemini-credential-source-of
+      [:=> [:cat :boolean :boolean] [:maybe [:enum :login-file :api-key]]])
+
+(m/=> gemini-credential-source
+      [:=> [:cat] [:maybe [:enum :login-file :api-key]]])
 
 (m/=> refusal
       [:=> [:cat [:maybe [:or :keyword :string]]]

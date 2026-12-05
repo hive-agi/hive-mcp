@@ -35,11 +35,15 @@
 (def ProviderEntry
   "Malli schema for one registry entry, dispatched on `:dispatch`.
 
-   :anthropic-oauth, :chatgpt-oauth and :subscription branches: a
-     subscription run through hive-agent (see `seed-registry`). None carries
+   :anthropic-oauth, :chatgpt-oauth, :gemini-oauth and :subscription branches:
+     a subscription run through hive-agent (see `seed-registry`). None carries
      an :api-url: none is an OpenAI-compat chat-completions endpoint, and
-     `openai-compat-backend` refuses them. :chatgpt-oauth and :subscription
-     entries hold `:secret-key nil`; an API key cannot be attached to them.
+     `openai-compat-backend` refuses them. :chatgpt-oauth, :gemini-oauth and
+     :subscription entries hold `:secret-key nil`; an API key cannot be
+     attached to them. :gemini-oauth may carry an :auth-probe WITHOUT a
+     :secret-key: its credential is the Gemini CLI login file or an
+     environment variable, so spawn preflight asks the probe rather than the
+     secret store.
    default branch (no :dispatch): OpenAI-compat provider. :api-url is
      REQUIRED and must end in \"/chat/completions\"; :secret-key may be nil
      (nil = no auth needed, e.g. :ollama-compat).
@@ -66,6 +70,17 @@
      [:secret-key :nil]
      [:default-model {:optional true} :string]
      [:available-models {:optional true} [:sequential :string]]]]
+   ;; The Gemini CLI login (Google Code Assist). Keyless in the hive sense:
+   ;; the credential is ~/.gemini/oauth_creds.json or GEMINI_API_KEY, so
+   ;; :auth-probe is the only credential source and `credential-probe` reads
+   ;; it without a secret-key.
+   [:gemini-oauth
+    [:map
+     [:dispatch [:= :gemini-oauth]]
+     [:secret-key :nil]
+     [:default-model {:optional true} :string]
+     [:available-models {:optional true} [:sequential :string]]
+     [:auth-probe {:optional true} [:map [:kind :keyword]]]]]
    [::m/default
     [:map
      [:api-url ChatCompletionsUrl]
@@ -180,7 +195,11 @@
   ["claude" "anthropic" "^(opus|sonnet|haiku|fable)$"
    "(^|/)(openai-)?gpt-(?!oss)" "^openai/(?!gpt-oss)" "(^|/)(openai-)?o[1-9](-|$)"
    "chatgpt" "codex"
-   "kimi" "moonshot"])
+   "kimi" "moonshot"
+   ;; Gemini: the gemini-* family, bare or as google/ or gemini/ spells it, so
+   ;; a keyed OpenAI-compat provider refuses it unless config says otherwise.
+   ;; The Google OpenAI shim is reachable as :gemini itself, not here.
+   "gemini" "^google/"])
 
 (def seed-registry
   "Known LLM providers, as a SEED.
@@ -195,6 +214,10 @@
                        codex login's OAuth token only.
      :subscription     a hive-agent subscription runtime of the same name
                        (`:codex`, `:kimi`), run as its own CLI.
+     :gemini-oauth     `:gemini`, hive-agent's Gemini Code Assist client,
+                       which takes the Gemini CLI login
+                       (`~/.gemini/oauth_creds.json`) and, failing that, a
+                       GEMINI_API_KEY. `:google` is its alias.
    All others hit OpenAI-compat /v1/chat/completions endpoints.
 
    This is a SEED, not the definition: config `:llm-providers` extends,
@@ -220,6 +243,15 @@
                    :secret-key    nil}
    :kimi          {:dispatch      :subscription
                    :secret-key    nil}
+   :gemini        {:dispatch      :gemini-oauth
+                   :secret-key    nil
+                   ;; The probe asks the Gemini CLI login file, then
+                   ;; GEMINI_API_KEY. Keyless here on purpose: nothing in the
+                   ;; hive secret store can hold a rotating OAuth token.
+                   :auth-probe    {:kind :gemini-login}}
+   :google        {:dispatch      :gemini-oauth
+                   :secret-key    nil
+                   :auth-probe    {:kind :gemini-login}}
    :openrouter    {:api-url       "https://openrouter.ai/api/v1/chat/completions"
                    :secret-key    :openrouter-api-key
                    ;; OpenRouter forwards a `cache_control` block marker to an
