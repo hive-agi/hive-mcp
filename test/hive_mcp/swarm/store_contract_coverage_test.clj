@@ -10,8 +10,6 @@
    generating both sides, the shims failing loudly when the library is absent,
    and a trifecta over boot-reconcile, whose ports are injected."
   (:require [clojure.test :refer [deftest is testing]]
-            [hive-mcp.swarm.datalevin.connection :as dl-conn]
-            [hive-mcp.swarm.datalevin.driver]
             [hive-mcp.swarm.datascript.connection :as ds-conn]
             [hive-mcp.swarm.datascript.coordination]
             [hive-mcp.swarm.datascript.coordination.cleanup]
@@ -24,11 +22,8 @@
             [hive-mcp.swarm.datascript.registry]
             [hive-mcp.swarm.datascript.schema :as s]
             [hive-mcp.swarm.delegate :as delegate]
-            [hive-mcp.swarm.ledger.default :as ledger]
             [hive-mcp.swarm.lifecycle.boot-reconcile :as br]
-            [hive-mcp.swarm.lifecycle.sweep]
             [hive-mcp.swarm.lifecycle.terminal-sweep]
-            [hive-mcp.swarm.logic.predicates]
             [hive-schemas.coverage :as coverage]
             [hive-schemas.test :as hst]
             [malli.core :as m]
@@ -38,15 +33,12 @@
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
+;; The datalevin, ledger and logic shims and lifecycle.sweep were deleted
+;; (HAD-1): no src namespace required them.
 (def ^:private paths
-  ["src/hive_mcp/swarm/datalevin"
-   "src/hive_mcp/swarm/datascript"
-   "src/hive_mcp/swarm/ledger"
-   "src/hive_mcp/swarm/lifecycle"
-   "src/hive_mcp/swarm/logic"])
+  ["src/hive_mcp/swarm/datascript"
+   "src/hive_mcp/swarm/lifecycle"])
 
-;; None left: datalevin.driver/q contracts its query-then-inputs arguments;
-;; its result, projected by the query's :find spec, is stated as open.
 (def ^:private exempt {})
 
 (coverage/deftest-contract-coverage swarm-store-contracts-gate
@@ -55,13 +47,12 @@
 
 (deftest swarm-store-gate-is-not-vacuous
   (let [report (coverage/coverage {:paths paths :exempt exempt})]
-    (is (= 139 (count (:universe report))) "every public defn of the six directories")
-    (is (= 139 (count (:covered report))) "contracted: every one")
+    (is (= 104 (count (:universe report))) "every public defn of the two directories")
+    (is (= 104 (count (:covered report))) "contracted: every one")
     (is (empty? (:exempt report)))))
 
 (def ^:private store-nses
-  '[hive-mcp.swarm.datalevin.connection hive-mcp.swarm.datalevin.driver
-    hive-mcp.swarm.datascript.connection hive-mcp.swarm.datascript.lings
+  '[hive-mcp.swarm.datascript.connection hive-mcp.swarm.datascript.lings
     hive-mcp.swarm.datascript.queries hive-mcp.swarm.datascript.registry
     hive-mcp.swarm.datascript.schema
     hive-mcp.swarm.datascript.coordination.cleanup
@@ -69,9 +60,8 @@
     hive-mcp.swarm.datascript.coordination.coordinator
     hive-mcp.swarm.datascript.coordination.session-registry
     hive-mcp.swarm.datascript.coordination.wrap-queue
-    hive-mcp.swarm.ledger.default hive-mcp.swarm.lifecycle.boot-reconcile
-    hive-mcp.swarm.lifecycle.sweep hive-mcp.swarm.lifecycle.terminal-sweep
-    hive-mcp.swarm.logic.predicates])
+    hive-mcp.swarm.lifecycle.boot-reconcile
+    hive-mcp.swarm.lifecycle.terminal-sweep])
 
 (deftest every-store-contract-generates-both-sides
   (doseq [ns-sym store-nses
@@ -102,8 +92,7 @@
 (deftest shims-fail-loudly-without-the-library
   (if (delegate/available? "hive-datascript.swarm.queries")
     (is true "the swarm library is on the classpath; the swarm suite drives the shims")
-    (doseq [call [#(queries/get-slave "s") #(ds-conn/ensure-conn) #(dl-conn/get-db-path)
-                  #(ledger/store)]]
+    (doseq [call [#(queries/get-slave "s") #(ds-conn/ensure-conn)]]
       (let [e (try (call) nil (catch clojure.lang.ExceptionInfo e e))]
         (is (true? (:swarm/addon-missing (ex-data e))))))))
 
