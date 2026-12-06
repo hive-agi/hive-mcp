@@ -14,7 +14,7 @@
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
             [hive-mcp.agent.openrouter :as llm-registry]
             [hive-mcp.agent.provider.preflight :as provider-preflight]
-            [hive-mcp.agent.tier-route :as tier-route]
+            [hive-mcp.config.tier-route :as tier-route]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.knowledge-graph.scope :as kg-scope]
             [hive-spi.swarm.guards :as guards]
@@ -432,6 +432,10 @@
                                                  (:skipped choice))))
                         {:tier worker-tier :skipped (:skipped choice)})))
       {:model (:route choice) :tier-route choice})))
+
+(m/=> tier-model
+  [:=> [:cat [:maybe :keyword] [:maybe :string] ifn?]
+   [:map [:model [:maybe :string]] [:tier-route [:maybe :map]]]])
 
 (defn- spawn-request-context
   "Collect the request-derived values of a spawn, in their original read order."

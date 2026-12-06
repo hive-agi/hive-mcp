@@ -1,8 +1,8 @@
-(ns hive-mcp.agent.tier-route-test
+(ns hive-mcp.config.tier-route-test
   "Tier routing: the chain is a value, the choice is pure over preflight
    answers, and the preflight is an injected port (no with-redefs)."
   (:require [clojure.test :refer [deftest is testing]]
-            [hive-mcp.agent.tier-route :as tr]
+            [hive-mcp.config.tier-route :as tr]
             [hive-mcp.tools.agent.spawn :as spawn]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;

@@ -1,4 +1,4 @@
-(ns hive-mcp.agent.tier-route
+(ns hive-mcp.config.tier-route
   "Economy tiers as config: `tier=cheap` and `tier=frontier` each name an
    ordered CHAIN of routes, and a spawn takes the first route whose provider
    passes a credit preflight.
@@ -117,10 +117,20 @@
   ([provider now-ms ttl-ms]
    (swap! exhausted assoc (keyword provider) (+ now-ms ttl-ms))))
 
+(m/=> record-credit-exhausted!
+  [:function
+   [:=> [:cat [:or :keyword :string]] :map]
+   [:=> [:cat [:or :keyword :string] :int :int] :map]])
+
 (defn clear-credit-exhausted!
   "Drop the marker of PROVIDER, or every marker."
   ([] (reset! exhausted {}))
   ([provider] (swap! exhausted dissoc (keyword provider))))
+
+(m/=> clear-credit-exhausted!
+  [:function
+   [:=> [:cat] :map]
+   [:=> [:cat [:or :keyword :string]] :map]])
 
 (defn marker-refusal
   "Pure over MARKERS (provider -> expires-ms): a refusal while PROVIDER's
@@ -147,6 +157,8 @@
         (r/rescue nil
           ((requiring-resolve 'hive-mcp.agent.provider.preflight/refusal) provider)))))
 
+(m/=> default-preflight [:=> [:cat :any] [:maybe :map]])
+
 (defn- config-value
   [path]
   (r/rescue nil
@@ -158,6 +170,8 @@
   [tier]
   (or (->chain (config-value (conj config-path tier)))
       (get shipped-chains tier)))
+
+(m/=> configured-chain [:=> [:cat :keyword] [:maybe Chain]])
 
 ;;; ---------------------------------------------------------------- boundary
 
@@ -171,6 +185,9 @@
   (let [was (boolean (:fell-through? prev)) now (boolean (:fell-through? next))]
     (cond (and now (not was)) :fell-through
           (and was (not now)) :recovered)))
+
+(m/=> transition
+  [:=> [:cat [:maybe :map] [:maybe :map]] [:maybe [:enum :fell-through :recovered]]])
 
 (defn choose!
   "Choose the route of TIER. PORTS: {:chain vec (default configured-chain)
@@ -192,7 +209,14 @@
                               :skipped (:skipped choice)})))
      choice)))
 
+(m/=> choose!
+  [:function
+   [:=> [:cat :keyword] :map]
+   [:=> [:cat :keyword :map] :map]])
+
 (defn status
   "Route state of every tier chosen so far, as data."
   []
   @route-state)
+
+(m/=> status [:=> [:cat] :map])
