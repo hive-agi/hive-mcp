@@ -1,0 +1,14 @@
+{:plain
+ "[RS2-I2] card as brief\n\nKanban card 20261206143627-77e4f3e0 is your brief. Re-read it with `project kanban get task_id=20261206143627-77e4f3e0`.\n\nDo, in order:\n1. worktree\n2. renderer\n\nRequires: none declared\nEstablishes: none declared\n\nLinked memories: 20261206143613-0dd38bc2, 20261206150550-69620ad8\n\nWorkspace: 20261206143627-77e4f3e0\n\nReport: write ONE hive memory (kg_refines 20261206143613-0dd38bc2), then `project kanban update task_id=20261206143627-77e4f3e0 new_status=inreview append_description=\"REPORT: <memory id>\"`. No md brief, report or hand-off file.\n\nRules for every card of this plan (follow them):\n- Port 7910 is the operator's.\n- Read code through carto.\n\n### a sub-heading stays inside\n- detail",
+ :triple
+ "[RS2-I2] card as brief\n\nKanban card 20261206143627-77e4f3e0 is your brief. Re-read it with `project kanban get task_id=20261206143627-77e4f3e0`.\n\nDo, in order:\n1. worktree\n2. renderer\n\nRequires:\n- 20261206143625-2539ffa3\n- check=claim-model-test sha=abc123\nEstablishes:\n- check=card-brief-test kind=test-ns\n- check=review kind=verdict\n\nLinked memories: 20261206143613-0dd38bc2, 20261206150550-69620ad8\n\nWorkspace: 20261206143627-77e4f3e0\n\nReport: write ONE hive memory (kg_refines 20261206143613-0dd38bc2), then `project kanban update task_id=20261206143627-77e4f3e0 new_status=inreview append_description=\"REPORT: <memory id>\"`. No md brief, report or hand-off file.\n\nRules for every card of this plan (follow them):\n- Port 7910 is the operator's.\n- Read code through carto.\n\n### a sub-heading stays inside\n- detail",
+ :bare
+ "Card c-9\n\nKanban card c-9 is your brief. Re-read it with `project kanban get task_id=c-9`.\n\nRequires: none declared\nEstablishes: none declared\n\nLinked memories: none\n\nWorkspace: c-9\n\nReport: write ONE hive memory, then `project kanban update task_id=c-9 new_status=inreview append_description=\"REPORT: <memory id>\"`. No md brief, report or hand-off file.",
+ :dag-plain
+ "Rules for every card of this plan (follow them):\nWork in your own worktree.\n\nDo A\n\nKanban card t-1: read it in full with `project kanban get id=t-1` before starting.\n\ndetails",
+ :dag-triple
+ "Do A\n\nKanban card t-1: read it in full with `project kanban get id=t-1` before starting.\n\nRequires:\n- 20261206143625-2539ffa3\n- check=claim-model-test sha=abc123\nEstablishes:\n- check=card-brief-test kind=test-ns\n- check=review kind=verdict\n\ndetails",
+ :truncated
+ {:count 10000,
+  :tail
+  "261206143627-77e4f3e0\n\nReport: write ONE hive memory (kg_refines 20261206143613-0dd38bc2), then `project kanban update task_id=20261206143627-77e4f3e0 new_status=inreview append_description=\"REPORT: <memory id>\"`. No md brief, report or hand-off file.\n\nRules for every card of this plan (follow them):\n- Port 7910 is the operator's.\n- Read code through carto.\n\n### a sub-heading stays inside\n- detail"}}
