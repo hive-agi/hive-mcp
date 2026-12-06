@@ -261,6 +261,9 @@
                               "role" {:type "string" :description "[transcript find] assistant|tool|user"}
                               "tool" {:type "string" :description "[transcript find] Tool name the hit must come from"}
                               "runs" {:type "integer" :description "[transcript find] Newest runs scanned (default 50)"}
+                              "card" {:type "string" :description "[transcript list|find] Kanban card id: select exactly the card's exchanges (agents and runs named by its ling:/chat-run:/agent-session:coordinator: tags and claim, plus chat-point runs spawned on it; coordinator entries clipped to claim.since .. the move to review/done). find's query becomes optional"}
+                              "full" {:type "boolean" :description "[transcript find card|query|tail|since] Return each entry's whole literal content instead of a 120-char preview"}
+                              "max_chars" {:type "integer" :description "[transcript find card|query|tail|since] Return up to N chars of each entry's literal content"}
                               ;; Shared
                               "operations" {:type "array" :items {:type "object"}
                                             :description "Array of operations for batch commands"}
