@@ -1,4 +1,4 @@
-(ns hive-mcp.agent.card-brief-test
+(ns hive-mcp.tools.kanban.card-brief-test
   "The card renderer: the full card brief of a spawn with a card and no task
    (with and without requires/establishes, the 10000-char cap cutting the
    description last), the plan-rules section reader, and the DAG prompt,
@@ -6,7 +6,7 @@
    renderer moved here for a card that declares no triple."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [hive-mcp.agent.card-brief :as cb]
+            [hive-mcp.tools.kanban.card-brief :as cb]
             [hive-test.golden :as golden]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>

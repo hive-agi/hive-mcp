@@ -15,7 +15,7 @@
             [hive-mcp.scheduler.dag-eligibility :as elig]
             [hive-mcp.scheduler.task-dispatch :as task-dispatch]
             [malli.core :as m]
-            [hive-mcp.agent.card-brief :as card-brief]
+            [hive-mcp.tools.kanban.card-brief :as card-brief]
             [hive-mcp.extensions.soft :as ext-soft]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -322,7 +322,7 @@
 (defn- task-prompt
   "The text a dispatched agent starts from: the plan rules, the card pointer,
    the card's requires/establishes when it declares them, and the card
-   description. Rendered by hive-mcp.agent.card-brief/dag-prompt, the one
+   description. Rendered by hive-mcp.tools.kanban.card-brief/dag-prompt, the one
    card renderer core owns."
   [task-id title description rules triple]
   (card-brief/dag-prompt (merge (select-keys triple [:requires :establishes])

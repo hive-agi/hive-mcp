@@ -30,7 +30,7 @@
             [hive-mcp.agent.ling.spawn :as spawn-impl]
             [hive-mcp.system.heap-admission :as heap-admission]
             [hive-mcp.extensions.registry :as ext]
-            [hive-mcp.agent.card-brief :as card-brief]
+            [hive-mcp.tools.kanban.card-brief :as card-brief]
             [hive-spi.kanban.registry :as kanban-port]
             [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -403,7 +403,7 @@
 
 (defn default-card-brief
   "Core's :spawn/card-brief: {:brief text} for card CARD-ID read through the
-   kanban port, rendered by hive-mcp.agent.card-brief/render with the ids it
+   kanban port, rendered by hive-mcp.tools.kanban.card-brief/render with the ids it
    links in the KG and, when a linked plan memory has one, the plan's 'Rules
    for every card' section. {:refused map} when the card cannot be read. A
    KG or memory read that fails only drops the links or the rules."
@@ -444,6 +444,8 @@
   "The line a task given WITH a card gains: the card stays the brief of record."
   [card-id]
   (str "Card " card-id " is the brief of record."))
+
+(m/=> card-of-record-line [:=> [:cat :any] :string])
 
 (defn resolve-brief
   "The brief a spawn carries and where it came from.

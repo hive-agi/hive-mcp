@@ -1,4 +1,4 @@
-(ns hive-mcp.agent.card-brief
+(ns hive-mcp.tools.kanban.card-brief
   "The brief a ling starts from when it is spawned on a kanban card: PURE
    renderers from a card map, the ids of the memories the card links, and the
    rules of the plan that owns it, to the brief text. Nothing here reads a
