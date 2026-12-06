@@ -200,26 +200,52 @@
 
 (m/=> store-dir-of [:=> [:cat :any] [:maybe :string]])
 
-(defn- covers-dir?
-  "Does registered `store` write `dir`? A store that names no dir is taken
-   to write the dir of its agent (hive-agent names a store dir after its
-   writer); one that names a dir must name this one."
-  [store dir]
-  (let [d (store-dir-of store)]
-    (or (nil? d) (= (canonical d) (canonical dir)))))
+(def ^:private store-classes
+  "hive-agent's store records by class name, so the check loads no hive-agent."
+  {"hive_agent.loop.transcript.datalevin_store.DatalevinTranscriptStore" :datalevin
+   "hive_agent.loop.transcript.split_store.SplitTranscriptStore"         :split})
+
+(defn store-kind
+  "What a registered store is: :datalevin (hive-agent's structural Datalevin
+   store), :split (its SplitTranscriptStore), or nil for anything else: a
+   sealing wrapper, a JSONL fallback, a stub or an unknown record."
+  [store]
+  (when (some? store) (get store-classes (.getName (class store)))))
+
+(m/=> store-kind [:=> [:cat :any] [:maybe [:enum :datalevin :split]]])
+
+(defn admitted-store
+  "The structural Datalevin store a registered `store` may be read through
+   for `dir`, or nil. Admitted: a structural Datalevin store, or the
+   structural half of a split store when that half is one, AND its :dir is
+   `dir` (canonical paths). Never admitted: a store with no dir, a sealing
+   wrapper (it decrypts, so the read would hand plaintext to any caller), a
+   JSONL fallback, any unknown record. `kind` is `store-kind` (a stub in
+   tests)."
+  [kind store dir]
+  (let [s (case (kind store)
+            :datalevin store
+            :split     (let [st (when (map? store) (:structural store))]
+                         (when (= :datalevin (kind st)) st))
+            nil)
+        d (when (map? s) (some-> (:dir s) str))]
+    (when (and d (= (canonical d) (canonical dir))) s)))
+
+(m/=> admitted-store [:=> [:cat ifn? :any :any] :any])
 
 (defn- registered-read
   "Result<[entry]> read through the writer's OWN registered store for
-   `agent-id` (`:registered`, (fn [agent-id]) -> store|nil) when it holds
-   that agent and writes `dir`: no open and no close, so a live ling is read
-   while it writes. nil when no registered store applies, or when its read
-   fails (it was closed between the lookup and the query): the caller then
-   falls back to `store-decision`."
-  [{:keys [registered query]} dir agent-id]
+   `agent-id` (`:registered`, (fn [agent-id]) -> store|nil) when
+   `admitted-store` admits it for `dir`: no open and no close, so a live
+   ling is read while it writes. nil when no registered store is admitted,
+   or when its read fails (it was closed between the lookup and the query):
+   the caller then falls back to `store-decision`. `:store-kind` overrides
+   `store-kind` (tests)."
+  [{:keys [registered query] :as ops} dir agent-id]
   (when registered
     (when-let [store (swallow/attempt (registered agent-id))]
-      (when (covers-dir? store dir)
-        (let [res (swallow/attempt (query store agent-id))]
+      (when-let [s (admitted-store (or (:store-kind ops) store-kind) store dir)]
+        (let [res (swallow/attempt (query s agent-id))]
           (when (and (map? res) (r/ok? res)) res))))))
 
 (declare read-dir-decided)
