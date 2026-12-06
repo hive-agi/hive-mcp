@@ -56,6 +56,7 @@
   hive-mcp.tools.composite.departed
   hive-mcp.tools.composite.moved
   hive-mcp.tools.schema-keys
+  hive-mcp.tools.presentation
   hive-mcp.tools.async-params
   hive-mcp.tools.cli
   hive-mcp.tools.op-outcome
