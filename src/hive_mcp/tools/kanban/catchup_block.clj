@@ -213,6 +213,7 @@
 (m/=> held-cards [:=> [:cat [:maybe [:sequential ks/EntryIn]]] [:vector ks/HeldCard]])
 (m/=> cards-held-by [:=> [:cat [:maybe [:sequential ks/HeldCard]] :any] [:vector ks/MyCard]])
 (m/=> caller-section [:=> [:cat ks/SummaryIn :any] ks/Section])
+(m/=> cached-board [:=> [:cat [:maybe :string]] [:map [:held [:vector ks/HeldCard]]]])
 (m/=> catchup-section [:=> [:cat ks/SummaryIn] ks/Section])
 (m/=> register! [:=> [:cat] ks/CatchupBlock])
 (m/=> board-view [:=> [:cat [:maybe ks/ProjectId]] ks/BoardView])
