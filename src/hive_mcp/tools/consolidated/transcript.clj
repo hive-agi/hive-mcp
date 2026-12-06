@@ -49,8 +49,12 @@
                               (fn [es] (filterv #(> (src/entry-turn %) (:turn query)) es)))
     :query/tail     (r/map-ok (src/read-entries source (:agent-id query))
                               (fn [es] (vec (take-last (:n query) es))))
+    ;; :run-id (optional) selects one run; :known-runs (ctx) are the run ids
+    ;; the chat-point index records for this agent id. See ti/final-report.
     :query/report   (r/map-ok (src/read-entries source (:agent-id query))
-                              #(ti/final-report (:agent-id query) %))
+                              #(ti/final-report (:agent-id query) %
+                                                {:run-id     (:run-id query)
+                                                 :known-runs (:known-runs ctx)}))
     :query/digest   (r/map-ok (src/read-entries source (:agent-id query))
                               #(ti/digest (:agent-id query) %))
     :query/find     (run-find source (:query query) ctx))))
@@ -207,7 +211,7 @@
               {:command "query"  :params (into ["agent_id"] content-params)        :description "Full conversation entries"}
               {:command "tail"   :params (into ["agent_id" "n"] content-params)    :description "Last N entries (default 10)"}
               {:command "since"  :params (into ["agent_id" "turn"] content-params) :description "Entries after turn"}
-              {:command "report" :params ["agent_id"]        :description "A finished ling's final report: last assistant text in full, turns, ending (text|tool-calls|error|unknown), last tool result preview"}
+              {:command "report" :params ["agent_id" "run_id"] :description "A finished ling's final report: last assistant text in full, turns, ending (text|tool-calls|error|unknown), last tool result preview. run_id selects one run of a reused agent id; without it, entries spanning several runs answer status transcript/ambiguous-runs with run_ids"}
               {:command "stats"  :params ["agent_id"]        :description "Turn count, cost, role breakdown"}
               {:command "replay" :params ["agent_id"]        :description "Formatted markdown conversation"}]})
 
@@ -270,6 +274,17 @@
            (filter :agent-id)
            (sort-by #(or (:created %) 0))
            (reduce #(assoc %1 (:agent-id %2) (:run-id %2)) {})))))
+
+(defn- known-runs-of
+  "Run ids the chat-point index records for `agent-id`, read through `runs`;
+   [] when the index is unreadable, so `report` never fails on it (it then
+   relies on the run ids the entries themselves carry)."
+  [runs agent-id]
+  (let [res ((:list-runs runs))]
+    (if-not (r/ok? res)
+      (do (log/warn "[transcript] chat-point runs unreadable:" (err-message res)) [])
+      (into [] (comp (filter #(= agent-id (:agent-id %))) (keep :run-id) (map str))
+            (:ok res)))))
 
 (defn- list-row
   "Wire projection of one listing row: strings and numbers only, plus a
@@ -473,8 +488,14 @@
       ("report" "final")
       (with-agent-id agent-id
         (fn [aid]
-          (run-query source (tq/transcript-query :query/report {:agent-id aid})
-                     tcore/mcp-json)))
+          (let [run-id (some-> (or (:run_id params) (:run-id params)) str str/trim not-empty)]
+            (run-query source
+                       (tq/transcript-query :query/report
+                                            (cond-> {:agent-id aid} run-id (assoc :run-id run-id)))
+                       {:known-runs (known-runs-of runs aid)}
+                       ;; the keyword status keeps its namespace on the wire,
+                       ;; as list-row does: "transcript/ambiguous-runs"
+                       #(tcore/mcp-json (cond-> % (:status %) (update :status (fn [s] (subs (str s) 1)))))))))
       "tail"   (listing
                 (fn [render]
                   (with-agent-id agent-id
