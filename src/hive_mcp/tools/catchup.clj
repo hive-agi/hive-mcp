@@ -175,15 +175,17 @@
         project-name (catchup-scope/get-current-project-name directory)
         scopes       (fmt/build-scopes project-name project-id)
         caller-id    (:_caller_id args)
+        session-id   (rescue nil (ctx/current-session-agent-id args))
         _            (rescue nil (project-tree/maybe-scan-project-tree! (or directory ".")))
         _            (pv/run-pre-query! {:caller-id caller-id :directory directory :project-id project-id})
         private?     (pv/private-view? caller-id project-id)]
-    {:directory    directory
-     :project-id   project-id
-     :project-name project-name
-     :scopes       scopes
-     :caller-id    caller-id
-     :private?     private?}))
+    {:directory        directory
+     :project-id       project-id
+     :project-name     project-name
+     :scopes           scopes
+     :caller-id        caller-id
+     :session-agent-id session-id
+     :private?         private?}))
 
 ;; -----------------------------------------------------------------------------
 ;; Collect: launch parallel queries
@@ -222,14 +224,15 @@
                                               {} status-providers))))))
 
 (defn- launch-blocks-future
-  [{:keys [project-id directory caller-id private?]}]
+  [{:keys [project-id directory caller-id session-agent-id private?]}]
   (pool/with-io
     (pv/in-view private?
                 (tt/timed-query "catchup/blocks-total"
-                                #(compose-blocks {:project-id project-id
-                                                  :directory  directory
-                                                  :caller-id  caller-id
-                                                  :private?   private?})))))
+                                #(compose-blocks {:project-id       project-id
+                                                  :directory        directory
+                                                  :caller-id        caller-id
+                                                  :session-agent-id session-agent-id
+                                                  :private?         private?})))))
 
 (defn- launch-catchup-queries
   "Fire the four parallel queries. Returns a map of futures:
