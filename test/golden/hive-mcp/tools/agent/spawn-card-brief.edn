@@ -1,0 +1,29 @@
+{:links
+ {:linked ["plan-1" "dec-1" "dec-2"], :plan-candidates ["plan-1"]},
+ :task+card
+ {:brief "fix it\n\nCard c-1 is the brief of record.", :source :task},
+ :task {:brief "fix it", :source :task},
+ :resume+card
+ {:brief "Continue the resumed run from where it stopped.",
+  :source :resume},
+ :nothing {:brief nil},
+ :card
+ {:brief
+  "T\n\nKanban card c-1 is your brief. Re-read it with `project kanban get task_id=c-1`.\n\nD\n\nRequires: none declared\nEstablishes: none declared\n\nLinked memories: plan-1, dec-1, dec-2\n\nWorkspace: c-1\n\nReport: write ONE hive memory, then `project kanban update task_id=c-1 new_status=inreview append_description=\"REPORT: <memory id>\"`. No md brief, report or hand-off file.",
+  :source :card},
+ :card-missing
+ {:refused
+  {:success false,
+   :refused true,
+   :reason "card-unreadable",
+   :card "c-x",
+   :message
+   "Spawn refused: kanban card c-x cannot be read (no such card, or the kanban store is unreachable), so the ling would start with no brief. Check the id with `project kanban get task_id=c-x`, or pass task."}},
+ :provider-bad
+ {:refused
+  {:success false,
+   :refused true,
+   :reason "card-unreadable",
+   :card "c-y",
+   :message
+   "Spawn refused: kanban card c-y cannot be read (no such card, or the kanban store is unreachable), so the ling would start with no brief. Check the id with `project kanban get task_id=c-y`, or pass task."}}}

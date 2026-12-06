@@ -46,11 +46,16 @@
 
    Projects through `kt/task->detail`, which DECODES the content: a store
    hands back the JSON-object string it was given, and the slim projection
-   reads keys off a map."
+   reads keys off a map. A card that declares a CBC triple also carries its
+   content :requires and :establishes (the card brief renders them)."
   [entry]
-  (-> (kt/task->detail entry true)
-      ->task
-      (assoc :tags (vec (:tags entry)))))
+  (let [content (kt/entry-content entry)
+        triple  (fn [k] (kt/content-val content k nil))]
+    (cond-> (-> (kt/task->detail entry true)
+                ->task
+                (assoc :tags (vec (:tags entry))))
+      (some? (triple :requires))    (assoc :requires (triple :requires))
+      (some? (triple :establishes)) (assoc :establishes (triple :establishes)))))
 
 
 ;; =============================================================================
