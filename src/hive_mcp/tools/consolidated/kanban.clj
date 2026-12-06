@@ -343,7 +343,7 @@
                                             :description "[list] Only cards whose live claim (owner on the card, set by a move to inprogress or a spawn with kanban_task_id, cleared by todo/done) names this owner. The literal \"me\" resolves to the caller's agent id (a coordinator is coordinator:<session>). Combines with status, tags, fields and limit: list claimed_by=me status=inprogress fields=[id title] is 'which cards do I hold'."}
                               "verbosity" {:type "string"
                                            :enum ["full" "compact"]
-                                           :description "[get] full (default): the stored entry envelope, kanban fields surfaced on top and kept in content. compact: one copy of each field: id, title, status, priority, tags, description, claim, project, KG edge ids (kg_outgoing/kg_incoming as to/from + relation), description_revisions."}
+                                           :description "[get] full (default): the stored entry envelope, kanban fields surfaced on top and kept in content. compact: one copy of each field: id, title, status, priority, tags, description, claim, project, context (a plan step card's step context), created, updated, KG edge ids (kg_outgoing/kg_incoming as to/from + relation), description_revisions. compact applies to kanban cards only: a non-kanban entry answers the full shape under verbosity=compact, as does any verbosity value other than compact."}
                               "parallel" {:type "boolean"
                                           :description "Run batch operations in parallel (default: false)"}
                               "dedupe_window_ms" {:type "integer"

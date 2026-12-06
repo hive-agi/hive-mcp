@@ -158,7 +158,9 @@
                   :description long-body
                   :claim {:owner "coordinator:b453dc4c" :since "2026-12-06T09:00:00-0300"}
                   :project pid}
-                 (dissoc compact :tags)))
+                 (dissoc compact :tags :created :updated)))
+          (is (= "2026-12-06T10:00:01Z" (:updated compact)) "the entry's :updated")
+          (is (string? (:created compact)) "the entry's :created, as a string")
           (is (= ["kanban" "doing" "priority-medium" (str "scope:project:" pid)] (:tags compact)))
           (is (not (contains? compact :content)))
           (is (not (contains? compact :content-hash))))
@@ -181,10 +183,60 @@
           (is (= 1 (:description_revisions c)))
           (is (not (contains? c :claim)) "an unclaimed card has no :claim key"))))))
 
+(declare step-card step-context)
+
+(deftest consolidated-kanban-get-compact-keeps-the-step-context
+  (with-store [(step-card "s-3")
+               {:id "n-1" :type "note" :project-id pid :content "plain note"
+                :tags ["note" (str "scope:project:" pid)]}]
+    (fn []
+      (let [handle  @(requiring-resolve 'hive-mcp.tools.consolidated.kanban/handle-kanban)
+            call    (fn [params]
+                      (let [res (handle (assoc params :command "get"))
+                            res (if (sequential? res) (first res) res)]
+                        (is (not (:isError res)) (pr-str res))
+                        (json/read-str (:text res) :key-fn keyword)))
+            compact (call {:task_id "s-3" :verbosity "compact"})
+            note    (call {:task_id "n-1" :verbosity "compact"})]
+        (testing "a plan step card read compact through the consolidated tool"
+          (is (= step-context (:context compact)))
+          (is (= "2026-12-06T09:30:00-0300" (:created compact)))
+          (is (= "2026-12-06T10:00:03Z" (:updated compact)))
+          (is (not (contains? compact :content))))
+        (testing "a non-kanban entry answers the full shape under verbosity=compact"
+          (is (= "plain note" (:content note)))
+          (is (false? (:is_kanban note))))))))
+
+(def ^:private step-context
+  {:plan-step-id "routed-1" :execution {:provider "openai" :model "test-model"}})
+
+(defn- step-card
+  "A plan-converted step card: its content carries :context and :created."
+  [id]
+  (-> (card id "Step" "todo" nil)
+      (assoc-in [:content :context] step-context)
+      (assoc-in [:content :created] "2026-12-06T09:30:00-0300")))
+
 (deftest compact-view-is-pure
   (is (= {:id "x" :title "T" :status "todo" :priority "medium" :tags []
-          :description "T body" :project pid}
+          :description "T body" :project pid :updated "2026-12-06T10:00:0xZ"}
          (update (mk/compact-view "x" (card "x" "T" "todo" nil) {}) :tags (constantly []))))
+  (testing "a plan step card keeps its context and its own :created"
+    (let [c (mk/compact-view "s-1" (step-card "s-1") {})]
+      (is (= step-context (:context c)))
+      (is (= "2026-12-06T09:30:00-0300" (:created c)))
+      (is (= "2026-12-06T10:00:01Z" (:updated c)))))
+  (testing "a JSON-string content is read: context, claim and fields survive"
+    (let [e (-> (step-card "s-2")
+                (assoc-in [:content :claim] {:owner "ling-7" :since "t"})
+                (update :content json/write-str))
+          c (mk/compact-view "s-2" e {})]
+      (is (string? (:content e)))
+      (is (= {:id "s-2" :title "Step" :status "todo" :priority "medium"
+              :description "Step body" :project pid
+              :context step-context :claim {:owner "ling-7" :since "t"}
+              :created "2026-12-06T09:30:00-0300" :updated "2026-12-06T10:00:02Z"}
+             (dissoc c :tags)))))
   (is (true? (mk/compact? {:verbosity "compact"})))
   (is (true? (mk/compact? {:verbosity :compact})))
   (is (false? (mk/compact? {:verbosity "full"})))

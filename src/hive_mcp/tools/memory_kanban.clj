@@ -519,13 +519,19 @@
    answers it: one copy of each field. {:id :title :status :priority :tags
    :description :claim :project} plus :kg_outgoing [{:to :relation}] and
    :kg_incoming [{:from :relation}] from `kg` (the `kg-summary` map), and
-   :description_revisions when the card keeps earlier descriptions. The
-   default `kanban get` shape repeats title, status, priority and description
-   at the top level and inside :content; this drops :content and the store
-   envelope (content-hash, access counts, expiry)."
+   :description_revisions when the card keeps earlier descriptions. It keeps
+   the card's :context (a plan step card's step context) when the card has
+   one, and :created (the card's, else the entry's) and :updated (the
+   entry's) when known, as strings. The default `kanban get` shape repeats
+   title, status, priority and description at the top level and inside
+   :content; this drops :content and the store envelope (content-hash,
+   access counts, expiry)."
   [task-id entry kg]
   (let [content (kt/entry-content entry)
         claim   (claim/claim-of content)
+        context (kt/content-val content :context nil)
+        created (or (kt/content-val content :created nil) (:created entry))
+        updated (:updated entry)
         revs    (count (kt/description-history content))
         out     (mapv #(select-keys % [:to :relation]) (:kg_outgoing kg))
         in      (mapv #(select-keys % [:from :relation]) (:kg_incoming kg))]
@@ -535,6 +541,9 @@
              :priority    (kt/content-val content :priority nil)
              :tags        (vec (or (:tags entry) []))
              :description (kt/content-val content :description nil)}
+      (some? created)                               (assoc :created (str created))
+      (some? updated)                               (assoc :updated (str updated))
+      (some? context)                               (assoc :context context)
       claim                                         (assoc :claim claim)
       (kt/extract-project-id-from-tags entry)       (assoc :project (kt/extract-project-id-from-tags entry))
       (seq out)                                     (assoc :kg_outgoing out)
