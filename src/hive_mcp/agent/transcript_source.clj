@@ -243,13 +243,13 @@
 (m/=> store-dir-of [:=> [:cat :any] [:maybe :string]])
 
 (def ^:private store-classes
-  "hive-agent's store records by class name, so the check loads no hive-agent."
+  "The agent addon's store records by class name, so the check loads no addon code."
   {"hive_agent.loop.transcript.datalevin_store.DatalevinTranscriptStore" :datalevin
    "hive_agent.loop.transcript.split_store.SplitTranscriptStore"         :split})
 
 (defn store-kind
-  "What a registered store is: :datalevin (hive-agent's structural Datalevin
-   store), :split (its SplitTranscriptStore), or nil for anything else: a
+  "What a registered store is: :datalevin (the agent addon's structural
+   Datalevin store), :split (its SplitTranscriptStore), or nil for anything else: a
    sealing wrapper, a JSONL fallback, a stub or an unknown record."
   [store]
   (when (some? store) (get store-classes (.getName (class store)))))
@@ -333,10 +333,10 @@
                      (finally (close store)))))))))))
 
 (defn registered-store-fn
-  "(fn [agent-id]) -> the transcript store hive-agent's registry holds for
-   that agent (`hive-agent.loop.transcript.handlers/get-store`, resolved
-   softly), or nil when that hive-agent is not loaded. The lookup only reads
-   the registry: it never opens or registers a store."
+  "(fn [agent-id]) -> the transcript store the agent addon's registry holds
+   for that agent (its handlers' `get-store`, resolved softly), or nil when
+   the addon is not loaded. The lookup only reads the registry: it never
+   opens or registers a store."
   []
   (when-let [get-store (swallow/attempt
                         (requiring-resolve 'hive-agent.loop.transcript.handlers/get-store))]
@@ -353,14 +353,16 @@
    `store-decision`)."
   [dir agent-id]
   (if-let [make (swallow/attempt (requiring-resolve 'hive-agent.loop.transcript.datalevin-store/make-store))]
-    (read-dir-with {:make           make
-                    :query          (requiring-resolve 'hive-agent.loop.transcript.store/query-by-agent)
-                    :close          (requiring-resolve 'hive-agent.loop.transcript.store/close!)
-                    :registered     (registered-store-fn)
-                    :registry-holds (registry-holds-fn)
-                    :legacy-holds   (legacy-holds-fn)
-                    :live-writers   (live-writers-fn)}
-                   dir agent-id)
+    (let [query (requiring-resolve 'hive-agent.loop.transcript.store/query-by-agent)]
+      ;; close! sits in the same store-port namespace as query-by-agent.
+      (read-dir-with {:make           make
+                      :query          query
+                      :close          (ns-resolve (.ns ^clojure.lang.Var query) 'close!)
+                      :registered     (registered-store-fn)
+                      :registry-holds (registry-holds-fn)
+                      :legacy-holds   (legacy-holds-fn)
+                      :live-writers   (live-writers-fn)}
+                     dir agent-id))
     (r/err :transcript/hive-agent-absent
            {:message "hive-agent is not on the classpath; Datalevin transcripts are unreadable"})))
 

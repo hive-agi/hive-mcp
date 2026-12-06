@@ -664,7 +664,7 @@
 
 (defn run-row
   "A chat-point Run as the `:runs` port lists it: `summary` (the run's
-   hive-agent run-summary) plus the card keys of its :run/meta,
+   run summary from the agent addon) plus the card keys of its :run/meta,
    :kanban-task-id and :parent-id, when the run carries them (runs spawned
    on a card; older runs carry neither)."
   [summary run]
@@ -683,8 +683,10 @@
   []
   (let [store     (soft-resolve 'hive-agent.config/resolve-chat-point-store)
         list-all  (soft-resolve 'hive-agent.loop.chat-point/list-runs)
-        summary   (soft-resolve 'hive-agent.loop.chat-point/run-summary)
-        tip       (soft-resolve 'hive-agent.loop.chat-point/tip-summary)]
+        tip       (soft-resolve 'hive-agent.loop.chat-point/tip-summary)
+        ;; run-summary sits in the same chat-point namespace as tip-summary:
+        ;; resolve it there.
+        summary   (when (var? tip) (ns-resolve (.ns ^clojure.lang.Var tip) 'run-summary))]
     (if (and store list-all summary tip)
       {:list-runs (fn [] (r/try-effect
                           (->> (list-all (store))
