@@ -15,7 +15,9 @@
             [hive-mcp.tools.swarm.batch :as swarm-batch]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.tools.core :refer [mcp-error]]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.agent.ling.spawn :as ling-spawn]
+            [clojure.data.json :as json]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -53,13 +55,35 @@
 (m/=> spawn-gate-refusal
       [:=> [:cat [:enum :spawn :batch-spawn] [:maybe :map]] [:maybe :string]])
 
+(defn with-preset-report
+  "RESPONSE with REPORT (hive-mcp.presets.resolve/spawn-report: the preset
+   names that resolved to nothing and the places searched) merged into its
+   JSON payload. RESPONSE unchanged when REPORT is nil, when it is an error,
+   or when its text is not a JSON object."
+  [response report]
+  (if (or (nil? report) (:isError response) (not (string? (:text response))))
+    response
+    (let [payload (try (json/read-str (:text response)) (catch Exception _ nil))]
+      (if (map? payload)
+        (assoc response :text (json/write-str
+                               (merge payload {"presets-missing" (:presets-missing report)
+                                               "preset-dirs-searched" (:preset-dirs-searched report)})))
+        response))))
+
+(m/=> with-preset-report [:=> [:cat :map [:maybe :map]] :map])
+
 (defn handle-gated-spawn
   "`agent spawn`: refused with the gate's message, nothing spawned, when
-   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn."
+   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn. A
+   headless spawn that named a preset found nowhere answers
+   :presets-missing and :preset-dirs-searched beside its usual keys."
   [params]
   (if-let [refusal (spawn-gate-refusal :spawn params)]
     (mcp-error refusal)
-    (spawn/handle-spawn params)))
+    (let [report (atom nil)
+          response (binding [ling-spawn/*preset-report* report]
+                     (spawn/handle-spawn params))]
+      (with-preset-report response @report))))
 
 (m/=> handle-gated-spawn [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
 

@@ -3,6 +3,8 @@
   (:require [hive-mcp.agent.protocol :refer [IAgentRegistry agent-type]]
             [hive-mcp.swarm.datascript.queries :as ds-queries]
             [hive-dsl.result :as r]
+            [hive-addon.registry.commands :as acmds]
+            [clojure.string :as str]
             [taoensso.timbre :as log]
             [hive-mcp.tools.schema-keys :as schema-keys]
             [malli.core :as m]))
@@ -60,17 +62,52 @@
   (log/info "Registered" (count tools) "tools for agent delegation"))
 
 (def ^:private open-schema-hint
-  " Compact schema: only the shared parameters are listed; each command accepts its own. Use command='help' to list them.")
+  " Compact schema: only the shared parameters are listed; each command accepts its own. Use command='help' to list them, command='<cmd> help' for one command's params.")
+
+(def ^:private max-unlisted-chars
+  "Longest unlisted-params sentence a description carries; past it the list
+   is cut with `...` and `<cmd> help` names the rest."
+  400)
+
+(defn- unlisted-params-text
+  "One sentence naming, per command, the params addon CONTRIBUTIONS
+   ({\"cmd\" {:params {...}}}) read that the root's LISTED property names do
+   not: ` Addon params not listed: search (sources, categories); scrape (url).`
+   Capped at `max-unlisted-chars`. nil when every contributed param is
+   listed. Pure."
+  [contributions listed]
+  (let [listed (set (map name listed))
+        parts  (for [[cmd spec] (sort-by key contributions)
+                     :let [ps (sort (remove listed (map name (keys (:params spec)))))]
+                     :when (seq ps)]
+                 (str cmd " (" (str/join ", " ps) ")"))
+        s      (when (seq parts) (str/join "; " parts))]
+    (when s
+      (str " Addon params not listed: "
+           (if (> (count s) max-unlisted-chars)
+             (str (subs s 0 max-unlisted-chars) "...")
+             s)
+           "."))))
+
+(defn- contributed-commands
+  "The addon commands contributed to TOOL-NAME, {} when none or when the
+   registry cannot answer."
+  [tool-name]
+  (or (r/guard Exception nil (acmds/get-commands tool-name)) {}))
 
 (defn- open-consolidated
   "A consolidated root routes many commands, each reading params the root
    does not list. Opens its inputSchema (`additionalProperties true`) so a
-   ling can send them. Any other tool is returned unchanged. Pure."
+   ling can send them, and names, per contributed command, the addon params
+   the root does not list (`unlisted-params-text`) so a ling that sees only
+   this schema can still find them. Any other tool is returned unchanged."
   [tool]
   (cond-> tool
     (:consolidated tool)
     (-> (assoc-in [:inputSchema :additionalProperties] true)
-        (update :description str open-schema-hint))))
+        (update :description str open-schema-hint
+                (unlisted-params-text (contributed-commands (:name tool))
+                                      (keys (get-in tool [:inputSchema :properties])))))))
 
 (defn get-schemas
   "Get tool schemas for specified tool names (or all if nil). Property keys

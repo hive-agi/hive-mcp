@@ -147,13 +147,40 @@
     (when-let [count-fn (swallow/attempt (requiring-resolve 'hive-agent.loop.transcript.datalevin-store/open-handle-count))]
       (fn [dir] (long (count-fn (str dir)))))))
 
+(def ^:private terminal-statuses
+  "Slave statuses whose agent no longer writes. Mirrors
+   `hive-mcp.swarm.datascript.lings/dead-statuses` (the one liveness rule for
+   claim holders); kept as a literal here because that var is private and this
+   namespace must not hard-require the swarm store."
+  #{:terminated :dead :killed :zombie})
+
+(defn terminal-writer?
+  "True when the swarm registry ROW describes an agent that has ENDED, so it
+   no longer writes its transcript store.
+
+   Deliberately CONSERVATIVE: only an explicit member of
+   `terminal-statuses`, or a row whose `:slave/alive?` is explicitly false,
+   counts. A nil, unknown or missing status is NOT terminal, so an
+   unprovable row still answers :busy and the read stays fail-closed. A
+   terminal status never overrides an outstanding handle: `store-decision`
+   asks the hold probes first."
+  [row]
+  (boolean
+   (or (contains? terminal-statuses (:slave/status row))
+       (false? (:slave/alive? row)))))
+
+(m/=> terminal-writer? [:=> [:cat [:maybe [:map-of :any :any]]] :boolean])
+
 (defn- live-writers-fn
   "(fn [agent-id]) -> the swarm registry rows of this process whose agent
    writes the store of `agent-id` (hive-agent names a store dir
    <root>/<project-id>/<agent-id>, so the dir's last segment is its writer),
-   or nil when the swarm registry cannot be read. Every row the registry
-   still returns counts as a writer, finished or not: a false 'busy' only
-   hides a row, a false 'free' crashes the server."
+   or nil when the swarm registry cannot be read.
+
+   Every row the registry returns is a CANDIDATE writer; `store-decision`
+   then drops the ones `terminal-writer?` proves ended. A row that cannot be
+   proven ended still counts as a writer: a false 'busy' only hides a row,
+   while a false 'free' crashes the server."
   []
   (fn [agent-id]
     (when-let [slaves (swallow/attempt
@@ -178,14 +205,29 @@
    old writers outside it) is not trusted: :busy."
   [{:keys [registry-holds legacy-holds live-writers]} dir]
   (let [agent-id (.getName (io/file (str dir)))
-        writers  (when live-writers (live-writers agent-id))]
+        writers  (when live-writers (live-writers agent-id))
+        ;; A terminal status is evidence that the RUN ended, not that no
+        ;; HANDLE is outstanding: `kill!` can mark a row terminal while the
+        ;; loop is still draining its last turn. So the ended-row relaxation
+        ;; is allowed ONLY when a handle-truth probe is actually there to
+        ;; consult. With both probes absent this read is blind to holds, and
+        ;; a provably-ended row must still answer :busy.
+        blind?   (and (nil? registry-holds) (nil? legacy-holds))
+        running  (when writers
+                   (filterv #(or (not (terminal-writer? %)) blind?) writers))]
     (cond
       ;; A pre-registry count outranks the registry: after a hot reload an
       ;; old writer may sit in it beside a fresh registry entry.
       (and legacy-holds (pos? (long (legacy-holds dir))))     :busy
       (and registry-holds (pos? (long (registry-holds dir)))) :shared
       (nil? writers)                                          :unknown
-      (seq writers)                                           :busy
+      ;; A row whose agent ENDED is not a writer: its run is closed and its
+      ;; writer released the handle. Counting it pinned the store to :busy for
+      ;; as long as the row stayed visible (the 30 min stale window), which is
+      ;; the reported symptom. An outstanding handle still outranks this (both
+      ;; hold probes answer above), and an unproven status is not terminal, so
+      ;; an unknown row stays :busy and the read stays fail-closed.
+      (seq running)                                           :busy
       :else                                                   :free)))
 
 (defn read-dir-with

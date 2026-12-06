@@ -18,8 +18,14 @@
      :stop  not taken, and stop consuming: nak'd, and so is the rest of the
             batch, so the message waits in the durable for the next reader.
             A ling whose run has ended answers :stop.
+     :hold  kept, but NOT acked here: the handler acks it itself once its
+            own reader has taken it, through the :ack! the message carries
+            as metadata (`(:ack! (meta msg))`). Until then the broker keeps
+            it and redelivers it after the durable's ack wait, so mail a
+            host held when it died is not lost.
    A handler that throws counts as :nak. Anything else counts as :ack, so a
-   plain side-effecting fn just works.
+   plain side-effecting fn just works. Every message (a map) is handed over
+   with {:ack! :nak!} metadata; a handler that never answers :hold ignores it.
 
    Strata (CPPB):
      Value objects  Verdict, ConsumerStatus
@@ -41,21 +47,22 @@
 ;; Value objects and pure
 ;; =============================================================================
 
-(def Verdict [:enum :ack :nak :stop])
+(def Verdict [:enum :ack :nak :stop :hold])
 
 (def ConsumerStatus
   [:map
    [:inbox :string]
    [:running? :boolean]
    [:acked :int] [:naked :int] [:failed :int]
+   [:held {:optional true} :int]
    [:stopped-by {:optional true} [:maybe :keyword]]
    [:last-error {:optional true} [:maybe :string]]])
 
 (defn verdict
-  "The Verdict a handler's answer means: :nak and :stop are themselves,
-   everything else (true, nil, a map) is :ack."
+  "The Verdict a handler's answer means: :nak, :stop and :hold are
+   themselves, everything else (true, nil, a map) is :ack."
   [answer]
-  (if (contains? #{:nak :stop} answer) answer :ack))
+  (if (contains? #{:nak :stop :hold} answer) answer :ack))
 
 (defn offer-handler
   "A handler over an `offer!`-style fn `(offer msg) -> boolean`, such as
@@ -111,7 +118,11 @@
   (loop [[f & more :as todo] fetched]
     (if (nil? f)
       :continue
-      (let [v (try (verdict (handler (:message f)))
+      (let [msg (:message f)
+            msg (if (instance? clojure.lang.IObj msg)
+                  (vary-meta msg assoc :ack! (:ack! f) :nak! (:nak! f))
+                  msg)
+            v   (try (verdict (handler msg))
                    (catch Throwable t
                      (swap! stats* assoc :last-error (or (.getMessage t) (str (class t))))
                      (swap! stats* update :failed inc)
@@ -120,6 +131,8 @@
           :ack  (do (if (swallow/attempt ((:ack! f)))
                       (swap! stats* update :acked inc)
                       (swap! stats* update :failed inc))
+                    (recur more))
+          :hold (do (swap! stats* update :held (fnil inc 0))
                     (recur more))
           :nak  (do (nak-all! todo)
                     (swap! stats* update :naked + (count todo))
@@ -151,7 +164,7 @@
          retry-ms (or retry-ms 2000)
          nak-ms   (or nak-ms 1000)
          run?     (atom true)
-         stats*   (atom {:acked 0 :naked 0 :failed 0 :last-error nil :stopped-by nil})
+         stats*   (atom {:acked 0 :naked 0 :failed 0 :held 0 :last-error nil :stopped-by nil})
          token    (Object.)
          finish!  (fn [reason]
                     (when (compare-and-set! run? true false)
@@ -203,7 +216,7 @@
   "Every running consumer's status."
   []
   (mapv (fn [[id {:keys [stats* run?]}]]
-          (assoc (select-keys @stats* [:acked :naked :failed :stopped-by :last-error])
+          (assoc (select-keys @stats* [:acked :naked :failed :held :stopped-by :last-error])
                  :inbox id :running? (boolean @run?)))
         @consumers*))
 
