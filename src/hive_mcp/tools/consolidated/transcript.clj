@@ -22,7 +22,7 @@
   (:require [hive-mcp.agent.transcript-query :as tq]
             [hive-mcp.agent.transcript-insight :as ti]
             [hive-mcp.agent.transcript-source :as src]
-            [hive-mcp.agent.transcript-card :as tcard]
+            [hive-mcp.tools.memory-kanban.transcript-card :as tcard]
             [hive-dsl.adt :refer [adt-case]]
             [hive-dsl.result :as r]
             [clojure.string :as str]
@@ -719,7 +719,7 @@
                      :created :parent-point}, as hive-agent.loop.chat-point
                      run-summary returns it, plus :kanban-task-id and
                      :parent-id when the run was spawned on a card.
-                     CardFacts: hive-mcp.agent.transcript-card/CardFacts.
+                     CardFacts: hive-mcp.tools.memory-kanban.transcript-card/CardFacts.
 
    Commands:
      help                     This command list

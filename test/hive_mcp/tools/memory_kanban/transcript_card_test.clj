@@ -1,10 +1,10 @@
-(ns hive-mcp.agent.transcript-card-test
+(ns hive-mcp.tools.memory-kanban.transcript-card-test
   "The card selection is pure: a card's tags, claim and the chat-point runs
    spawned on it name its agents and runs; a coordinator's entries are
    clipped to the card's window; entries and runs without the RS2-I4a card
    keys still select."
   (:require [clojure.test :refer [deftest is testing]]
-            [hive-mcp.agent.transcript-card :as tc]))
+            [hive-mcp.tools.memory-kanban.transcript-card :as tc]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;

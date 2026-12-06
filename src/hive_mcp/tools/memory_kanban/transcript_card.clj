@@ -1,4 +1,4 @@
-(ns hive-mcp.agent.transcript-card
+(ns hive-mcp.tools.memory-kanban.transcript-card
   "Which exchanges belong to a kanban card: the card's agents, its runs and
    the time window a coordinator worked it.
 

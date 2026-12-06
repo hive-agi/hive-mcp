@@ -9,7 +9,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [hive-dsl.result :as r]
-            [hive-mcp.agent.transcript-card :as tcard]
+            [hive-mcp.tools.memory-kanban.transcript-card :as tcard]
             [hive-mcp.agent.transcript-source :as src]
             [hive-mcp.tools.consolidated.transcript :as transcript]))
 
