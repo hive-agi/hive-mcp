@@ -292,6 +292,22 @@
                             (cb/gather-kanban-summary pid))
                           :held))))))
 
+(deftest my-cards-stays-first-only-while-the-block-has-at-most-eight-keys
+  ;; caller-section builds an array-map, which keeps insertion order only up
+  ;; to 8 keys. The block as emitted is {:_block ...} merged with the section
+  ;; (catchup.format/contributed-sections), plus :truncation when the byte
+  ;; backstop bites. A ninth summary key turns it into a hash map: :my-cards
+  ;; is no longer first and the backstop no longer trims recent todos first.
+  ;; This test fails then; move :my-cards to an ordered map before adding one.
+  (let [sec    (cb/caller-section (summary) "coordinator:b453dc4c")
+        block  (merge {:_block "kanban"} (dissoc sec :_block))
+        dressed (assoc block :truncation {:dropped-bytes 1 :reason "catchup block byte ceiling"})]
+    (is (<= (count dressed) 8)
+        (str "the kanban block carries " (count dressed) " keys: " (vec (keys dressed))))
+    (is (instance? clojure.lang.PersistentArrayMap dressed))
+    (is (= [:_block :my-cards] (take 2 (keys dressed))))
+    (is (= :truncation (last (keys dressed))))))
+
 (deftest the-byte-backstop-trims-recent-todos-before-my-cards
   (let [many  (into board (for [i (range 40)]
                             (card (str "t-" (+ 10 i)) (apply str "todo " (repeat 60 "y")) "todo" nil)))
