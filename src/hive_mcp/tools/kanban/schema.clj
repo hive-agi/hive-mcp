@@ -328,6 +328,14 @@
 
 (def RecentTodo [:map [:id :any] [:title :any] [:tags :any]])
 
+(def HeldCard
+  "A claimed card in doing or review, as `held-cards` answers it."
+  [:map [:id :any] [:title :any] [:status [:enum "doing" "review"]] [:owner :string]])
+
+(def MyCard
+  "A card the caller holds, as the catchup block lists it under :my-cards."
+  [:map {:closed true} [:id :any] [:title :any] [:status [:enum "doing" "review"]]])
+
 (def Summary
   "`gather-kanban-summary`: bucket counts, distinct project count, recent
    todos, scope tag. :projects is absent when the board read failed."

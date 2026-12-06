@@ -33,8 +33,10 @@
     (is (= 35 (count nss)) "every namespace of the batch with a public defn")
     (is (not-any? #(re-find #"tools\.swarm\.jvm\." (str %)) nss)
         "tools/swarm/jvm/ is m30's")
-    (is (= 181 (count (:universe report))) "every public defn of the batch")
-    (is (= 181 (count (:covered report))))))
+    ;; 182 = 183 - the 2 tools.swarm.jvm defns (shim deleted by HAD-1)
+    ;;           + memory-kanban.query/resolve-claimed-by (RS2-K1)
+    (is (= 182 (count (:universe report))) "every public defn of the batch")
+    (is (= 182 (count (:covered report))))))
 
 (deftest every-m29-contract-generates-both-sides
   (let [nss (set (map (comp symbol namespace)
