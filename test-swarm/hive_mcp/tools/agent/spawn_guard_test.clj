@@ -202,22 +202,34 @@
   ;; The frontier model is a claude- id: the fixture's ling default routes to
   ;; :anthropic, which serves only its own model family
   ;; (provider.policy/routing-refusal), so a non-Claude id is refused there.
+  ;; The cheap tier's chain choice comes through the *tier-chooser* port.
   (with-redefs [guards/child-ling? (constantly false)]
-    (let [cheap (parse-response
-                 (spawn/handle-spawn {:type "ling"
-                                      :name "cheap-tier"
-                                      :cwd "/tmp/project"
-                                      :tier "cheap"
-                                      :model "premium-model"
-                                      :token_budget "1200"}))
-          frontier (parse-response
-                    (spawn/handle-spawn {:type "ling"
-                                         :name "frontier-tier"
-                                         :cwd "/tmp/project"
-                                         :tier "frontier"
-                                         :model "claude-frontier-model"}))]
-      (is (= "claude-test-model" (:model cheap))
-          "cheap tier ignores the requested model and takes the ling default")
-      (is (= 1200 (:token-budget cheap)))
-      (is (= "claude-frontier-model" (:model frontier))
-          "frontier tier keeps the requested model"))))
+    (binding [spawn/*tier-chooser*
+              (fn [tier]
+                {:tier tier :chain ["venice:deepseek-v4-flash" "claude-cheap-route"]
+                 :route "claude-cheap-route" :fell-through? true
+                 :skipped [{:route "venice:deepseek-v4-flash" :provider :venice
+                            :reason :provider-credit-exhausted :fix "402"}]})]
+      (let [cheap (parse-response
+                   (spawn/handle-spawn {:type "ling"
+                                        :name "cheap-tier"
+                                        :cwd "/tmp/project"
+                                        :tier "cheap"
+                                        :model "premium-model"
+                                        :token_budget "1200"}))
+            frontier (parse-response
+                      (spawn/handle-spawn {:type "ling"
+                                           :name "frontier-tier"
+                                           :cwd "/tmp/project"
+                                           :tier "frontier"
+                                           :model "claude-frontier-model"}))]
+        (is (= "claude-cheap-route" (:model cheap))
+            "cheap tier ignores the requested model and takes its chain's route")
+        (is (= "claude-cheap-route" (get-in cheap [:tier-route :route])))
+        (is (= ["provider-credit-exhausted"]
+               (mapv :reason (get-in cheap [:tier-route :skipped])))
+            "the spawn result names the skipped routes with their reasons")
+        (is (= 1200 (:token-budget cheap)))
+        (is (= "claude-frontier-model" (:model frontier))
+            "frontier tier keeps the requested model")
+        (is (nil? (:tier-route frontier)))))))

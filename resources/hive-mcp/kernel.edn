@@ -247,7 +247,6 @@
    hive-mcp.swarm.adapters.messaging
    hive-mcp.swarm.adapters.store-hooks
    hive-mcp.swarm.bootstrap.datahike
-   hive-mcp.swarm.bootstrap.datahike-driver
    hive-mcp.swarm.bootstrap.factory
    hive-mcp.swarm.bootstrap.noop
    hive-mcp.swarm.bootstrap.protocol
@@ -257,9 +256,6 @@
    hive-mcp.swarm.claim.registry
    hive-mcp.swarm.claim.span
    hive-mcp.swarm.coordinator
-   hive-mcp.swarm.datalevin.connection
-   hive-mcp.swarm.datalevin.driver
-   hive-mcp.swarm.datalevin.schema
    hive-mcp.swarm.datascript
    hive-mcp.swarm.datascript.connection
    hive-mcp.swarm.datascript.coordination
@@ -275,12 +271,9 @@
    hive-mcp.swarm.delegate
    hive-mcp.swarm.digest
    hive-mcp.swarm.event-bridge
-   hive-mcp.swarm.ledger.default
    hive-mcp.swarm.lifecycle.boot-reconcile
-   hive-mcp.swarm.lifecycle.sweep
    hive-mcp.swarm.lifecycle.terminal-sweep
    hive-mcp.swarm.logic
-   hive-mcp.swarm.logic.predicates
    hive-mcp.swarm.protocol
    hive-mcp.swarm.registry
    hive-mcp.swarm.sync
@@ -303,12 +296,6 @@
    hive-mcp.tools.swarm.collect
    hive-mcp.tools.swarm.core
    hive-mcp.tools.swarm.dispatch
-   hive-mcp.tools.swarm.jvm
-   hive-mcp.tools.swarm.jvm.classifier
-   hive-mcp.tools.swarm.jvm.memory
-   hive-mcp.tools.swarm.jvm.orphan
-   hive-mcp.tools.swarm.jvm.parser
-   hive-mcp.tools.swarm.jvm.summary
    hive-mcp.tools.swarm.lifecycle
    hive-mcp.tools.swarm.prompt
    hive-mcp.tools.swarm.registry
@@ -380,29 +367,16 @@
   "src/hive_mcp/scheduler/task_dispatch.clj" 3
   "src/hive_mcp/swarm/adapters/store_hooks.clj" 2
   "src/hive_mcp/swarm/bootstrap/datahike.clj" 1
-  "src/hive_mcp/swarm/bootstrap/datahike_driver.clj" 1
   "src/hive_mcp/swarm/bootstrap/noop.clj" 1
   "src/hive_mcp/swarm/claim/graph.clj" 1
   "src/hive_mcp/swarm/claim/negotiate.clj" 4
   "src/hive_mcp/swarm/claim/span.clj" 3
-  "src/hive_mcp/swarm/datalevin/connection.clj" 1
-  "src/hive_mcp/swarm/datalevin/driver.clj" 1
-  "src/hive_mcp/swarm/datalevin/schema.clj" 1
   "src/hive_mcp/swarm/digest.clj" 1
-  "src/hive_mcp/swarm/ledger/default.clj" 1
-  "src/hive_mcp/swarm/lifecycle/sweep.clj" 1
   "src/hive_mcp/swarm/logic.clj" 1
-  "src/hive_mcp/swarm/logic/predicates.clj" 1
   "src/hive_mcp/tools/agent/dag.clj" 1
   "src/hive_mcp/tools/agent/spawn.clj" 1
   "src/hive_mcp/tools/consolidated/transcript.clj" 3
   "src/hive_mcp/tools/events/commands.clj" 6
-  "src/hive_mcp/tools/swarm/jvm.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/classifier.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/memory.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/orphan.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/parser.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/summary.clj" 1
   "src/hive_mcp/transport/a2a/handlers.clj" 3
   "src/hive_mcp/transport/delivery.clj" 3}
 
@@ -450,15 +424,11 @@
   "src/hive_mcp/swarm/adapters/boot.clj" 1
   "src/hive_mcp/swarm/adapters/store_hooks.clj" 1
   "src/hive_mcp/swarm/bootstrap/datahike.clj" 1
-  "src/hive_mcp/swarm/bootstrap/datahike_driver.clj" 1
   "src/hive_mcp/swarm/bootstrap/noop.clj" 1
   "src/hive_mcp/swarm/claim/graph.clj" 1
   "src/hive_mcp/swarm/claim/negotiate.clj" 6
   "src/hive_mcp/swarm/claim/registry.clj" 2
   "src/hive_mcp/swarm/claim/span.clj" 4
-  "src/hive_mcp/swarm/datalevin/connection.clj" 1
-  "src/hive_mcp/swarm/datalevin/driver.clj" 1
-  "src/hive_mcp/swarm/datalevin/schema.clj" 1
   "src/hive_mcp/swarm/datascript/connection.clj" 1
   "src/hive_mcp/swarm/datascript/coordination/config.clj" 1
   "src/hive_mcp/swarm/datascript/coordination/wrap_queue.clj" 1
@@ -467,10 +437,7 @@
   "src/hive_mcp/swarm/datascript/schema.clj" 1
   "src/hive_mcp/swarm/delegate.clj" 3
   "src/hive_mcp/swarm/digest.clj" 1
-  "src/hive_mcp/swarm/ledger/default.clj" 1
-  "src/hive_mcp/swarm/lifecycle/sweep.clj" 1
   "src/hive_mcp/swarm/logic.clj" 1
-  "src/hive_mcp/swarm/logic/predicates.clj" 1
   "src/hive_mcp/swarm/sync.clj" 1
   "src/hive_mcp/system/sweepers/orphan_channel.clj" 1
   "src/hive_mcp/tools/agent/dag.clj" 2
@@ -486,12 +453,6 @@
   "src/hive_mcp/tools/events/core.clj" 2
   "src/hive_mcp/tools/kanban/list/plan.clj" 1
   "src/hive_mcp/tools/registry.clj" 1
-  "src/hive_mcp/tools/swarm/jvm.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/classifier.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/memory.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/orphan.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/parser.clj" 1
-  "src/hive_mcp/tools/swarm/jvm/summary.clj" 1
   "src/hive_mcp/transport/a2a/handlers.clj" 2
   "src/hive_mcp/transport/delivery.clj" 4
   "src/hive_mcp/vectordb/facade.clj" 1}}
