@@ -80,6 +80,21 @@
          (finally
            (ext/deregister! :kg.edges/reinforce)))))))
 
+(deftest a-failing-extension-does-not-fail-the-co-access-write
+  (m14/in-fresh-store
+   (fn []
+     (ext/register! :kg.edges/reinforce
+                    (fn [_] (throw (ex-info "extension failure" {}))))
+     (try
+       (promotion/record-co-access! ["a" "b"] {:scope "test"})
+       (is (= 1 (promotion/record-co-access! ["a" "b"] {:scope "test"}))
+           "The reinforcement is still counted")
+       (is (= 0.4 (:kg-edge/confidence
+                   (first (queries/get-edges-by-relation :co-accessed))))
+           "The edge keeps its reinforced confidence")
+       (finally
+         (ext/deregister! :kg.edges/reinforce))))))
+
 (deftest reinforce-seam-noop-when-no-handler-registered
   ;; Default behaviour UNCHANGED: normal operation without a handler
   (m14/in-fresh-store

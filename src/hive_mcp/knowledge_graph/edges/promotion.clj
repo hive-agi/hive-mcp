@@ -71,6 +71,17 @@
   (and (< (get degree from-id 0) max-degree)
        (< (get degree to-id 0) max-degree)))
 
+(defn- announce-reinforcement!
+  "Tell the extension registered as :kg.edges/reinforce, if any, that an edge
+   gained confidence. The host attaches no behaviour to it. A failing
+   extension is logged and never fails the co-access write."
+  [reinforcement]
+  (try
+    (ext/delegate-or-noop :kg.edges/reinforce nil [reinforcement])
+    (catch Exception e
+      (log/warn e "kg.edges/reinforce extension failed" (:edge-id reinforcement))
+      nil)))
+
 (defn record-co-access!
   "Record co-access pattern between a batch of memory entries.
    Creates :co-accessed edges between pairs that were recalled together.
@@ -106,15 +117,13 @@
                     (let [old-confidence (:kg-edge/confidence existing)
                           new-confidence (write/increment-confidence! (:kg-edge/id existing) 0.1)]
                       (write/verify-edge! (:kg-edge/id existing))
-                      ;; Generic seam: delegates to any addon registered as :kg.edges/reinforce
-                      (ext/delegate-or-noop :kg.edges/reinforce nil
-                                             [{:edge-id (:kg-edge/id existing)
-                                               :from from-id
-                                               :to to-id
-                                               :relation :co-accessed
-                                               :confidence new-confidence
-                                               :previous-confidence old-confidence
-                                               :scope scope}])
+                      (announce-reinforcement! {:edge-id             (:kg-edge/id existing)
+                                                :from                from-id
+                                                :to                  to-id
+                                                :relation            :co-accessed
+                                                :confidence          new-confidence
+                                                :previous-confidence old-confidence
+                                                :scope               scope})
                       (update acc :n inc))
                     (if (under-degree-cap? degree max-degree from-id to-id)
                      ;; Create new co-access edge with low initial confidence
