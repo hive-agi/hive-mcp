@@ -25,7 +25,7 @@
     hive-mcp.tools.kanban.port hive-mcp.tools.kanban.predicates
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
-    hive-mcp.tools.kanban.diff])
+    hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -35,8 +35,10 @@
     ;; 140 = 132 + RS2-K1: list/plan claimed-by-filter, claimed-by?,
     ;; select-claimed-by; catchup-block held-cards, cards-held-by,
     ;; gather-board, caller-section, cached-board
-    (is (= 140 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 140 (count (:covered report))))))
+    ;; 145 = 140 + RS2-I2: card-brief triple-lines, dag-prompt,
+    ;; rules-section, report-line, render
+    (is (= 145 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 145 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)
