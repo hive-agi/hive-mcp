@@ -24,11 +24,65 @@
             [hive-mcp.channel.context-store :as ctx-store]
             [hive-mcp.channel.audience :as audience]
             [hive-mcp.channel.broadcast-ledger :as bledger]
-            [hive-mcp.swarm.delegate :as delegate])
+            [hive-mcp.swarm.delegate :as delegate]
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presence.hooks :as presence-hooks])
   (:import [java.lang Exception]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;; Value schemas for the contracts below. The message shapes transcribe the
+;; docstrings of registry->messages, shout-with-verdict! and cap-message.
+
+(def EventType
+  [:or {:gen/elements [:progress :completed :error :started "progress" :no-such-event]} :keyword :string])
+
+(def AgentId [:string {:gen/elements ["ling-a" "ling-b" "coordinator"]}])
+
+(def RingMessage
+  "One message in an agent's ring, as shout!* writes it."
+  [:map
+   [:event-type {:optional true} :any]
+   [:message {:optional true} [:maybe :string]]
+   [:task {:optional true} [:maybe :string]]
+   [:timestamp {:optional true} [:maybe :int]]
+   [:project-id {:optional true} [:maybe :string]]
+   [:shout-id {:optional true} [:maybe :string]]
+   [:parent-id {:optional true} [:maybe :string]]
+   [:broadcast? {:optional true} [:maybe :boolean]]
+   [:deliberate? {:optional true} [:maybe :boolean]]
+   [:to {:optional true} [:maybe :string]]
+   [:context-id {:optional true} [:maybe :string]]
+   [:ref {:optional true} [:maybe :string]]])
+
+(def RegistrySnapshot
+  "agent-id -> bounded-atom entry holding the agent's message ring."
+  [:maybe [:map-of AgentId [:map [:data {:optional true} [:map [:messages {:optional true} [:maybe [:vector RingMessage]]]]]]]])
+
+(def PiggybackRow
+  [:map
+   [:agent-id :any] [:event-type :any] [:message :string] [:timestamp :any] [:project-id :string]
+   [:shout-id {:optional true} :string] [:task {:optional true} :string]
+   [:parent-id {:optional true} :string] [:broadcast? {:optional true} [:= true]]
+   [:to {:optional true} :string] [:context-id {:optional true} :string]
+   [:ref {:optional true} :string] [:deliberate? {:optional true} [:= true]]])
+
+(def ShoutData
+  "What a shout carries: usually a map, but any value is accepted and judged
+   by empty-shout?."
+  [:or {:gen/elements [{:message "hi"} {:task "t" :to "ling-b"} {} nil "" {:directory "/x"}]} :map :any])
+
+(def Verdict
+  [:multi {:dispatch :delivered}
+   [true [:map [:delivered [:= true]] [:shout-id :string]
+          [:routing [:enum :direct :broadcast :spawner]]
+          [:context-id {:optional true} :string] [:to {:optional true} :string]
+          [:ref {:optional true} :string] [:broadcast-refused {:optional true} :keyword]
+          [:to-unresolved {:optional true} :string]]]
+   [false [:map {:closed true} [:delivered [:= false]] [:reason [:= :empty-payload]]]]])
+
 
 (defn registry->messages
   "Project an agent-registry SNAPSHOT (agent-id -> entry) into piggyback rows.
@@ -69,6 +123,8 @@
                   deliberate? (assoc :deliberate? true)))))
           entries))
 
+(m/=> registry->messages [:=> [:cat RegistrySnapshot] [:sequential PiggybackRow]])
+
 (defn- all-hivemind-messages
   "Piggyback source over the swarm's local message ring.
 
@@ -105,6 +161,9 @@
              (event-registry/valid-event-type? event-type))
     (event-type->slave-status event-type)))
 
+;; nil for a status-neutral shout, a nil or unknown event type.
+(m/=> shout-slave-status [:=> [:cat [:maybe EventType] :any] [:maybe :keyword]])
+
 (def ^:const default-shout-message-cap
   "Fallback cap when config is unloaded or missing :hivemind/:shout-message-cap.
    One bad shout fans out across (per-agent ring × backbone × subscribers), so
@@ -117,10 +176,8 @@
   "Pull :shout-message-cap from loaded config, fall back to default.
    Lazy requiring-resolve avoids circular dep at hivemind bootstrap."
   []
-  (or (try
-        (when-let [f (requiring-resolve 'hive-mcp.config.core/get-in-config)]
-          (f [:hivemind :shout-message-cap]))
-        (catch Exception _ nil))
+  (or (swallow/attempt-ex (when-let [f (requiring-resolve 'hive-mcp.config.core/get-in-config)]
+          (f [:hivemind :shout-message-cap])))
       default-shout-message-cap))
 
 (defn cap-message
@@ -146,6 +203,11 @@
          s
          (let [head-n (max 0 (- cap 3))]
            (str (subs s 0 head-n) ellipsis)))))))
+
+(m/=> cap-message
+      [:function
+       [:=> [:cat :any] [:maybe :string]]
+       [:=> [:cat :any [:int {:min 3}]] [:maybe :string]]])
 
 (defn- elide-message
   "Bound a shout's message to the configured cap, keeping what does not fit.
@@ -208,6 +270,8 @@
     (coll? v) (empty? v)
     :else false))
 
+(m/=> blank-payload-value? [:=> [:cat :any] :boolean])
+
 (defn empty-shout?
   "Predicate: would this shout carry a zero-information payload?
 
@@ -233,6 +297,8 @@
            (blank-payload-value? (:message data))
            (every? blank-payload-value? (vals residual))))))
 
+(m/=> empty-shout? [:=> [:cat :any] :boolean])
+
 (defn resolve-shout-project-id
   "Project a shout is labelled with. Priority: explicit `:project-id` >
    vessel context > the resolved slave's `:slave/project-id` > the
@@ -246,6 +312,10 @@
       (when directory (project-scope/get-current-project-id directory))
       "global"))
 
+(m/=> resolve-shout-project-id
+      [:=> [:cat [:maybe :string] [:maybe :string] [:maybe :string] [:maybe :string]]
+       :string])
+
 (defn status-write-needed
   "The `status` to write onto `slave`, or nil when there is nothing to
    write: no status, or the slave row already carries it."
@@ -253,162 +323,256 @@
   (when (and status (not= status (:slave/status slave)))
     status))
 
+(m/=> status-write-needed [:=> [:cat [:maybe :map] [:maybe :keyword]] [:maybe :keyword]])
+
+(def ^:const ring-size
+  "Messages kept per agent in the local piggyback ring."
+  10)
+
+(defn ring-append
+  "Append `message` to an agent's ring `messages`, bounded at `size` rows.
+   Pure.
+
+   The new message is always kept. To make room, telemetry (rows without
+   :deliberate?) is evicted first, oldest first; a deliberate row is
+   evicted only when the older rows hold no telemetry, again oldest first.
+   Order is preserved."
+  ([messages message] (ring-append messages message ring-size))
+  ([messages message size]
+   (let [old (vec messages)
+         over (- (count old) (dec size))]
+     (if (<= over 0)
+       (conj old message)
+       (let [delib? #(boolean (:deliberate? %))
+             drop-tel (min over (count (remove delib? old)))
+             drop-delib (- over drop-tel)
+             step (fn [[acc t d] m]
+                    (cond
+                      (and (not (delib? m)) (pos? t)) [acc (dec t) d]
+                      (and (delib? m) (pos? d)) [acc t (dec d)]
+                      :else [(conj acc m) t d]))]
+         (conj (first (reduce step [[] drop-tel drop-delib] old)) message))))))
+
+(m/=> ring-append
+      [:function
+       [:=> [:cat [:maybe [:sequential RingMessage]] RingMessage] [:vector RingMessage]]
+       [:=> [:cat [:maybe [:sequential RingMessage]] RingMessage pos-int?]
+        [:vector RingMessage]]])
+
+(defn- shout-addressing
+  "Routing half of the collect stage. Routing is DECIDED, not taken from
+   whoever set the flag: a broadcast without an admissible argument is
+   downgraded to its ordinary route rather than dropped
+   (hive-mcp.channel.broadcast-policy).
+
+   Whether the sender is METERED is decided here, not in the policy: identity
+   lives at the call site. A coordinator lane addressing its own swarm is above
+   the readers rather than beside them, and its directives drive a wave, so
+   metering it would let a busy wave silence its own scheduler. Peers are
+   metered, because peers are what the budget exists to keep from repeating an
+   admissible reason.
+
+   A `to` nobody answers to is the ONE way directed addressing can lose a
+   message outright. Routing is deliberately NOT changed on that evidence: the
+   roster is authoritative about slaves and silent about coordinator lanes and
+   peers registered elsewhere, so downgrading on it would break valid delivery
+   to catch a typo. The verdict reports it instead (:to-unresolved), in the
+   same tool result the sender reads."
+  [agent-id data project-id now]
+  (let [metered? (not (audience/coordinator-reader? agent-id))
+        routed   (bpolicy/apply-policy
+                  (select-keys data [:broadcast? :broadcast-reason :to])
+                  (when metered?
+                    {:recent-broadcasts (bledger/spent-recently project-id now)}))
+        to       (some-> (:to routed) str)]
+    {:metered?          metered?
+     :to                to
+     :broadcast?        (boolean (:broadcast? routed))
+     :broadcast-reason  (:broadcast-reason routed)
+     :broadcast-refused (:broadcast-refused routed)
+     :to-unresolved?    (boolean
+                         (when to
+                           (and (nil? (queries/get-slave-by-name-or-id to))
+                                (not (audience/coordinator-reader? to)))))
+     ;; A2A contextId. A directed message with no context gets one, so the two
+     ;; peers have a handle to continue the exchange under. Telemetry and
+     ;; broadcasts get none: nothing will ever be threaded to them.
+     :context-id        (or (some-> (:context-id data) str)
+                            (when to (a2a/new-context-id)))}))
+
+(defn- shout-payload
+  "Payload half of the collect stage: bound what one shout costs a reader.
+   One bad shout can otherwise pollute the per-agent ring AND every backbone
+   subscriber. The message keeps its tail under a context id; the task, being a
+   label rather than a body, is still truncated."
+  [data]
+  (let [elided (elide-message (:message data))]
+    {:capped-message (:text elided)
+     :payload-ref    (:ref elided)
+     :capped-task    (cap-message (:task data))
+     :payload-data   (dissoc data :task :message :directory :project-id
+                             :parent-id :broadcast? :broadcast-reason
+                             :deliberate? :to :context-id :status-neutral?)}))
+
+(defn- collect-shout-context
+  "Collect stage of a shout: every ambient read (slave row, IVessel context,
+   broadcast ledger, context store) resolved once into a ShoutContext map."
+  [agent-id data now]
+  (let [slave (queries/get-slave-by-name-or-id agent-id)
+        slave-id (or (:slave/id slave) agent-id)
+        ;; IVessel resolution: the formal answer to the project-id coupling
+        ;; bug (vessel owns context). Priority: explicit > vessel > slave row
+        ;; > directory > global.
+        vessel-ctx (vessel/resolve-agent-context slave-id)
+        project-id (resolve-shout-project-id
+                    (:project-id data)
+                    (:project-id vessel-ctx)
+                    (:slave/project-id slave)
+                    (:directory data))]
+    (merge
+     {:slave       slave
+      :slave-id    slave-id
+      :project-id  project-id
+      ;; Spawner identity — the reader whose context this shout enters when
+      ;; nothing more specific addresses it (hive-mcp.channel.audience routes
+      ;; on it). Explicit wins so a caller with no DataScript row can still
+      ;; address its reader.
+      :parent-id   (or (:parent-id data) (:slave/parent slave))
+      ;; A shout the agent CHOSE to make, as opposed to runtime telemetry
+      ;; emitted on its behalf; the piggyback digest never collapses it.
+      :deliberate? (boolean (:deliberate? data))
+      :title (or (:title data) (presence-hooks/title-for-agent agent-id))}
+     (shout-addressing agent-id data project-id now)
+     (shout-payload data))))
+
+(defn shout-routing-extras
+  "Pure: the optional routing keys a shout message carries, identical on the
+   ring row and the backbone payload. Only set keys appear."
+  [{:keys [parent-id broadcast? broadcast-reason to context-id payload-ref deliberate?]}]
+  (cond-> {}
+    parent-id        (assoc :parent-id parent-id)
+    broadcast?       (assoc :broadcast? true)
+    broadcast-reason (assoc :broadcast-reason broadcast-reason)
+    to               (assoc :to to)
+    context-id       (assoc :context-id context-id)
+    payload-ref      (assoc :ref payload-ref)
+    deliberate?      (assoc :deliberate? true)))
+
+(m/=> shout-routing-extras [:=> [:cat :map] :map])
+
+(defn shout-ring-message
+  "Pure: the row appended to the sender's local piggyback ring."
+  [{:keys [project-id capped-task capped-message payload-data] :as sctx}
+   event-type shout-id now]
+  (cond-> (merge {:event-type event-type
+                  :timestamp now
+                  :project-id project-id
+                  :shout-id shout-id
+                  :data payload-data}
+                 (shout-routing-extras sctx))
+    (or (:title sctx) (some-> payload-data :title))
+    (assoc :title (or (:title sctx) (:title payload-data)))
+    capped-task (assoc :task capped-task)
+    capped-message (assoc :message capped-message)))
+
+(m/=> shout-ring-message [:=> [:cat :map :any :string :int] RingMessage])
+
+(defn shout-backbone-payload
+  "Pure: the flat, self-contained payload fanned out to channels and the
+   backbone. No internal references; :shout-id enables cross-path dedup (the
+   ring and the backbone deliver the same shout)."
+  [{:keys [project-id capped-task capped-message payload-data] :as sctx}
+   agent-id event-type shout-id now]
+  (cond-> (merge {:agent-id agent-id
+                  :event-type event-type
+                  :timestamp now
+                  :project-id project-id
+                  :shout-id shout-id
+                  :message capped-message
+                  :task capped-task
+                  :data payload-data}
+                 (shout-routing-extras sctx))
+    (or (:title sctx) (some-> payload-data :title))
+    (assoc :title (or (:title sctx) (:title payload-data)))))
+
+(m/=> shout-backbone-payload [:=> [:cat :map :string :any :string :int] :map])
+
+(defn shout-verdict
+  "Pure: the routing verdict a delivered shout answers with."
+  [{:keys [to broadcast? context-id payload-ref broadcast-refused to-unresolved?]} shout-id]
+  (cond-> {:delivered true
+           :shout-id  shout-id
+           :routing   (cond to :direct broadcast? :broadcast :else :spawner)}
+    context-id        (assoc :context-id context-id)
+    to                (assoc :to to)
+    payload-ref       (assoc :ref payload-ref)
+    broadcast-refused (assoc :broadcast-refused broadcast-refused)
+    to-unresolved?    (assoc :to-unresolved to)))
+
+(m/=> shout-verdict [:=> [:cat :map :string] [:map [:delivered [:= true]]]])
+
+(defn- charge-broadcast!
+  "Charge the budget — only for a broadcast the policy ADMITTED. A refused one
+   costs the readers nothing, so charging for it would let a rejected request
+   push a later legitimate one over the edge."
+  [{:keys [metered? broadcast? project-id]} now]
+  (when (and metered? broadcast?)
+    (bledger/record-broadcast! project-id now)))
+
+(defn- append-to-ring!
+  "Local state, always (bounded-atom for piggyback reads). ONE swap, not a read
+   then a put: two shouts from the same sender in flight together (a release
+   waking two waiters, both sent as the releaser) would each read the old ring
+   and the second put would drop the first message. The ring is resolved per
+   call, never captured at load, so a reloaded hive-agent is written to rather
+   than a stale atom."
+  [agent-id message now]
+  (when-let [ring (state/current-agent-registry)]
+    (bounded-swap! ring
+                   (fn [entries]
+                     (let [messages (or (get-in entries [agent-id :data :messages]) [])]
+                       (assoc entries agent-id
+                              {:data {:messages (ring-append messages message)
+                                      :last-seen now}
+                               :created-at (or (get-in entries [agent-id :created-at]) now)
+                               :last-accessed now}))))))
+
+(defn- write-slave-status!
+  "DataScript slave status — unless the shout is status-neutral, or the slave
+   already carries that status (every write is a datascript tx that also
+   notifies slave-index subscribers; a progress shout stream would otherwise
+   rewrite :working on every shout)."
+  [{:keys [slave slave-id]} event-type data]
+  (when-let [status (status-write-needed slave
+                                         (and slave (shout-slave-status event-type data)))]
+    (proto/update-slave! registry/default-registry slave-id {:slave/status status})))
+
+(defn- log-shout!
+  [agent-id event-type {:keys [project-id to broadcast? to-unresolved?]}]
+  (log/info "Hivemind shout:" agent-id event-type "project:" project-id
+            (cond to (str "-> " to) broadcast? "-> ALL" :else ""))
+  (when to-unresolved?
+    (log/warn "Hivemind shout addressed to an unknown recipient:" to
+              "- no reader may match it")))
+
 (defn- shout!*
   "Internal shout implementation — assumes payload has been validated
-   non-empty by `shout!`. Returns the routing verdict map."
+   non-empty by `shout!`. Returns the routing verdict map.
+
+   Pipeline: collect context -> pure message/payload/verdict stages -> ordered
+   boundary writes (budget, ring, slave status, fanout, log)."
   [agent-id event-type data]
-  (let [now (System/currentTimeMillis)
+  (let [now      (System/currentTimeMillis)
         shout-id (str (random-uuid))
-        resolved-slave (queries/get-slave-by-name-or-id agent-id)
-        resolved-slave-id (or (:slave/id resolved-slave) agent-id)
-        explicit-project-id (:project-id data)
-        directory (:directory data)
-        ;; IVessel resolution: query all registered vessels for agent context.
-        ;; Vessel delegates to DataScript (slave/cwd, slave/project-id) — the
-        ;; formal answer to the project-id coupling bug (vessel owns context).
-        vessel-ctx (vessel/resolve-agent-context resolved-slave-id)
-        ;; Priority: explicit > vessel > slave row > directory > global
-        project-id (resolve-shout-project-id
-                    explicit-project-id
-                    (:project-id vessel-ctx)
-                    (:slave/project-id resolved-slave)
-                    directory)
-        ;; Spawner identity — the reader whose context this shout enters when
-        ;; nothing more specific addresses it. hive-mcp.channel.audience routes
-        ;; on it; absent it, the shout is root-level and reaches coordinator
-        ;; readers only. Explicit wins so a caller with no DataScript row can
-        ;; still address its reader.
-        parent-id (or (:parent-id data) (:slave/parent resolved-slave))
-        ;; Routing is DECIDED, not taken from whoever set the flag. A broadcast
-        ;; without an admissible argument is downgraded to its ordinary route
-        ;; rather than dropped — hive-mcp.channel.broadcast-policy.
-        ;; Whether this sender is METERED is decided here, not in the policy:
-        ;; identity lives at the call site. A coordinator lane addressing its
-        ;; own swarm is above the readers rather than beside them, and its
-        ;; directives are how a wave is driven, so metering it would let a busy
-        ;; wave silence its own scheduler. Peers are metered, because peers are
-        ;; what the budget exists to keep from repeating an admissible reason.
-        metered? (not (audience/coordinator-reader? agent-id))
-        routed (bpolicy/apply-policy
-                (select-keys data [:broadcast? :broadcast-reason :to])
-                (when metered?
-                  {:recent-broadcasts (bledger/spent-recently project-id now)}))
-        to (some-> (:to routed) str)
-        broadcast? (boolean (:broadcast? routed))
-        broadcast-reason (:broadcast-reason routed)
-        broadcast-refused (:broadcast-refused routed)
-        ;; A `to` nobody answers to is the ONE way directed addressing can lose
-        ;; a message outright: no reader matches it, so it reaches nobody, where
-        ;; the old spawner route would at least have reached the coordinator.
-        ;;
-        ;; Routing is deliberately NOT changed on this evidence. The roster is
-        ;; authoritative about slaves and silent about coordinator lanes and
-        ;; peers registered elsewhere, so downgrading on it would break valid
-        ;; delivery in order to catch a typo. The verdict reports it instead, in
-        ;; the same tool result the sender reads, which is feedback it can act
-        ;; on in its very next turn.
-        to-unresolved? (boolean
-                        (when to
-                          (and (nil? (queries/get-slave-by-name-or-id to))
-                               (not (audience/coordinator-reader? to)))))
-        ;; A2A contextId. A directed message with no context gets one, so the
-        ;; two peers have a handle to continue the exchange under and a reader
-        ;; can fetch the whole exchange by id. Telemetry and broadcasts get
-        ;; none: nothing will ever be threaded to them, so the id would be
-        ;; tokens for nothing.
-        context-id (or (some-> (:context-id data) str)
-                       (when to (a2a/new-context-id)))
-        ;; A shout the agent CHOSE to make (the hivemind tool path), as opposed
-        ;; to runtime telemetry emitted on its behalf. Carried on the message
-        ;; so the piggyback digest never collapses it away.
-        deliberate? (boolean (:deliberate? data))
-        ;; Bound what one shout costs a reader. One bad shout can otherwise
-        ;; pollute the per-agent 10-message ring AND every backbone subscriber.
-        ;; The message keeps its tail under a context id; the task, being a
-        ;; label rather than a body, is still truncated.
-        elided (elide-message (:message data))
-        capped-message (:text elided)
-        payload-ref (:ref elided)
-        capped-task (cap-message (:task data))
-        payload-data (dissoc data :task :message :directory :project-id
-                             :parent-id :broadcast? :broadcast-reason
-                             :deliberate? :to :context-id :status-neutral?)
-        message (cond-> {:event-type event-type
-                         :timestamp now
-                         :project-id project-id
-                         :shout-id shout-id
-                         :data payload-data}
-                  capped-task (assoc :task capped-task)
-                  capped-message (assoc :message capped-message)
-                  parent-id (assoc :parent-id parent-id)
-                  broadcast? (assoc :broadcast? true)
-                  broadcast-reason (assoc :broadcast-reason broadcast-reason)
-                  to (assoc :to to)
-                  context-id (assoc :context-id context-id)
-                  payload-ref (assoc :ref payload-ref)
-                  deliberate? (assoc :deliberate? true))
-        ;; Backbone payload — flat, self-contained, no internal references
-        ;; shout-id enables cross-path dedup (atom + backbone deliver same shout)
-        backbone-payload (cond-> {:agent-id agent-id
-                                  :event-type event-type
-                                  :timestamp now
-                                  :project-id project-id
-                                  :shout-id shout-id
-                                  :message capped-message
-                                  :task capped-task
-                                  :data payload-data}
-                           parent-id (assoc :parent-id parent-id)
-                           broadcast? (assoc :broadcast? true)
-                           broadcast-reason (assoc :broadcast-reason broadcast-reason)
-                           to (assoc :to to)
-                           context-id (assoc :context-id context-id)
-                           payload-ref (assoc :ref payload-ref)
-                           deliberate? (assoc :deliberate? true))]
-    ;; 0. Charge the budget — only for a broadcast the policy ADMITTED. A
-    ;; refused one costs the readers nothing, so charging for it would let a
-    ;; rejected request push a later legitimate one over the edge.
-    (when (and metered? broadcast?)
-      (bledger/record-broadcast! project-id now))
-    ;; 1. Local state — always (bounded-atom for piggyback reads)
-    ;; ONE swap, not a read then a put: two shouts from the same sender in
-    ;; flight together (a release waking two waiters, both sent as the
-    ;; releaser) would each read the old ring and the second put would drop
-    ;; the first message. The ring is resolved per call, never captured at
-    ;; load, so a reloaded hive-agent is written to rather than a stale atom.
-    (when-let [ring (state/current-agent-registry)]
-      (bounded-swap! ring
-                     (fn [entries]
-                       (let [messages (or (get-in entries [agent-id :data :messages]) [])]
-                         (assoc entries agent-id
-                                {:data {:messages (vec (take-last 10 (conj messages message)))
-                                        :last-seen now}
-                                 :created-at (or (get-in entries [agent-id :created-at]) now)
-                                 :last-accessed now})))))
-    ;; 2. DataScript slave status — unless the shout is status-neutral, or
-    ;; the slave already carries that status (every write is a datascript tx
-    ;; that also notifies slave-index subscribers; a progress shout stream
-    ;; would otherwise rewrite :working on every shout).
-    (when-let [status (status-write-needed resolved-slave
-                                           (and resolved-slave
-                                                (shout-slave-status event-type data)))]
-      (proto/update-slave! registry/default-registry resolved-slave-id
-                           {:slave/status status}))
-    ;; 3. Local fanout always, backbone publish when connected
-    (route-shout! (eb/get-backbone) backbone-payload)
-    ;; 4. Log
-    (log/info "Hivemind shout:" agent-id event-type "project:" project-id
-              (cond to (str "-> " to) broadcast? "-> ALL" :else ""))
-    (when to-unresolved?
-      (log/warn "Hivemind shout addressed to an unknown recipient:" to
-                "- no reader may match it"))
-    (cond-> {:delivered true
-             :shout-id shout-id
-             :routing (cond to :direct broadcast? :broadcast :else :spawner)}
-      context-id (assoc :context-id context-id)
-      to (assoc :to to)
-      payload-ref (assoc :ref payload-ref)
-      broadcast-refused (assoc :broadcast-refused broadcast-refused)
-      to-unresolved? (assoc :to-unresolved to))))
+        sctx     (collect-shout-context agent-id data now)]
+    (charge-broadcast! sctx now)
+    (append-to-ring! agent-id (shout-ring-message sctx event-type shout-id now) now)
+    (write-slave-status! sctx event-type data)
+    ;; Local fanout always, backbone publish when connected.
+    (route-shout! (eb/get-backbone)
+                  (shout-backbone-payload sctx agent-id event-type shout-id now))
+    (log-shout! agent-id event-type sctx)
+    (shout-verdict sctx shout-id)))
 
 (defn shout-with-verdict!
   "Send a hivemind message and report HOW it was routed.
@@ -446,6 +610,8 @@
       {:delivered false :reason :empty-payload})
     (shout!* agent-id event-type data)))
 
+(m/=> shout-with-verdict! [:=> [:cat AgentId EventType ShoutData] Verdict])
+
 (defn shout!
   "Broadcast a message to the hivemind coordinator.
 
@@ -472,12 +638,12 @@
   [agent-id event-type data]
   (boolean (:delivered (shout-with-verdict! agent-id event-type data))))
 
+(m/=> shout! [:=> [:cat AgentId EventType ShoutData] :boolean])
+
 (defn- asker-parent-id
   "Spawner of `agent-id` per the slave registry, or nil when unknown."
   [agent-id]
-  (try
-    (:slave/parent (queries/get-slave-by-name-or-id agent-id))
-    (catch Exception _ nil)))
+  (swallow/attempt-ex (:slave/parent (queries/get-slave-by-name-or-id agent-id))))
 
 ;; =============================================================================
 ;; Ask: moved to hive-agent.swarm.hivemind.ask. These delegate there and hand
@@ -496,8 +662,7 @@
                                     [:hivemind :ask-popup?])))
                       (catch Exception _ true))]
     (when enabled?
-      (try (requiring-resolve 'hive-notify.registry/ask-first!)
-           (catch Throwable _ nil)))))
+      (swallow/attempt (requiring-resolve 'hive-notify.registry/ask-first!)))))
 
 (defn- ask-ports
   "The host effects an ask needs. Each is read through its var at call time,
@@ -515,10 +680,15 @@
   [& args]
   (apply (ask-impl 'pending-ask-entry) args))
 
+;; Shim over hive-agent.swarm.hivemind.ask; the entry it builds is the addon's.
+(m/=> pending-ask-entry [:=> [:cat [:map [:agent-id {:optional true} :any] [:question {:optional true} :any]]] :map])
+
 (defn ask-timeout-shout
   {:arglists '([ask-id entry timeout-ms])}
   [& args]
   (apply (ask-impl 'ask-timeout-shout) args))
+
+(m/=> ask-timeout-shout [:=> [:cat :string :map nat-int?] :map])
 
 (defn ask!
   "Ask the human, blocking until an answer or the timeout. Opts :timeout-ms,
@@ -530,10 +700,15 @@
   [& args]
   (apply (ask-impl 'ask!) (ask-ports) args))
 
+;; Shim: blocks for the human's answer, or answers a timeout map.
+(m/=> ask! [:=> [:cat AgentId :string [:maybe [:sequential :string]] [:* :any]] :any])
+
 (defn respond-ask!
   "Answer pending ask `ask-id` with any string: an option, yes/no or typed
    text. The first answer wins; see hive-agent.swarm.hivemind.ask/respond-ask!."
   {:arglists '([ask-id answer & {:keys [by]}])}
   [& args]
   (apply (ask-impl 'respond-ask!) (ask-ports) args))
+
+(m/=> respond-ask! [:=> [:cat :string :string [:* :any]] :any])
 

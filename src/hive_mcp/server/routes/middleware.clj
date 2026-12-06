@@ -5,7 +5,7 @@
    threading in build-middleware-chain.
 
    Execution order (request flows inward):
-   handler → nats-notify → retry → async → [default-async] → guard
+   handler → nats-notify → observe → retry → async → [default-async] → guard
    → normalize → compress → piggybacks → context → response
 
    DDD: Application Service layer — request processing pipeline."
@@ -27,7 +27,13 @@
             [hive-mcp.agent.grant :as grant]
             [hive-mcp.agent.identity :as agent-identity]
             [hive-mcp.server.routes.async-ack :as async-ack]
-            [hive-mcp.tools.async-params :as async-params])
+            [hive-mcp.tools.async-params :as async-params]
+            [malli.core :as m]
+            [hive-mcp.server.routes.async-task.lane :as async-lane]
+            [hive-mcp.server.routes.metrics-seam :as metrics]
+            [hive-ttracking.tracecontext :as tc]
+            [jsonrpc4clj.server :as jsonrpc-server]
+            [io.modelcontext.clojure-sdk.server])
 (:import [java.util.concurrent RejectedExecutionException]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -49,6 +55,14 @@
         (re-find #"(?i)no.*protocol.*method" msg)
         (instance? IllegalStateException e))))
 
+(def Handler
+  "A tool handler or a wrapped one: a 1-arity fn of the args map."
+  [:=> [:cat :any] :any])
+
+(def ToolName
+  "The tool a wrapper serves; nil for a bare handler under test."
+  [:maybe :string])
+
 (defn wrap-handler-retry
   "Wrap handler with retry logic for hot-reload resilience."
   [handler]
@@ -69,6 +83,8 @@
             (Thread/sleep hot-reload-retry-delay-ms)
             (recur (inc attempt)))
           (:ok result))))))
+
+(m/=> wrap-handler-retry [:=> [:cat Handler] Handler])
 
 
 ;; =============================================================================
@@ -101,6 +117,8 @@
             (log/debug "[NATS] Tool notification failed for" tool-name (.getMessage e)))))
       result)))
 
+(m/=> wrap-handler-nats-notify [:=> [:cat Handler ToolName] Handler])
+
 
 ;; =============================================================================
 ;; Context Binding
@@ -127,6 +145,247 @@
     (fn [] (with-bindings {v lane} (f)))
     f))
 
+(m/=> in-embed-lane [:=> [:cat :keyword [:=> [:cat] :any]] [:=> [:cat] :any]])
+
+;; -----------------------------------------------------------------------------
+;; Activity attribution (REGISTRY-STALE-HIDES-LIVE)
+;;
+;; get-all-slaves hides a row whose :slave/last-active-at is older than the
+;; staleness window. A claude/vterm ling's tool calls arrive as
+;; `_caller_id "<slave-id>:<pid>"` and nothing else attributes them to its
+;; row, so a ling working for 30 min vanished from `agent status`. Every tool
+;; call by a registered, not-dead slave refreshes that stamp, throttled.
+;; -----------------------------------------------------------------------------
+
+(def ^:const activity-touch-interval-ms
+  "Minimum gap between two last-active-at writes for one slave."
+  30000)
+
+(defonce ^:private activity-touched-at (atom {}))
+
+(defn reset-activity-throttle!
+  "Forget every throttle stamp. Test seam."
+  []
+  (reset! activity-touched-at {}))
+
+(m/=> reset-activity-throttle! [:=> [:cat] [:= {} {}]])
+
+(defn- registry-touch-slave!
+  [slave-id updates]
+  (when-let [f (try (requiring-resolve 'hive-mcp.swarm.datascript.lings/update-slave!)
+                    (catch Throwable _ nil))]
+    (f slave-id updates)))
+
+(def ^:dynamic *touch-slave!*
+  "2-arg port: write `updates` onto the registry row `slave-id`. Rebound by tests."
+  registry-touch-slave!)
+
+(defn- claim-touch!
+  "True when `slave-id` was not touched within the interval; records `now`."
+  [slave-id now]
+  (let [[old _] (swap-vals! activity-touched-at
+                            (fn [m] (if (< (- now (get m slave-id 0)) activity-touch-interval-ms)
+                                      m
+                                      (assoc m slave-id now))))]
+    (>= (- now (get old slave-id 0)) activity-touch-interval-ms)))
+
+(defn touch-caller-activity!
+  "Refresh :slave/last-active-at for the registry row `caller-id` belongs to
+   (itself, or `<slave-id>` of `<slave-id>:<instance>`). Rows that are absent
+   or explicitly dead are left alone. Never throws."
+  [get-slave caller-id]
+  (try
+    (when-let [caller (some-> caller-id str not-empty)]
+      (when-let [[id slave] (some (fn [id] (when-let [s (get-slave id)] [id s]))
+                                  (grant/slave-ids caller))]
+        (let [sid (or (:slave/id slave) id)
+              now (System/currentTimeMillis)]
+          (when (and (not (false? (:slave/alive? slave))) (claim-touch! sid now))
+            (*touch-slave!* sid {:slave/last-active-at now})))))
+    (catch Throwable e
+      (log/debug "activity touch failed (non-fatal):" (ex-message e))
+      nil)))
+
+(m/=> touch-caller-activity! [:=> [:cat [:=> [:cat :string] :any] [:maybe :string]] :any])
+
+;; =============================================================================
+;; Trace context (STD-04 O1: W3C traceparent in MCP params._meta, SEP-414)
+;; =============================================================================
+
+;; Carrier rules (STD-04 O1). FAIL OPEN: no trace step may fail, delay or
+;; drop a tool call.
+;; - The ONLY inbound carrier is tools/call params._meta.traceparent and
+;;   params._meta.tracestate (unprefixed, MCP SEP-414). The trace never travels
+;;   in the tool arguments: the shim binds it in `*carrier*` around the SDK
+;;   method, so a handler receives exactly the arguments the client sent, and
+;;   a reload of this namespace cannot hand a tool keys it does not know.
+;; - A call made while a trace is bound (a nested or multi call) continues
+;;   that trace as a child: same trace-id and flags, new span id.
+;; - Otherwise a valid carrier is adopted; a missing or malformed one gives a
+;;   new root. An invalid tracestate is dropped.
+;; - Arguments named `_traceparent` / `_tracestate` sent by a client are NOT a
+;;   carrier: they are ignored for the trace and stripped before any handler
+;;   sees them (`trace-arg-keys`).
+;; - Any failure in a trace step means "no trace"; the call proceeds.
+
+(def trace-arg-keys
+  "Argument keys a client may send that look like a trace carrier.
+   `wrap-handler-context` strips them and never reads them: the trace comes
+   only from params._meta (see `*carrier*`), so a client cannot set the trace
+   through an argument, nor reach a tool with one of these keys.
+
+   NOTE for addon authors: the argument names `_traceparent` and
+   `_tracestate` are RESERVED. Do not declare them in a tool's inputSchema;
+   they are stripped before your handler runs."
+  [:_traceparent :_tracestate])
+
+(def ^:dynamic *carrier*
+  "Inbound W3C carrier of the tools/call in flight on this thread,
+   {:traceparent s} plus :tracestate when present, or nil. Bound by the
+   `carry-trace-meta` shim around the SDK tools/call method (and conveyed by
+   request-offload's bound-fn); read once by `request-trace`."
+  nil)
+
+(defn trace-meta->args
+  "Pure and total. The carrier in tools/call PARAMS' _meta (unprefixed keys,
+   MCP SEP-414): {:traceparent s} plus :tracestate when it is a string. nil
+   when PARAMS is not a map, has no _meta map, or no string traceparent.
+   jsonrpc4clj reads `_meta` as :meta, so both spellings are looked up. The
+   arguments are never read nor changed (the name is historical).
+   The 2-arity [params arguments] returns ARGUMENTS untouched: it is what a
+   shim installed by an earlier build of this namespace calls after a live
+   reload, and it must then inject nothing (`install-trace-meta!` wraps the
+   current shim around it)."
+  ([params]
+   (when (map? params)
+     (let [meta-map (or (:_meta params) (:meta params) (get params "_meta"))]
+       (when (map? meta-map)
+         (let [tp (or (get meta-map :traceparent) (get meta-map "traceparent"))
+               ts (or (get meta-map :tracestate) (get meta-map "tracestate"))]
+           (when (string? tp)
+             (cond-> {:traceparent tp}
+               (string? ts) (assoc :tracestate ts))))))))
+  ([_params arguments] arguments))
+
+(m/=> trace-meta->args [:function
+                        [:=> [:cat :any]
+                         [:maybe [:map [:traceparent :string]
+                                  [:tracestate {:optional true} :string]]]]
+                        [:=> [:cat :any :any] :any]])
+
+(defonce ^:private trace-random
+  (delay (tc/secure-random-fn)))
+
+(defn request-trace
+  "Trace context of a tools/call, in order:
+   1. a child of BOUND (the :trace already in the request context, i.e. a
+      nested or multi call): same trace-id and flags, new span id;
+   2. the parsed CARRIER ({:traceparent :tracestate} from params._meta) when
+      its traceparent is valid (an invalid tracestate is dropped);
+   3. a new root.
+   Total: any failure gives nil (\"no trace\") and the call proceeds. The
+   0-arity reads the bound trace, `*carrier*` and one shared SecureRandom."
+  ([]
+   (try (request-trace (:trace (ctx/request-ctx)) *carrier* @trace-random)
+        (catch Throwable _ nil)))
+  ([bound carrier random-fn]
+   (try
+     (or (when bound (tc/child bound (tc/new-span-id random-fn)))
+         (when (map? carrier) (tc/parse (:traceparent carrier) (:tracestate carrier)))
+         (tc/new-root random-fn))
+     (catch Throwable _ nil))))
+
+(m/=> request-trace [:function
+                     [:=> [:cat] [:maybe map?]]
+                     [:=> [:cat [:maybe map?] [:maybe map?] ifn?] [:maybe map?]]])
+
+(defn- carrier-shim?
+  "True when F is a `carry-trace-meta` shim of this build (::carrier-shim). A
+   568d12d6 shim (marked only ::trace-meta) is not: the current shim is
+   wrapped around it once, and it passes params through unchanged."
+  [f]
+  (boolean (::carrier-shim (meta f))))
+
+(defn- shim-inner
+  "The fn the carrier shim F wraps (its ::sdk-orig). F itself when F is not a
+   shim, or is a shim that did not record its inner fn (65f280f8)."
+  [f]
+  (if (carrier-shim? f) (or (::sdk-orig (meta f)) f) f))
+
+(defn- call-with-carrier
+  "Run (ORIG method context params) with `*carrier*` bound to PARAMS' _meta
+   carrier. PARAMS go on untouched, whatever their shape; a carrier that
+   cannot be read binds nothing."
+  [orig method context params]
+  (if-let [carrier (try (trace-meta->args params) (catch Throwable _ nil))]
+    (binding [*carrier* carrier]
+      (orig method context params))
+    (orig method context params)))
+
+(defn carry-trace-meta
+  "Wrap the tools/call request-method fn ORIG so it runs with params._meta's
+   traceparent and tracestate bound in `*carrier*`. PARAMS, arguments
+   included, pass on unchanged.
+
+   Never stacks: when ORIG is already a carrier shim, the fn it wraps (its
+   ::sdk-orig) is wrapped again instead, so the result is ONE shim built from
+   THIS namespace's vars. That matters after clj-reload (hot core-reload),
+   which removes the namespace: a shim built before it closes over orphaned
+   `call-with-carrier` / `*carrier*` vars, and re-wrapping is how
+   `install-trace-meta!` replaces it. ORIG's metadata is kept, so a
+   request-offload wrapper inside still reads as offloaded."
+  [orig]
+  (let [inner (shim-inner orig)]
+    (with-meta
+      (fn [method context params]
+        (#'call-with-carrier inner method context params))
+      (assoc (meta inner) ::trace-meta true ::carrier-shim true ::sdk-orig inner))))
+
+(m/=> carry-trace-meta [:=> [:cat ifn?] ifn?])
+
+(defn- rewrap-trace-meta
+  "The tools/call method INSTALLED with exactly one carrier shim built
+   from this namespace's current vars, in the same position as before:
+   - shim(x), x the SDK method or request-offload's wrapper of it: shim(x);
+   - offload(shim(sdk)) (boot order, offload attached after this ns loaded):
+     offload(shim(sdk)), with a fresh offload wrapper;
+   - anything else (the bare SDK method, offload(sdk), a 568d12d6 shim):
+     shim(INSTALLED).
+   Repeated calls never stack shims. request-offload is resolved at call
+   time (it is not a load-time dependency of this namespace); when it cannot
+   be resolved the shim goes outside the installed fn instead."
+  [installed]
+  (let [off-inner (:hive-mcp.server.request-offload/orig (meta installed))
+        wrap-off  (when (and (not (carrier-shim? installed)) (carrier-shim? off-inner))
+                    (try (requiring-resolve 'hive-mcp.server.request-offload/wrap-method)
+                         (catch Throwable _ nil)))]
+    (if wrap-off
+      (wrap-off (carry-trace-meta off-inner))
+      (carry-trace-meta installed))))
+
+(defn install-trace-meta!
+  "Install `carry-trace-meta` around the SDK's tools/call method. Every call
+   REPLACES the installed shim with one built from the current vars
+   (`rewrap-trace-meta`), so after a clj-reload of this namespace the shim
+   binds the live `*carrier*` again; it never stacks a second shim. Safe at
+   any moment, tool-table refresh or not: the shim only binds `*carrier*`
+   and never touches the arguments. Returns true when the method is wrapped
+   afterwards, nil when there is no such method or the install failed
+   (logged; tools/call then runs as installed before)."
+  []
+  (try
+    (when-let [installed (get (methods jsonrpc-server/receive-request) "tools/call")]
+      (.addMethod ^clojure.lang.MultiFn jsonrpc-server/receive-request "tools/call"
+                  (rewrap-trace-meta installed))
+      true)
+    (catch Throwable e
+      (log/warn "trace-meta install failed (tools/call runs untraced):" (ex-message e))
+      nil)))
+
+(m/=> install-trace-meta! [:=> [:cat] [:maybe [:= true]]])
+
+(install-trace-meta!)
+
 (defn wrap-handler-context
   "Bind request context: keywordize args, verify identity, resolve ids, bind
    ctx vars.
@@ -134,6 +393,9 @@
    `:caller-id` is the transport's `:_caller_id`: the MCP session making the
    call, shared by its subagents, distinct per session even when every
    session's agent-id is nil.
+
+   Session start is recorded under `ctx/session-agent-id` of the agent id and
+   caller id, the same key a wrap resolves through `crystal/resolve-agent`.
 
    Identity: the spawn credential the transport carries as
    `:_caller_credential` is verified here (hive-mcp.agent.identity) and
@@ -143,30 +405,47 @@
    registered spawned agent's id without a valid credential is refused here;
    under :observe (the default) it is logged and counted and proceeds.
 
+   Activity: an admitted call by a registered slave refreshes that row's
+   :slave/last-active-at (`touch-caller-activity!`, throttled), so a live
+   claude/vterm ling is not hidden from get-all-slaves as stale.
+
    Every tool call runs in the :interactive embedding lane
    (embeddings.shared-gate/*lane*, via `in-embed-lane`), so a caller waiting
    on an embedding is admitted ahead of queued background (:batch) work such
    as an ingest. Work the call hands to the background rebinds :batch
-   (wrap-handler-async, shared-gate/batch-fn)."
+   (wrap-handler-async, shared-gate/batch-fn).
+
+   The layer's own work (everything before the inner handler) is recorded as
+   [:mcp/mw :context]."
   [handler]
   (fn [args]
-    (let [raw-args (walk/keywordize-keys args)
+    (let [t0 (System/nanoTime)
+          raw-args (walk/keywordize-keys args)
           {args :args who :identity decision :decision}
           (agent-identity/verify-request! raw-args "mcp" *identity-get-slave*)]
       (if-not (:allow? decision true)
-        [{:type "text" :isError true
-          :text (agent-identity/refusal-text decision (:caller-id who))}]
+        (do (metrics/record! [:mcp/mw :context] (- (System/nanoTime) t0) :ok)
+            [{:type "text" :isError true
+              :text (agent-identity/refusal-text decision (:caller-id who))}])
         (binding [ctx/*request-cache* (atom {})]
-          (let [agent-id (id/extract-agent-id args nil)
+          (let [trace (request-trace)
+                args (if (map? args) (apply dissoc args trace-arg-keys) args)
+                agent-id (id/extract-agent-id args nil)
                 project-id (id/extract-project-id args)
                 directory (id/extract-directory args)]
-            (crystal/record-session-start! agent-id)
+            (crystal/record-session-start!
+             (ctx/session-agent-id agent-id (:_caller_id args)))
+            (touch-caller-activity! *identity-get-slave* (:_caller_id args))
+            (metrics/record! [:mcp/mw :context] (- (System/nanoTime) t0) :ok)
             (ctx/with-request-context {:agent-id agent-id
                                        :caller-id (:_caller_id args)
                                        :identity who
                                        :project-id project-id
-                                       :directory directory}
+                                       :directory directory
+                                       :trace trace}
               ((in-embed-lane :interactive #(handler args))))))))))
+
+(m/=> wrap-handler-context [:=> [:cat Handler] Handler])
 
 
 ;; =============================================================================
@@ -179,21 +458,28 @@
   (fn [args]
     (id/normalize-content (handler args))))
 
+(m/=> wrap-handler-normalize [:=> [:cat Handler] Handler])
+
 (defn wrap-handler-compress
-  "Apply response compression when `compact` param is present."
+  "Apply response compression when `compact` param is present. The
+   compression itself is recorded as [:mcp/mw :compress]."
   [handler]
   (fn [args]
     (let [mode (compress/resolve-compress-mode args)
           content (handler args)]
       (if mode
-        (compress/compress-content content mode)
+        (metrics/timed [:mcp/mw :compress] (compress/compress-content content mode))
         content))))
+
+(m/=> wrap-handler-compress [:=> [:cat Handler] Handler])
 
 (defn wrap-handler-response
   "Wrap handler result in {:content ...} response map."
   [handler]
   (fn [args]
     {:content (handler args)}))
+
+(m/=> wrap-handler-response [:=> [:cat Handler] Handler])
 
 
 ;; =============================================================================
@@ -213,6 +499,91 @@
                  (contains? commands cmd-kw)    (assoc args :async true)
                  :else                          args)))))
 
+(m/=> wrap-handler-default-async-for-commands [:=> [:cat Handler [:maybe [:or [:set :any] [:sequential :any]]]] Handler])
+
+(defn- report-async-outcome!
+  "Boundary: journal one verdict for an acknowledged async task."
+  [caller-id task-id tool-name outcome]
+  (async-buf/enqueue-result! caller-id (merge {:task-id task-id :tool tool-name} outcome)))
+
+(m/=> report-async-outcome! [:=> [:cat :any :string [:maybe :string] :map] :any])
+
+(defn- throwable->error-text
+  "Pure: `ClassName: message` for a failure that is not an Exception."
+  [^Throwable t]
+  (str (.getName (class t)) ": " (.getMessage t)))
+
+(m/=> throwable->error-text [:=> [:cat :any] :string])
+
+(defn- run-async-work!
+  "The body of an acknowledged async task: run the handler on the args stripped
+   of this wrapper's own params and report whichever verdict it reaches.
+
+   Catches Throwable, not Exception, and rethrows what is not an Exception:
+   the caller already holds `{:queued true}`, so the buffered result is the
+   ONLY report this call will ever make (an AssertionError from a malli check,
+   a StackOverflowError, an OutOfMemoryError must not leave it waiting). The
+   pool still sees the error; nothing here pretends to recover from an OOM."
+  [handler args task-id caller-id tool-name]
+  (let [report! (partial report-async-outcome! caller-id task-id tool-name)]
+    (try
+      (report! {:status :completed
+                :result (handler (dissoc args :async :async-timeout-ms))})
+      (catch InterruptedException _
+        ;; Cancelled on purpose. Say so rather than reporting it as a failure.
+        (log/info "async-result: task cancelled" {:task-id task-id})
+        (report! {:status :cancelled}))
+      (catch Exception e
+        (log/error e "async-result: background execution failed for task" task-id)
+        (report! {:status :error :error (.getMessage e)}))
+      (catch Throwable t
+        ;; Not an Exception, so nothing below would have reported it.
+        (log/error t "async-result: background execution died for task" task-id)
+        (report! {:status :error :error (throwable->error-text t)})
+        (throw t)))))
+
+(defn- async-rejection-response
+  "Pure: the error answer for a call the saturated pool refused."
+  [task-id tool-name]
+  [{:type "text"
+    :isError true
+    :text (pr-str {:queued false :rejected true :task-id task-id
+                   :tool tool-name
+                   :error "async pool saturated: nothing was started, retry shortly"})}])
+
+(m/=> async-rejection-response [:=> [:cat :string [:maybe :string]] [:vector :map]])
+
+(defn- submit-async-task!
+  "Boundary: hand the work to the async pool. Returns the ack content, or the
+   rejection response after closing the journalled submission with the same
+   verdict (a record written a line earlier must not later resurface as an
+   `:interrupted` result for work that never started)."
+  [handler args tool-name]
+  (let [task-id    (str "atask-" (random-uuid))
+        caller-id  (or (:_caller_id args) "coordinator")
+        timeout-ms (:async-timeout-ms args)
+        durable?   (async-buf/record-submission! caller-id task-id tool-name)]
+    (try
+      (async-tasks/submit!
+       {:task-id    task-id
+        :tool       tool-name
+        :caller-id  caller-id
+        :timeout-ms timeout-ms
+        ;; Execution lane (async-task.lane): a short forge verb must not
+        ;; queue behind hours-long work on the default pool.
+        :lane       (async-lane/classify tool-name (:command args))
+        ;; Background work: back to the :batch embedding lane.
+        :f          (in-embed-lane :batch
+                                   #(run-async-work! handler args task-id caller-id tool-name))})
+      [{:type "text"
+        :text (pr-str (async-ack/ack task-id tool-name timeout-ms durable?))}]
+      (catch RejectedExecutionException _
+        (log/warn "async call refused: pool saturated"
+                  {:tool tool-name :task-id task-id :caller-id caller-id})
+        (report-async-outcome! caller-id task-id tool-name
+                               {:status :rejected :error "async pool saturated"})
+        (async-rejection-response task-id tool-name)))))
+
 (defn wrap-handler-async
   "Intercept async:true calls: return an ack, run the work on the async pool.
 
@@ -226,21 +597,15 @@
    `:async` and never reaches the handler, for the same reason `:async` does
    not: it addresses THIS wrapper, not the tool.
 
-   The failure arm catches Throwable, not Exception. The caller has already
-   been acknowledged with `{:queued true}`, so the buffered result is the ONLY
-   report this call will ever make. An AssertionError from a malli check, a
-   StackOverflowError, an OutOfMemoryError: under `catch Exception` each of
-   those enqueued nothing, and the caller waited forever on an ack for work
-   that had already died. Errors are rethrown after being reported, so the
-   pool still sees them and nothing here pretends to recover from an OOM.
+   The failure arm catches Throwable, not Exception (see `run-async-work!`).
 
    THE SUBMISSION IS JOURNALLED BEFORE THE ACK GOES OUT, so the promise is
    backed by something that outlives the process making it. The result is
-   journalled too, by `enqueue-result!`, but that is not sufficient on its
-   own: the case this tool is named for is a task accepted, acknowledged, and
-   then killed BEFORE any result exists. Only the submission record turns
-   that into an `:interrupted` result the caller is eventually handed,
-   instead of silence against an ack it already holds.
+   journalled too, but that is not sufficient on its own: the case this tool
+   is named for is a task accepted, acknowledged, and then killed BEFORE any
+   result exists. Only the submission record turns that into an
+   `:interrupted` result the caller is eventually handed, instead of silence
+   against an ack it already holds.
 
    The ack shape is `async-ack/ack`: it names where the result arrives
    (`:result-via`) and says `:durable false` when the journal cannot be
@@ -249,9 +614,7 @@
    A SATURATED POOL IS ANSWERED, NOT ABSORBED. The pool refuses rather than
    handing the work back to the submitting thread, and the submitting thread
    here is the one serving the request. The refusal becomes an error the
-   caller can act on, and the journalled submission is closed with the same
-   verdict, so a record written a line earlier does not later resurface as an
-   `:interrupted` result for work that never started.
+   caller can act on (`submit-async-task!`).
 
    NOTE for addon authors: a top-level `:async` is consumed here and is gone
    before any handler runs, so a tool must not name a parameter `async` and
@@ -260,60 +623,10 @@
   [handler tool-name]
   (fn [args]
     (if (true? (async-params/async-flag (:async args)))
-      (let [task-id    (str "atask-" (random-uuid))
-            caller-id  (or (:_caller_id args) "coordinator")
-            timeout-ms (:async-timeout-ms args)
-            durable?   (async-buf/record-submission! caller-id task-id tool-name)]
-        (try
-          (async-tasks/submit!
-           {:task-id    task-id
-            :tool       tool-name
-            :caller-id  caller-id
-            :timeout-ms timeout-ms
-            ;; Background work: back to the :batch embedding lane.
-            :f          (in-embed-lane :batch (fn []
-                          (try
-                            (let [clean-args (dissoc args :async :async-timeout-ms)
-                                  result (handler clean-args)]
-                              (async-buf/enqueue-result! caller-id
-                                                         {:task-id task-id :tool tool-name
-                                                          :status :completed :result result}))
-                            (catch InterruptedException _
-                              ;; Cancelled on purpose. Say so rather than
-                              ;; reporting it as a failure of the work.
-                              (log/info "async-result: task cancelled" {:task-id task-id})
-                              (async-buf/enqueue-result! caller-id
-                                                         {:task-id task-id :tool tool-name
-                                                          :status :cancelled}))
-                            (catch Exception e
-                              (log/error e "async-result: background execution failed for task" task-id)
-                              (async-buf/enqueue-result! caller-id
-                                                         {:task-id task-id :tool tool-name
-                                                          :status :error :error (.getMessage e)}))
-                            (catch Throwable t
-                              ;; Not an Exception, so nothing below would have
-                              ;; reported it and the ack would never be answered.
-                              (log/error t "async-result: background execution died for task" task-id)
-                              (async-buf/enqueue-result! caller-id
-                                                         {:task-id task-id :tool tool-name
-                                                          :status :error
-                                                          :error (str (.getName (class t)) ": " (.getMessage t))})
-                              (throw t)))))})
-          [{:type "text"
-            :text (pr-str (async-ack/ack task-id tool-name timeout-ms durable?))}]
-          (catch RejectedExecutionException _
-            (log/warn "async call refused: pool saturated"
-                      {:tool tool-name :task-id task-id :caller-id caller-id})
-            (async-buf/enqueue-result! caller-id
-                                       {:task-id task-id :tool tool-name
-                                        :status :rejected
-                                        :error "async pool saturated"})
-            [{:type "text"
-              :isError true
-              :text (pr-str {:queued false :rejected true :task-id task-id
-                             :tool tool-name
-                             :error "async pool saturated: nothing was started, retry shortly"})}])))
+      (submit-async-task! handler args tool-name)
       (handler args))))
+
+(m/=> wrap-handler-async [:=> [:cat Handler ToolName] Handler])
 
 (defn- guard-refusal
   "Render `decision` as the content array for a refused call."
@@ -348,6 +661,11 @@
       caller   (assoc :caller-id caller)
       verified (assoc :verified-caller-id verified))))
 
+(m/=> guard-raw-context [:=> [:cat ToolName [:maybe :map]]
+                         [:map [:tool ToolName] [:input :any] [:agent-id :any] [:cwd :any]
+                          [:caller-id {:optional true} :string]
+                          [:verified-caller-id {:optional true} :string]]])
+
 (defn wrap-handler-guard
   "Gate the call through the `:guard/decide` seam before the handler runs.
 
@@ -368,16 +686,17 @@
      else  — proceeds.
 
    A seam that THROWS is logged and the call proceeds: a broken guard must not
-   brick every tool on the server."
+   brick every tool on the server. The decision is recorded as [:mcp/mw :guard]."
   [handler tool-name]
   (fn [args]
     (let [decision (when-let [decide (ext/get-extension gp/decide-ext-key)]
-                     (try
-                       (decide :mcp (guard-raw-context tool-name args))
-                       (catch Exception e
-                         (log/error e "guard: seam threw; call NOT judged"
-                                    {:tool tool-name})
-                         nil)))]
+                     (metrics/timed [:mcp/mw :guard]
+                       (try
+                         (decide :mcp (guard-raw-context tool-name args))
+                         (catch Exception e
+                           (log/error e "guard: seam threw; call NOT judged"
+                                      {:tool tool-name})
+                           nil))))]
       (case (:guard/verdict decision)
         :deny (do (log/warn "guard: refused a tool call"
                             {:tool tool-name :rule (:guard/rule-id decision)})
@@ -393,6 +712,8 @@
                                 (when-let [rid (:guard/rule-id decision)]
                                   (str " [" rid "]")))})
         (handler args)))))
+
+(m/=> wrap-handler-guard [:=> [:cat Handler ToolName] Handler])
 
 
 ;; =============================================================================
@@ -422,6 +743,10 @@
                            {:tree tree :by-pid {project-id pids}})))
           pids)))))
 
+(m/=> memoized-child-pids
+      [:=> [:cat :any :any [:maybe :string] ifn?]
+       [:maybe [:set :string]]])
+
 (defn- resolve-child-project-ids
   "Resolve descendant project-ids using the project hierarchy tree
    (.hive-project.edn), NOT the Datascript slave registry. Tree-based
@@ -449,7 +774,8 @@
   ([agent-id project-id] (get-piggyback-messages agent-id project-id nil))
   ([agent-id project-id session-id]
    (require 'hive-mcp.channel.piggyback)
-   (let [child-pids (resolve-child-project-ids project-id)]
+   (let [child-pids (metrics/timed [:mcp/mw :piggyback :descendants]
+                      (resolve-child-project-ids project-id))]
      ((resolve 'hive-mcp.channel.piggyback/get-messages)
       agent-id
       :project-id project-id
@@ -464,6 +790,65 @@
 
 (defonce ^{:private true :doc "Provider blocks already drained but not yet fitted to a response, per caller."}
   pending-catchup (atom {}))
+
+(defn- catchup-wire-size
+  "Pure: chars the delimited wire representation of one provider block costs."
+  [tag body]
+  (let [text (if (string? body) body (pr-str body))
+        tag-name (str/upper-case (name tag))]
+    (count (str "\n\n---" tag-name "---\n" text "\n---/" tag-name "---"))))
+
+(m/=> catchup-wire-size [:=> [:cat :any :any] :int])
+
+(defn- fit-catchup-blocks
+  "Pure: split provider blocks `pairs` into `[deliver defer]` at `budget` chars
+   of wire cost. Blocks go in order; the first one that does not fit, and all
+   after it, are deferred (`defer` is nil when everything fits)."
+  [pairs budget]
+  (loop [pairs (seq pairs) out {} used 0]
+    (if-let [[tag body] (first pairs)]
+      (let [size (catchup-wire-size tag body)]
+        (if (<= (+ used size) budget)
+          (recur (next pairs) (assoc out tag body) (+ used size))
+          [out (into {} pairs)]))
+      [out nil])))
+
+(m/=> fit-catchup-blocks [:=> [:cat [:maybe [:sequential :any]] :int] [:tuple :map [:maybe :map]]])
+
+(defn- call-catchup-provider
+  "Boundary: call the `:cu/piggyback-drain` provider. A ctx-aware provider gets
+   `request-ctx`; one that still takes the caller alone is called that way."
+  [caller-id request-ctx]
+  (when-let [drain-fn (ext/get-extension :cu/piggyback-drain)]
+    (try (drain-fn caller-id request-ctx)
+         (catch clojure.lang.ArityException _
+           (drain-fn caller-id)))))
+
+(defn- retain-deferred-catchup!
+  "Boundary: keep `defer` blocks buffered for `caller-id`, or clear the buffer.
+   A private run with no caller id is never retained: its key is the shared
+   \"coordinator\", where another caller would drain its blocks. See
+   `private-shared-buffer?`."
+  [caller-id defer private-shared?]
+  (when-not private-shared?
+    (swap! pending-catchup (fn [m]
+                             (if (seq defer) (assoc m caller-id defer)
+                                 (dissoc m caller-id))))))
+
+(defn- private-shared-buffer?
+  "True when this response belongs to a private run with no caller id of its
+   own, so any buffer it leaves would sit under the shared \"coordinator\" key
+   where the next caller adopts or drains it. Mirrors catchup's N4 guard in
+   enqueue-piggyback! (catchup.clj): the caller id collapses to \"coordinator\"
+   when the transport sent none, and `:catchup/private-view?` names the
+   private run. Never throws: a provider that fails counts as shared, which
+   keeps today's behaviour rather than guessing."
+  [caller-id request-ctx]
+  (and (= "coordinator" caller-id)
+       (let [pv-fn (ext/get-extension :catchup/private-view?)]
+         (boolean (when pv-fn
+                    (try (pv-fn caller-id (:project-id request-ctx))
+                         (catch Exception _ false)))))))
 
 (defn- drain-catchup-piggyback
   "Drain the `:cu/piggyback-drain` enrichment channel for this response.
@@ -482,27 +867,11 @@
     (when (pos? budget)
       (try
         (let [prior (get @pending-catchup caller-id)
-              incoming (when (and (empty? prior)
-                                  (ext/get-extension :cu/piggyback-drain))
-                         (let [drain-fn (ext/get-extension :cu/piggyback-drain)]
-                           (try (drain-fn caller-id request-ctx)
-                                (catch clojure.lang.ArityException _
-                                  (drain-fn caller-id)))))
-              all (or prior (seq incoming))
-              [deliver defer]
-              (loop [pairs (seq all) out {} used 0]
-                (if-let [[tag body] (first pairs)]
-                  (let [text (if (string? body) body (pr-str body))
-                        wire (str "\n\n---" (str/upper-case (name tag)) "---\n"
-                                  text "\n---/" (str/upper-case (name tag)) "---")
-                        size (count wire)]
-                    (if (<= (+ used size) budget)
-                      (recur (next pairs) (assoc out tag body) (+ used size))
-                      [out (into {} pairs)]))
-                  [out nil]))]
-          (swap! pending-catchup (fn [m]
-                                   (if (seq defer) (assoc m caller-id defer)
-                                       (dissoc m caller-id))))
+              all (or (seq prior)
+                      (seq (call-catchup-provider caller-id request-ctx)))
+              [deliver defer] (fit-catchup-blocks all budget)]
+          (retain-deferred-catchup! caller-id defer
+                                    (private-shared-buffer? caller-id request-ctx))
           (when (seq deliver) deliver))
         (catch Exception e
           (log/debug "catchup-piggyback drain failed:" (.getMessage e))
@@ -522,10 +891,15 @@
     {:allowance allowance
      :remaining (max 0 (- remaining (max 0 rendered-chars)))}))
 
+(m/=> spend-piggyback-budget [:=> [:cat :int :int :int]
+                              [:map [:allowance [:int {:min 0}]] [:remaining [:int {:min 0}]]]])
+
 (defn- piggyback-content-chars
   "Total text chars in MCP content, for measuring a channel's actual wire cost."
   [content]
   (reduce + 0 (map (comp count :text) (filter #(= "text" (:type %)) (id/normalize-content content)))))
+
+(m/=> piggyback-content-chars [:=> [:cat :any] [:int {:min 0}]])
 
 ;; =============================================================================
 ;; Grant Gate
@@ -550,17 +924,22 @@
    lineage, which is every session today, means unrestricted and the call
    proceeds untouched. The refusal names the missing capability and the
    `hivemind ask` path. The caller id is self-asserted until spawn
-   credentials are verified, so this stops mistakes, not a hostile child."
+   credentials are verified, so this stops mistakes, not a hostile child.
+   The check is recorded as [:mcp/mw :grant]."
   [handler tool-name]
   (fn [args]
-    (let [caller (some-> (or (ctx/current-verified-caller-id) (:_caller_id args)) str not-empty)
+    (let [t0 (System/nanoTime)
+          caller (some-> (or (ctx/current-verified-caller-id) (:_caller_id args)) str not-empty)
           get-slave *grant-get-slave*
           no (when (and caller (grant/recorded-grant get-slave caller))
-               (grant/call-refusal (*grant-domain*) get-slave caller tool-name (:command args)))]
+               (grant/call-refusal (*grant-domain*) get-slave caller tool-name (:command args)))
+          _ (metrics/record! [:mcp/mw :grant] (- (System/nanoTime) t0) :ok)]
       (if no
         (do (log/warn "grant: refused a tool call" {:tool tool-name :command (:command args) :caller caller})
             [{:type "text" :isError true :text no}])
         (handler args)))))
+
+(m/=> wrap-handler-grant [:=> [:cat Handler ToolName] Handler])
 
 (defn wrap-handler-piggybacks
   "Unified piggyback wrapper: drains all 4 channels in a single pass.
@@ -571,7 +950,11 @@
 
    The HIVEMIND read is keyed two ways: the reader id (caller plus project)
    owns the project cursor, and the caller alone owns the global cursor, so
-   a session that touches several repos reads each global shout once."
+   a session that touches several repos reads each global shout once.
+
+   Each channel drain is recorded as [:mcp/mw :piggyback <channel>], channel in
+   #{:async :memory :blocks :catchup :hivemind}; the descendant-project
+   resolution inside the hivemind read as [:mcp/mw :piggyback :descendants]."
   ([handler] (wrap-handler-piggybacks handler nil))
   ([handler tool-name]
    (fn [args]
@@ -581,7 +964,8 @@
            request-ctx {:tool-name tool-name :cues task-tokens :caller-id caller-id}
            async-cap (:allowance (spend-piggyback-budget response-piggyback-char-budget
                                                     async-buf/drain-char-budget 0))
-           async-drain (async-buf/drain! caller-id (max 0 (- async-cap 160)))
+           async-drain (metrics/timed [:mcp/mw :piggyback :async]
+                         (async-buf/drain! caller-id (max 0 (- async-cap 160))))
            async-content (if async-drain
                            (id/wrap-delimited-block content "TOOLRESULT" (pr-str async-drain))
                            content)
@@ -592,8 +976,9 @@
            act-ctx (activation/drain-ctx request-ctx)
            memory-cap (:allowance (spend-piggyback-budget remaining-async 12000 0))
            memory-drain (when (> memory-cap 200)
-                          (drain-memory-piggyback caller-id
-                            (assoc act-ctx :char-budget (- memory-cap 200))))
+                          (metrics/timed [:mcp/mw :piggyback :memory]
+                            (drain-memory-piggyback caller-id
+                              (assoc act-ctx :char-budget (- memory-cap 200)))))
            memory-content (if memory-drain
                             (id/wrap-memory-piggyback-content async-content memory-drain)
                             async-content)
@@ -604,7 +989,8 @@
            ;; :block/*, rendered by tag. The host names none of them, so a new
            ;; block is an addon plus a config entry rather than a commit here.
            blocks-cap (:allowance (spend-piggyback-budget remaining-memory blocks/max-response-chars 0))
-           extra-blocks (blocks/render request-ctx blocks-cap)
+           extra-blocks (metrics/timed [:mcp/mw :piggyback :blocks]
+                          (blocks/render request-ctx blocks-cap))
            blocks-content (reduce (fn [acc [tag body]] (id/wrap-delimited-block acc tag body))
                                   memory-content extra-blocks)
            remaining-blocks (:remaining (spend-piggyback-budget remaining-memory
@@ -613,8 +999,15 @@
                                                   (piggyback-content-chars memory-content))))
            catchup-cap (:allowance (spend-piggyback-budget remaining-blocks 4000 0))
            catchup-blocks (when (> catchup-cap 100)
-                            (drain-catchup-piggyback caller-id
-                              (assoc request-ctx :char-budget (- catchup-cap 100))))
+                            (metrics/timed [:mcp/mw :piggyback :catchup]
+                              (drain-catchup-piggyback caller-id
+                                ;; STRICT: this response owns a hard ceiling, so the
+                                ;; provider costs candidates on the wire and defers an
+                                ;; oversized one instead of letting it ride first.
+                                (assoc request-ctx
+                                       :char-budget (- catchup-cap 100)
+                                       :strict? true
+                                       :ceiling response-piggyback-char-budget))))
            catchup-content (reduce-kv
                             (fn [acc tag body]
                               (id/wrap-delimited-block acc
@@ -625,18 +1018,97 @@
            scope (id/extract-project-scope args)
            hm-agent-id (ctx-id/make-piggyback-agent-id caller scope)
            hm-project-id (ctx-id/project-scope-string scope)
-           hivemind-msgs (get-piggyback-messages hm-agent-id hm-project-id
-                                                 (ctx-id/caller-id-string caller))]
+           hivemind-msgs (metrics/timed [:mcp/mw :piggyback :hivemind]
+                           (get-piggyback-messages hm-agent-id hm-project-id
+                                                   (ctx-id/caller-id-string caller)))]
        (id/wrap-piggyback catchup-content hivemind-msgs)))))
+
+(m/=> wrap-handler-piggybacks [:function [:=> [:cat Handler] Handler] [:=> [:cat Handler ToolName] Handler]])
 
 
 ;; =============================================================================
 ;; Middleware Chain Composition
 ;; =============================================================================
 
+(def ^:const ^:private max-verb-chars
+  "Longest command verb kept as a label; longer verbs read as \"-\"."
+  48)
+
+(defn command-verb
+  "The label for a call's command: the first word of `:command` (or
+   \"command\"), \"-\" when absent, blank or longer than `max-verb-chars`."
+  [args]
+  (let [c (or (get args :command) (get args "command"))
+        s (cond (keyword? c) (name c) (string? c) c :else nil)
+        w (when s (let [t (str/triml s) i (.indexOf ^String t " ")]
+                    (if (neg? i) t (subs t 0 i))))]
+    (if (and w (pos? (count w)) (<= (count w) max-verb-chars)) w "-")))
+
+(m/=> command-verb [:=> [:cat [:maybe :map]] :string])
+
+(defn wrap-handler-metrics
+  "Record each call as [:mcp/tool tool-name verb] (verb per `command-verb`),
+   outcome :error when the chain throws (rethrown). Recording never fails the call."
+  [handler tool-name]
+  (let [tool (or tool-name "-")]
+    (fn [args]
+      (metrics/timed [:mcp/tool tool (command-verb args)]
+        (handler args)))))
+
+(m/=> wrap-handler-metrics [:=> [:cat Handler ToolName] Handler])
+
+(def tool-observe-ext-key
+  "Extension key of the post-call tool observer: (fn [observation]), result ignored."
+  :tool/observe)
+
+(defn tool-observation
+  "The observation handed to the `:tool/observe` seam for one finished call:
+   `guard-raw-context` (tool, input, cwd, identity sources) plus :command (the
+   whole command string, nil when absent), :at (epoch ms) and `outcome`
+   ({:outcome :ok :result r} or {:outcome :error :error throwable})."
+  [tool-name args at outcome]
+  (merge (guard-raw-context tool-name args)
+         {:command (some-> (or (get args :command) (get args "command")) name)
+          :at at}
+         outcome))
+
+(m/=> tool-observation [:=> [:cat ToolName [:maybe :map] :int
+                             [:map [:outcome [:enum :ok :error]]]]
+                        [:map [:tool ToolName] [:command [:maybe :string]] [:at :int]
+                         [:outcome [:enum :ok :error]]]])
+
+(defn wrap-handler-observe
+  "Report each finished call to the `:tool/observe` seam, then return the result
+   or rethrow, unchanged. Soft seam: with no extension registered the handler
+   is called directly. An observer that throws is logged and ignored. Sits
+   inside retry, so a retried attempt is reported once per attempt."
+  [handler tool-name]
+  (fn [args]
+    (if-let [observe (ext/get-extension tool-observe-ext-key)]
+      (let [report (fn [outcome]
+                     (try
+                       (observe (tool-observation tool-name args
+                                                  (System/currentTimeMillis) outcome))
+                       (catch Throwable e
+                         (log/debug "tool observer threw; ignored"
+                                    {:tool tool-name :error (.getMessage e)}))))]
+        (try
+          (let [result (handler args)]
+            (report {:outcome :ok :result result})
+            result)
+          (catch Throwable e
+            (report {:outcome :error :error e})
+            (throw e))))
+      (handler args))))
+
+(m/=> wrap-handler-observe [:=> [:cat Handler ToolName] Handler])
+
 (defn build-middleware-chain
-  "Compose the 9-layer middleware chain around a raw tool handler.
+  "Compose the 11-layer middleware chain around a raw tool handler.
    Testable in isolation — no tool definition machinery needed.
+
+   The metrics layer is OUTERMOST: it times the whole call, every other layer
+   included, as [:mcp/tool tool-name verb].
 
    The grant gate sits just outside the guard: a call the caller's grant does
    not permit is refused before any rule is judged or any future is queued.
@@ -647,6 +1119,7 @@
   [handler tool-name default-async-commands]
   (-> handler
       (wrap-handler-nats-notify tool-name)
+      (wrap-handler-observe tool-name)
       wrap-handler-retry
       (wrap-handler-async tool-name)
       (cond-> (seq default-async-commands)
@@ -657,4 +1130,7 @@
       wrap-handler-compress
       (wrap-handler-piggybacks tool-name)
       wrap-handler-context
-      wrap-handler-response))
+      wrap-handler-response
+      (wrap-handler-metrics tool-name)))
+
+(m/=> build-middleware-chain [:=> [:cat Handler ToolName [:maybe [:or [:set :any] [:sequential :any]]]] Handler])

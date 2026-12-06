@@ -1,7 +1,9 @@
 (ns hive-mcp.system.keepalive
   "Integrant key :hive/keepalive — blocks the main thread until shutdown.
 
-   Two modes, selected by :mode config:
+   Two modes, selected by `resolve-mode`: `:signal :sigterm` selects :promise
+   (a headless profile adds it on top of system.edn's {:mode :stdio}),
+   otherwise :mode, otherwise :stdio:
      :stdio   — Desktop/Emacs: blocks on MCP stdio server's join promise.
                 When stdin EOF occurs, the MCP pipeline delivers :done.
      :promise — K8s headless: blocks on a promise-chan that receives :shutdown
@@ -14,11 +16,43 @@
   ;; SPDX-License-Identifier: AGPL-3.0-or-later
   (:require [integrant.core :as ig]
             [clojure.core.async :as async]
+            [malli.core :as m]
             [taoensso.timbre :as log]))
+
+;; =============================================================================
+;; Schemas
+;; =============================================================================
+
+(def Chan
+  "A core.async channel (the keepalive's shutdown promise-chan)."
+  [:fn {:gen/schema :nil :gen/fmap (fn [_] (async/promise-chan))}
+   #(satisfies? clojure.core.async.impl.protocols/ReadPort %)])
+
+(def KeepaliveState
+  "What init-key :hive/keepalive answers, as the await fns read it."
+  [:map
+   [:mode {:optional true} [:enum :stdio :promise]]
+   [:shutdown-ch Chan]
+   [:status {:optional true} :keyword]])
 
 ;; =============================================================================
 ;; Helpers
 ;; =============================================================================
+
+(defn resolve-mode
+  "The wait a merged :hive/keepalive config selects. `:signal :sigterm` names
+   the headless wait and wins over `:mode`: system.edn carries {:mode :stdio}
+   for every profile, and a headless profile only ADDS {:signal :sigterm}, so
+   the merge always still holds :mode :stdio. Otherwise :mode, else :stdio."
+  [{:keys [mode signal]}]
+  (cond (= signal :sigterm) :promise
+        mode                mode
+        :else               :stdio))
+
+(m/=> resolve-mode [:=> [:cat [:maybe [:map
+                                       [:mode {:optional true} [:maybe [:enum :stdio :promise]]]
+                                       [:signal {:optional true} [:maybe :keyword]]]]]
+                    [:enum :stdio :promise]])
 
 (defn- register-sigterm-hook!
   "Registers a JVM shutdown hook that delivers `value` to `promise-ch`.
@@ -37,8 +71,8 @@
 ;; =============================================================================
 
 (defmethod ig/init-key :hive/keepalive
-  [_ {:keys [mode] :as config}]
-  (let [mode (or mode :stdio)]
+  [_ config]
+  (let [mode (resolve-mode config)]
     (log/info ":hive/keepalive init — mode" mode)
     (case mode
       ;; ── :stdio mode ──────────────────────────────────────────────────
@@ -104,6 +138,9 @@
       (log/info ":hive/keepalive await-shutdown! — unblocked with" result)
       result)))
 
+;; :shutdown or :done as documented; nil once the channel is closed
+(m/=> await-shutdown! [:=> [:cat KeepaliveState] [:maybe :keyword]])
+
 (defn await-shutdown-or-stdio!
   "For :stdio mode — races the MCP stdio join promise against the keepalive
    shutdown-ch. Whichever fires first unblocks the main thread.
@@ -126,3 +163,9 @@
             [:shutdown val])
         (do (log/info ":hive/keepalive — stdio EOF won the race")
             [:stdio val])))))
+
+;; the stdio join may deliver any value; the shutdown side delivers :shutdown
+(m/=> await-shutdown-or-stdio!
+  [:=> [:cat KeepaliveState [:fn {:gen/schema :nil :gen/fmap (fn [_] (doto (promise) (deliver :done)))}
+                             #(instance? clojure.lang.IDeref %)]]
+   [:tuple [:enum :stdio :shutdown] :any]])

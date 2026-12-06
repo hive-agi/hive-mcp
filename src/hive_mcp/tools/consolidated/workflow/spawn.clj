@@ -20,6 +20,7 @@
             [hive-mcp.config.core :as config]
             [hive-mcp.agent.budget-router :as budget-router]
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
+            [hive-mcp.agent.grant :as grant]
             [hive-mcp.agent.ling.lifecycle :as lifecycle]
             [hive-mcp.agent.ling.headless-registry :as headless-reg]
             [hive-mcp.agent.ling.terminal-registry :as terminal-reg]
@@ -27,7 +28,9 @@
             [clojure.data.json :as json]
             [clojure.string :as str]
             [taoensso.timbre :as log]
-            [hive-mcp.workflows.support :as support]))
+            [hive-mcp.workflows.support :as support]
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -49,6 +52,8 @@
   (boolean (or (= :headless mode)
                (headless-modes mode)
                (headless-reg/get-headless-backend mode))))
+
+(m/=> headless-mode? [:=> [:cat :any] :boolean])
 
 ;; ── Effect Ports ────────────────────────────────────────────────────────────
 
@@ -181,8 +186,7 @@
     (when persona (register! agent-name persona))
     (try
       (let [spawn-result (spawn-agent-fn params)
-            payload (try (json/read-str (:text spawn-result) :key-fn keyword)
-                         (catch Exception _ nil))
+            payload (swallow/attempt-ex (json/read-str (:text spawn-result) :key-fn keyword))
             _ (when (or (:isError spawn-result) (false? (:success payload)))
                 (throw (ex-info "Agent spawn failed"
                                 {:type :execution/spawn-failed :result spawn-result})))
@@ -284,7 +288,7 @@
   [project-id agents-fn]
   (let [active-status #{:active :running :working :idle :spawning}
         project-lings (->> (agents-fn)
-                           (filter #(= 1 (:slave/depth %)))
+                           (filter grant/ling-row?)
                            (filter #(active-status (:slave/status %)))
                            (filter (fn [a] (if project-id
                                              (= project-id (:slave/project-id a))
@@ -465,7 +469,8 @@
 
 (defn spark!
   "Spawn lings for ready tasks.
-   Routes: :claude (Emacs), :vterm, :headless/:agent-sdk/:openrouter,
+   Routes: :claude (Emacs), :vterm, :headless/:openrouter,
+
    :orchestrator (single ling + Task subagents), :mixed (fill vterm slots,
    overflow to headless). Without a mode: (lifecycle/default-spawn-mode),
    i.e. config.edn [:ling :default-spawn-mode], shipped :headless.
@@ -518,3 +523,13 @@
              (build-spark-response (assoc batch-results
                                           :active-counts active-counts
                                           :max-slots max_slots)))))))))
+
+(def SparkReport
+  "What spark! answers: the spawned lings, the failed ones, and the count."
+  [:map [:spawned [:sequential :any]] [:failed [:sequential :any]] [:count nat-int?]])
+
+(m/=> spark! [:function
+              [:=> [:cat [:maybe :map]] SparkReport]
+              [:=> [:cat [:maybe :map] [:maybe :map]] SparkReport]])
+
+(malli.core/=> dispatch-to-ling! [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :map] [:or :map :nil]])

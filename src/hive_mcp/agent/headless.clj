@@ -8,7 +8,10 @@
             [hive-mcp.system.registry :as reg]
             [taoensso.timbre :as log]
             [hive-mcp.agent.identity :as agent-identity]
-            [hive-mcp.system.child-scope :as child-scope])
+            [hive-mcp.system.child-scope :as child-scope]
+            [malli.core :as m]
+            [hive-mcp.context.request :as request-ctx]
+            [hive-ttracking.tracecontext :as tc])
   (:import [java.lang ProcessBuilder]
            [java.io BufferedReader InputStreamReader BufferedWriter OutputStreamWriter]
            [java.util.concurrent ConcurrentHashMap]))
@@ -33,7 +36,7 @@
 ;; Process Registry
 ;; ===========================================================================
 
-(defonce ^:private process-registry
+(defonce ^:private ^ConcurrentHashMap process-registry
   (ConcurrentHashMap.))
 
 (defonce ^:private shutdown-hook-registered?
@@ -125,50 +128,77 @@
       "hive-headless-shutdown-hook"))
     (log/info "Registered JVM shutdown hook for headless processes")))
 
+(defn- next-drain-deadline
+  "Pure: the deadline (epoch ms) after which a reader of a dead process stops.
+   An already-set DEADLINE is kept; a live process has none; a process seen dead
+   for the first time gets `now + drain-ms`."
+  [deadline dead? now drain-ms]
+  (cond
+    deadline deadline
+    dead?    (+ now drain-ms)
+    :else    nil))
+
+(m/=> next-drain-deadline
+      [:=> [:cat [:maybe :int] :boolean :int :int] [:maybe :int]])
+
+(defn- reader-action
+  "Pure: what a stream reader does next.
+   :stop  -- the drain deadline has passed
+   :sleep -- the process is dead and no data is ready, poll again later
+   :read  -- read a line (live process, or a drain read with data available)"
+  [deadline dead? ready? now]
+  (cond
+    (and deadline (> now deadline)) :stop
+    (and dead? (not ready?))        :sleep
+    :else                           :read))
+
+(m/=> reader-action
+      [:=> [:cat [:maybe :int] :boolean :boolean :int] [:enum :stop :sleep :read]])
+
+(defn- read-stream-lines!
+  "Boundary: pump lines from READER into BUFFER until EOF or the drain deadline.
+   After process death, reads remaining output for up to `drain-timeout-ms`."
+  [^BufferedReader reader buffer label ling-id ^Process process]
+  (loop [deadline nil]
+    (let [dead? (not (.isAlive process))
+          now (System/currentTimeMillis)
+          deadline' (next-drain-deadline deadline dead? now drain-timeout-ms)]
+      (when (and dead? (nil? deadline))
+        (log/debug (str "Headless " label " process died, draining")
+                   {:ling-id ling-id :drain-ms drain-timeout-ms}))
+      (case (reader-action deadline' dead? (and dead? (.ready reader)) (System/currentTimeMillis))
+        :stop  (log/info (str "Headless " label " drain timeout reached")
+                         {:ling-id ling-id})
+        :sleep (do (Thread/sleep 1000)
+                   (recur deadline'))
+        :read  (when-let [line (.readLine reader)]
+                 (ring-buffer-append! buffer line)
+                 (when (str/includes? line "error")
+                   (log/debug (str "Headless " label " [" ling-id "]: " line)))
+                 (recur deadline'))))))
+
+(defn- run-stream-reader!
+  "Thread body: pump the stream, then log how the reader ended."
+  [reader buffer label ling-id process]
+  (try
+    (read-stream-lines! reader buffer label ling-id process)
+    (log/debug (str "Headless " label " reader exited") {:ling-id ling-id})
+    (catch java.io.IOException _
+      (log/debug (str "Headless " label " stream closed") {:ling-id ling-id}))
+    (catch InterruptedException _
+      (log/debug (str "Headless " label " reader interrupted") {:ling-id ling-id}))
+    (catch Exception e
+      (log/warn (str "Headless " label " reader error")
+                {:ling-id ling-id :error (.getMessage e)}))))
+
 (defn- start-stream-reader!
   "Start a daemon thread reading lines from a stream into a ring buffer.
    Includes drain timeout: after process death, reads remaining output
    for up to `drain-timeout-ms` before exiting."
   [stream buffer label ling-id ^Process process]
   (let [reader (BufferedReader. (InputStreamReader. stream))
-        thread (Thread.
-                (fn []
-                  (try
-                    (loop [deadline nil]
-                      (let [dead? (not (.isAlive process))
-                            deadline (cond
-                                       deadline deadline
-                                       dead? (do (log/debug (str "Headless " label " process died, draining")
-                                                            {:ling-id ling-id :drain-ms drain-timeout-ms})
-                                                 (+ (System/currentTimeMillis) drain-timeout-ms))
-                                       :else nil)]
-                        (cond
-                          ;; Drain deadline exceeded — stop reading
-                          (and deadline (> (System/currentTimeMillis) deadline))
-                          (log/info (str "Headless " label " drain timeout reached")
-                                    {:ling-id ling-id})
-
-                          ;; Process dead, no data ready — poll with sleep
-                          (and dead? (not (.ready reader)))
-                          (do (Thread/sleep 1000)
-                              (recur deadline))
-
-                          ;; Normal read (or drain read with data available)
-                          :else
-                          (when-let [line (.readLine reader)]
-                            (ring-buffer-append! buffer line)
-                            (when (str/includes? line "error")
-                              (log/debug (str "Headless " label " [" ling-id "]: " line)))
-                            (recur deadline)))))
-                    (log/debug (str "Headless " label " reader exited") {:ling-id ling-id})
-                    (catch java.io.IOException _
-                      (log/debug (str "Headless " label " stream closed") {:ling-id ling-id}))
-                    (catch InterruptedException _
-                      (log/debug (str "Headless " label " reader interrupted") {:ling-id ling-id}))
-                    (catch Exception e
-                      (log/warn (str "Headless " label " reader error")
-                                {:ling-id ling-id :error (.getMessage e)}))))
-                (str "hive-headless-" label "-" ling-id))]
+        thread (Thread. ^Runnable #(run-stream-reader! reader buffer label ling-id process)
+                        (str "hive-headless-" label "-" ling-id))]
     (.setDaemon thread true)
     (.start thread)
     thread))
@@ -211,8 +241,35 @@
   ["ANTHROPIC_API_KEY" "ANTHROPIC_AUTH_TOKEN" "ANTHROPIC_BASE_URL"
    "OPENAI_API_KEY" "MOONSHOT_API_KEY" "KIMI_API_KEY"])
 
+(defonce ^:private trace-random
+  ;; One SecureRandom for every span id a spawn draws (not one per spawn).
+  (delay (tc/secure-random-fn)))
+
+(defn trace-env
+  "STD-04 O1: {\"TRACEPARENT\" ..} (and \"TRACESTATE\" when non-empty) for a
+   child of the W3C trace context bound in the request context (:trace):
+   same trace-id, flags and tracestate, fresh parent-id.
+
+   Carrier rules: the child ling reads env TRACEPARENT / TRACESTATE (the
+   upper-cased W3C header names). Nothing is invented outside a trace: empty
+   when no valid context is bound. Fail open: any failure gives {} and the
+   spawn proceeds untraced. The 0-arity draws from one shared SecureRandom."
+  ([] (try (trace-env (:trace (request-ctx/request-ctx)) @trace-random)
+           (catch Throwable _ {})))
+  ([trace-ctx random-fn]
+   (try
+     (let [child (when trace-ctx (tc/child trace-ctx (tc/new-span-id random-fn)))]
+       (into {} (map (fn [[k v]] [(str/upper-case k) v])) (tc/->headers child)))
+     (catch Throwable _ {}))))
+
+(m/=> trace-env [:function
+                 [:=> [:cat] [:map-of :string :string]]
+                 [:=> [:cat [:maybe map?] ifn?] [:map-of :string :string]]])
+
 (defn build-child-env
-  "Build environment variable map for a child ling process (pure calculation).
+  "Build environment variable map for a child ling process. Not pure: it
+   reads the process environment, the bound request context (:trace) and a
+   SecureRandom (TRACEPARENT span id); it performs no writes.
 
    Merges (in priority order, later wins):
    1. Forwarded parent env vars (OPENROUTER_API_KEY, etc.)
@@ -245,6 +302,7 @@
           cwd (assoc "BB_MCP_PROJECT_DIR" cwd)
           (and model (not= model "claude")) (assoc "OPENROUTER_MODEL" model))
         (merge (agent-identity/child-env env-extra ling-id credential))
+        (merge (trace-env))
         (#(apply dissoc % withheld-env-vars)))))
 
 (defn- configure-process-env!
@@ -276,7 +334,7 @@
    `child-scope/*prefix*` at call time, the seam tests bind."
   [cmd-parts cwd]
   (doto (ProcessBuilder. ^java.util.List (vec cmd-parts))
-    (.directory (java.io.File. cwd))
+    (.directory (java.io.File. ^String cwd))
     (.redirectErrorStream false)))
 
 (defn- start-process!
@@ -332,11 +390,6 @@
 ;; ===========================================================================
 ;; Kill Helpers (decomposed from kill-headless!)
 ;; ===========================================================================
-
-(defn- close-writer-quietly!
-  "Close a writer, ignoring any exceptions."
-  [^BufferedWriter writer]
-  (result/rescue nil (.close writer)))
 
 (defn- terminate-process!
   "Terminate process gracefully or forcibly."
@@ -409,7 +462,7 @@
                        pid (:pid entry)
                        ^BufferedWriter writer (:stdin-writer entry)]
                    (log/info "Killing headless ling" {:ling-id ling-id :pid pid :force? force?})
-                   (close-writer-quietly! writer)
+                   (result/rescue nil (.close writer)) ; best effort: the process is being killed anyway
                    (terminate-process! process {:force? force? :timeout-ms timeout-ms
                                                 :ling-id ling-id :pid pid})
                    (let [exit-code (await-exit-code process)]
@@ -624,6 +677,145 @@
                       {:success true :id id})))]
     {:killed (count (filter :success results))
      :errors (count (remove :success results))}))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def ^:private SpawnOpts
+  [:map
+   [:cwd {:optional true} :any]
+   [:task {:optional true} [:maybe :string]]
+   [:model {:optional true} [:maybe :string]]
+   [:env-extra {:optional true} [:maybe :map]]
+   [:credential {:optional true} [:maybe :string]]
+   [:claude-cmd {:optional true} [:maybe :string]]
+   [:buffer-capacity {:optional true} :int]
+   [:system-prompt {:optional true} [:maybe :string]]])
+
+;; ---------------------------------------------------------------------------
+;; Contract schemas. They live in this namespace because hive-mcp.agent.* is a
+;; frozen extraction prefix (hive-mcp.kernel.census): no new namespace may be
+;; added under it. Every schema generates.
+;; ---------------------------------------------------------------------------
+
+(def HeadlessStatus
+  "What `headless-status` reports for a registered ling process."
+  [:map
+   [:ling-id :any]
+   [:pid :int]
+   [:alive? :boolean]
+   [:exit-code [:maybe :int]]
+   [:cwd :any]
+   [:model :any]
+   [:started-at :int]
+   [:uptime-ms :int]
+   [:stdout rb/BufferStats]
+   [:stderr rb/BufferStats]])
+
+(def ProcessCounts
+  "What `active-process-count` reports."
+  [:map [:active :int] [:total :int] [:dead :int]])
+
+(def WatchdogState
+  "What `watchdog-status` reports."
+  [:map
+   [:running? :boolean]
+   [:sweep-count :int]
+   [:last-sweep-at [:maybe :int]]
+   [:last-cleaned [:sequential :any]]])
+
+(def KillAllResult
+  "What `kill-all-headless!` reports."
+  [:map [:killed :int] [:errors :int]])
+
+(def KillResult
+  "What `kill-headless!` reports."
+  [:map
+   [:killed? :boolean]
+   [:ling-id :any]
+   [:pid :int]
+   [:exit-code :int]])
+
+(def ^:private SpawnResult
+  [:map
+   [:ling-id :string]
+   [:pid :int]
+   [:process [:fn {:gen/elements [nil]} #(instance? Process %)]]
+   [:stdout-buf rb/RingBuffer]
+   [:stderr-buf rb/RingBuffer]
+   [:model [:maybe :string]]])
+
+;; Env names and values are strings; the withheld names never appear.
+(m/=> build-child-env
+      [:=> [:cat :any [:maybe :map]] [:map-of :string :string]])
+
+;; The ring-buffer aliases at the top of this file hold the Var (`#'rb/x`), so
+;; each carries its own contract, the owner's shape, or instrumentation never
+;; reaches a caller that goes through this facade.
+(m/=> create-ring-buffer
+      [:function
+       [:=> [:cat] rb/RingBuffer]
+       [:=> [:cat :int] rb/RingBuffer]])
+
+(m/=> ring-buffer-append! [:=> [:cat rb/RingBuffer :any] rb/BufferState])
+
+(m/=> ring-buffer-contents
+      [:function
+       [:=> [:cat rb/RingBuffer] [:vector :any]]
+       [:=> [:cat rb/RingBuffer [:maybe [:map [:last-n {:optional true} [:maybe number?]]]]]
+        [:vector :any]]])
+
+(m/=> ring-buffer-contents-since
+      [:=> [:cat rb/RingBuffer [:maybe :int]] [:vector rb/LineEntry]])
+
+(m/=> ring-buffer-stats [:=> [:cat rb/RingBuffer] rb/BufferStats])
+
+(m/=> start-watchdog! [:=> [:cat] :nil])
+
+(m/=> stop-watchdog! [:=> [:cat] :nil])
+
+;; The :pre conditions make both arguments strings.
+(m/=> spawn-headless! [:=> [:cat :string SpawnOpts] SpawnResult])
+
+(m/=> dispatch-via-stdin! [:=> [:cat :string :string] :boolean])
+
+(m/=> kill-headless!
+      [:function
+       [:=> [:cat :any] KillResult]
+       [:=> [:cat :any [:maybe :map]] KillResult]])
+
+(m/=> headless-status [:=> [:cat :any] [:maybe HeadlessStatus]])
+
+(m/=> get-stdout
+      [:function
+       [:=> [:cat :any] [:maybe [:sequential :any]]]
+       [:=> [:cat :any [:maybe :map]] [:maybe [:sequential :any]]]])
+
+(m/=> get-stderr
+      [:function
+       [:=> [:cat :any] [:maybe [:sequential :any]]]
+       [:=> [:cat :any [:maybe :map]] [:maybe [:sequential :any]]]])
+
+(m/=> get-stdout-since [:=> [:cat :any :any] [:maybe [:sequential :map]]])
+
+(m/=> list-headless [:=> [:cat] [:vector HeadlessStatus]])
+
+(m/=> headless-count [:=> [:cat] :int])
+
+(m/=> active-process-count [:=> [:cat] ProcessCounts])
+
+(m/=> watchdog-status [:=> [:cat] WatchdogState])
+
+(m/=> headless? [:=> [:cat :any] :boolean])
+
+(m/=> get-process [:=> [:cat :any] [:maybe [:fn {:gen/elements [nil]} #(instance? Process %)]]])
+
+(m/=> get-stdout-buffer [:=> [:cat :any] [:maybe rb/RingBuffer]])
+
+(m/=> get-stderr-buffer [:=> [:cat :any] [:maybe rb/RingBuffer]])
+
+(m/=> kill-all-headless! [:=> [:cat] KillAllResult])
 
 (comment)
   ;; (spawn-headless! "test-ling-1" {:cwd "/home/user/project"})

@@ -14,7 +14,8 @@
             [hive-mcp.multi.registry :as multi-registry]
             [hive-mcp.multi.registry.tools :as r-tools]
             [hive-mcp.context.request :as ctx]
-            [hive-mcp.multi.param-coerce :as param-coerce]))
+            [hive-mcp.multi.param-coerce :as param-coerce]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -25,6 +26,8 @@
   []
   (r-tools/all-names))
 
+(m/=> tool-names [:=> [:cat] [:sequential :string]])
+
 (defn get-tool-handler
   "Resolve a consolidated tool handler by name; nil for a nil or unknown tool.
    Routes through `multi.registry/resolve-tool-handler` (DIP) — covers the
@@ -33,6 +36,8 @@
   [tool-name]
   (when tool-name
     (multi-registry/resolve-tool-handler (name tool-name))))
+
+(m/=> get-tool-handler [:=> [:cat [:maybe [:or :string :keyword :symbol]]] [:maybe hive-mcp.tools.core/ToolHandler]])
 
 ;; ── Lazy Resolution Helpers ───────────────────────────────────────────────────
 
@@ -154,6 +159,12 @@
                           {:index i :value op})))
         operations))
 
+(def MalformedOperation
+  "A non-map entry of a batch, named by its index."
+  [:map [:index [:int {:min 0}]] [:value :any]])
+
+(m/=> malformed-operations [:=> [:cat [:maybe [:or [:sequential :any] :string]]] [:vector MalformedOperation]])
+
 (defn malformed-operations-message
   "Human message naming each non-map entry of a batch by index."
   [malformed]
@@ -162,6 +173,8 @@
                              (str "index " index " = " (pr-str value)))
                            malformed))
        ". For verb sentences use the 'dsl' param: [[verb, params], ...]."))
+
+(m/=> malformed-operations-message [:=> [:cat [:sequential MalformedOperation]] [:string {:min 1}]])
 
 (defn- handle-batch
   "Handle batch dispatch mode with dependency-ordered wave execution.
@@ -365,6 +378,8 @@
               (dissoc :tool :command)
               (update :operations #(if (sequential? %) (mapv inherit %) %))))))))
 
+(m/=> batch-route [:=> [:cat [:maybe :map]] [:maybe :map]])
+
 (defn handle-multi
   "Route to consolidated tool by :tool param, forwarding remaining params.
 
@@ -427,6 +442,8 @@
           (mcp-error (str "Unknown tool: " tool-str
                           ". Available: " (str/join ", " (tool-names)))))))))
 
+(m/=> handle-multi [:=> [:cat [:maybe :map]] :map])
+
 (def tool-def
   {:name "multi"
    :consolidated true
@@ -444,7 +461,7 @@
                      "kg: start_node, node_id, from, to, relation, direction, max_depth, from_node, to_node, confidence; "
                      "session: commit_msg, task_ids, ctx_id, data, ttl_ms, scope; "
                      "magit: target, count, all, set_upstream, remote; "
-                     "transcript: agent_id, n, turn, full (whole entry content), max_chars; command report = a ling's final text in full; list/find/digest filter by agent (prefix or glob), project, parent, since (2h or ISO), limit; find takes query (substring or /re/), role, tool; "
+                     "transcript: agent_id, n, turn, full (whole entry content), max_chars; command report = a ling's final text in full; list/find/digest filter by agent (prefix or glob), project, parent, since (2h or ISO), limit; find takes query (substring or /re/), role, tool; list/find card=<kanban id> select exactly that card's exchanges (query optional, full/max_chars give literal text); "
                      "emacs: code, buffer, file, line, text, level, function_name, variable_name, pattern. DSL aliases: c=content, t=type, #=tags, d=directory, q=query, n=name, id=id, p=prompt, f=files.")
    :inputSchema {:type "object"
                  :properties {"tool"    {:type "string"
@@ -531,10 +548,16 @@
                                           :description "[session/workflow] Kanban task IDs"}
                               "add_tags" {:type "array"
                                           :items {:type "string"}
-                                          :description "[kanban retag] Extra tags to add"}
+                                          :description "[kanban retag|update] Extra tags to add; on update, in the same commit as new_status"}
                               "remove_tags" {:type "array"
                                              :items {:type "string"}
-                                             :description "[kanban retag] Tags to remove"}
+                                             :description "[kanban retag|update] Tags to remove; on update, in the same commit as new_status"}
+                              "tags_a" {:type "array"
+                                        :items {:type "string"}
+                                        :description "[kanban diff] Run A tags, e.g. [\"run:AGT-1125R3\"]; read across every status"}
+                              "tags_b" {:type "array"
+                                        :items {:type "string"}
+                                        :description "[kanban diff] Run B tags, e.g. [\"run:AGT-1125R4\"]; cards matched on scenario:<x> + persona:<p>"}
                               "exclude_tags" {:type "array"
                                               :items {:type "string"}
                                               :description "[memory query/search] Tags to exclude from results"}

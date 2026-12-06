@@ -24,7 +24,10 @@
             [hive-mcp.batch.protocol :as proto]
             [hive-mcp.dns.result :refer [rescue]]
             [hive-mcp.tools.cli :as cli]
-            [hive-mcp.dispatch.handler :as dispatch]))
+            [hive-mcp.dispatch.handler :as dispatch]
+            [malli.core :as m]
+            [hive-mcp.tools.memory.schema :as ms]
+            [hive-mcp.dispatch.lazy :as lazy]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -35,15 +38,13 @@
 ;; =============================================================================
 
 (defn- lazy-canonical-handlers
-  "Resolve `hive-mcp.tools.consolidated.memory/canonical-handlers` on
-   first use. Returns the deref'd var, or `{}` if the ns is unavailable
-   (e.g. in a contract-test context where we never touch the real map)."
+  "Resolve `hive-mcp.tools.consolidated.memory/canonical-handlers` on first
+   use, through the shared `lazy/resolve-lazily`: the deref'd var, `{}` when
+   the namespace is absent, or a placeholder that answers the load failure and
+   retries the load on later calls (never a frozen empty tree in the shared
+   runner)."
   []
-  (or (rescue nil
-              (when-let [v (requiring-resolve
-                            'hive-mcp.tools.consolidated.memory/canonical-handlers)]
-                @v))
-      {}))
+  (lazy/resolve-lazily 'hive-mcp.tools.consolidated.memory/canonical-handlers deref))
 
 (defn- resolve-memory-handler
   "Look up a command (string / keyword / dotted nested path) in the memory
@@ -127,3 +128,21 @@
   ([ops] (run-batch ops {}))
   ([ops opts]
    (proto/batch-execute @default-runner ops opts)))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def MemoryRunner
+  "A `MemoryBatchRunner` (satisfies `Batchable`)."
+  [:fn {:gen/elements [(->MemoryBatchRunner {} nil)]
+        :error/message "must be a hive-mcp.tools.memory.batch.MemoryBatchRunner"}
+   #(instance? MemoryBatchRunner %)])
+
+(m/=> make-memory-runner
+      [:function [:=> [:cat] MemoryRunner] [:=> [:cat ms/RunnerOpts] MemoryRunner]])
+
+(m/=> run-batch
+      [:function
+       [:=> [:cat ms/RunOps] batch/RunResult]
+       [:=> [:cat ms/RunOps ms/RunOpts] batch/RunResult]])

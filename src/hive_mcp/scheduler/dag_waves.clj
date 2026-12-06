@@ -1,6 +1,6 @@
 (ns hive-mcp.scheduler.dag-waves
   "DAGWave scheduler for dependency-ordered task dispatch."
-  (:require [hive-mcp.spi.kanban.registry :as kanban-port]
+  (:require [hive-spi.kanban.registry :as kanban-port]
             [hive-mcp.dns.result :as result]
             [hive-mcp.knowledge-graph.edges :as kg-edges]
             [hive-mcp.agent.ling :as ling]
@@ -12,7 +12,11 @@
             [clojure.string :as str]
             [taoensso.timbre :as log]
             [hive.events :as ev]
-            [hive-mcp.scheduler.dag-eligibility :as elig]))
+            [hive-mcp.scheduler.dag-eligibility :as elig]
+            [hive-mcp.scheduler.task-dispatch :as task-dispatch]
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.card-brief :as card-brief]
+            [hive-mcp.extensions.soft :as ext-soft]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -66,10 +70,13 @@
   (result/rescue nil (kanban-port/get-task task-id)))
 
 (defn- kanban-task-done?
-  "Check if a kanban task has been completed."
+  "True when task-id completed in this run, its card is gone, or its card
+   status is done (completed by an earlier run or by hand)."
   [task-id completed-set]
   (or (contains? completed-set task-id)
-      (nil? (get-kanban-task task-id))))
+      (let [task (get-kanban-task task-id)]
+        (or (nil? task)
+            (= "done" (some-> (:status task) name))))))
 
 (defn- move-kanban-done!
   "Move a finished task's kanban card to 'inreview'. A ling ending its run is
@@ -85,13 +92,45 @@
 ;; KG Dependency Helpers
 ;; =============================================================================
 
-(defn- get-task-dependencies
-  "Get the task IDs that a given task depends on via KG edges."
+(def ^:private dep-tag-prefix "dep:")
+
+(defn card-dependencies
+  "Pure: the task ids a card lists as dependencies, from its `dep:<task-id>`
+   tags. plan-to-kanban writes them in the same write that creates the card,
+   so they survive a slow or unreachable KG."
+  [task]
+  (into #{}
+        (keep (fn [t]
+                (let [s (str (if (keyword? t) (name t) t))]
+                  (when (str/starts-with? s dep-tag-prefix)
+                    (not-empty (subs s (count dep-tag-prefix)))))))
+        (:tags task)))
+
+(m/=> card-dependencies [:=> [:cat [:maybe :map]] [:set :string]])
+
+(defn- kg-dependencies
+  "Dependencies from KG depends-on edges, or ::unknown when the KG read fails."
   [task-id]
-  (result/rescue #{}
-                 (let [edges (kg-edges/get-edges-from task-id)
-                       depends-on-edges (filter #(= :depends-on (:kg-edge/relation %)) edges)]
-                   (set (map :kg-edge/to depends-on-edges)))))
+  (let [edges (result/rescue ::unknown (vec (kg-edges/get-edges-from task-id)))]
+    (if (= ::unknown edges)
+      ::unknown
+      (->> edges
+           (filter #(= :depends-on (:kg-edge/relation %)))
+           (map :kg-edge/to)
+           set))))
+
+(defn- get-task-dependencies
+  "The task IDs TASK-ID depends on: the union of the card's own `dep:` tags and
+   the KG depends-on edges. A KG read that fails is not 'no dependencies': the
+   answer is ::unknown unless the card alone already lists some, and a task
+   with unknown dependencies is not ready this tick."
+  ([task-id] (get-task-dependencies task-id (get-kanban-task task-id)))
+  ([task-id card]
+   (let [from-card (card-dependencies card)
+         from-kg   (kg-dependencies task-id)]
+     (if (= ::unknown from-kg)
+       (if (seq from-card) from-card ::unknown)
+       (into from-card from-kg)))))
 
 ;; =============================================================================
 ;; Core Pure Functions
@@ -108,6 +147,46 @@
                   (subs s (count "role:")))))
             (:tags task))))
 
+(defn- tag-value
+  "The value of the first `<prefix><value>` tag in TAGS, or nil."
+  [prefix tags]
+  (some (fn [t]
+          (let [s (if (keyword? t) (name t) (str t))]
+            (when (str/starts-with? s prefix)
+              (not-empty (str/trim (subs s (count prefix)))))))
+        tags))
+
+(defn- routing-key
+  "A tier or work class as the router reads it: a keyword, nil when blank."
+  [v]
+  (cond
+    (keyword? v) v
+    (and (string? v) (not (str/blank? v))) (keyword (str/trim v))
+    :else nil))
+
+(defn task-routing
+  "What a card asks the spawn router for, by the same convention as its role:
+   an explicit :tier or :work-class on the task, else a `tier:<x>` or
+   `work-class:<x>` tag, else the plan step's [:context :execution] :tier or
+   :work-class. Answers only the keys found, as keywords, so a DAG spawn hands
+   the :spawn/opts-overlay router the same request a direct `agent spawn
+   tier=cheap` does. {} when the card names neither."
+  [task]
+  (let [execution  (get-in task [:context :execution])
+        tags       (:tags task)
+        tier       (routing-key (or (:tier task) (tag-value "tier:" tags) (:tier execution)))
+        work-class (routing-key (or (:work-class task) (tag-value "work-class:" tags)
+                                    (:work-class execution)))]
+    (cond-> {}
+      tier       (assoc :tier tier)
+      work-class (assoc :work-class work-class))))
+
+(def TaskRouting
+  "The routing request a card carries (see task-routing)."
+  [:map [:tier {:optional true} :keyword] [:work-class {:optional true} :keyword]])
+
+(m/=> task-routing [:=> [:cat [:maybe :map]] TaskRouting])
+
 (def capabilities
   "What this scheduler honours in start-dag! opts. A caller that needs a
    guarantee (e.g. :task-ids — never touch cards outside the plan) checks for it
@@ -115,7 +194,55 @@
    key and drain the whole todo board. :plan-scope = a plan's own cards bound
    the run (and :require-plan-scope? / :board-wide? are honoured);
    :human-guard = human-only cards are never dispatched."
-  #{:task-ids :plan-scope :human-guard})
+  #{:task-ids :plan-scope :human-guard :rules})
+
+;; =============================================================================
+;; Schemas
+;; =============================================================================
+
+(def IdColl
+  "A collection of task ids (sets in state, any seqable from callers)."
+  [:maybe [:or [:set :any] [:sequential :any]]])
+
+(def ReadyTask
+  "One ready task find-ready-tasks answers. :routing is what the card asks the
+   spawn router for (task-routing), present only when it asks for something."
+  [:map [:task-id :any] [:title :any] [:description :any] [:role :any]
+   [:routing {:optional true} TaskRouting]
+   [:deps [:set :any]] [:dep-count [:int {:min 0}]]])
+
+(defn- card-routing
+  "task-routing of a board ROW. A slim board row may not carry the plan step's
+   :context, so a row that names nothing is read again as the full card
+   (through the kanban port, rescued) before concluding the card asks for no
+   routing."
+  [row]
+  (let [from-row (task-routing row)]
+    (if (or (seq from-row) (contains? row :context))
+      from-row
+      (task-routing (get-kanban-task (:id row))))))
+
+(def LingOutcome [:enum :succeeded :failed])
+
+(def DagState
+  "The scheduler state map (dag-state's value) the pure transitions thread."
+  [:map
+   [:dispatched [:map-of :any :any]]
+   [:completed [:set :any]]
+   [:failed [:set :any]]
+   [:wave-log [:vector :map]]])
+
+(def PlanSummary
+  "The final report of a finished plan."
+  [:map
+   [:plan-id :any] [:run-id :any] [:result [:enum "success" "failure"]]
+   [:completed [:int {:min 0}]] [:failed [:int {:min 0}]] [:skipped [:int {:min 0}]]
+   [:failed-ids [:vector :any]] [:skipped-ids [:vector :any]] [:message :string]])
+
+(def StopResult
+  "stop-dag!'s report."
+  [:map [:stopped [:= true]] [:plan-id :any] [:completed-count :int]
+   [:failed-count :int] [:dispatched-count :int] [:wave-log [:maybe [:vector :map]]]])
 
 (defn- in-scope
   "TODOS restricted to TASK-IDS, or every todo when TASK-IDS is nil (the
@@ -130,7 +257,8 @@
   "Find tasks whose all dependencies have been completed.
    With TASK-IDS (a collection) only those cards are candidates, lowest open
    wave first; nil means every todo on the board. Human-only cards are never
-   candidates (see dag-eligibility)."
+   candidates (see dag-eligibility). A ready task carries :routing when its
+   card asks the spawn router for a tier or work class (task-routing)."
   ([directory completed dispatched failed]
    (find-ready-tasks directory completed dispatched failed nil))
   ([directory completed dispatched failed task-ids]
@@ -143,17 +271,31 @@
          (remove #(contains? already-handled (:id %)))
          (keep (fn [task]
                  (let [task-id (:id task)
-                       deps (get-task-dependencies task-id)
-                       ;; A dep is satisfied if it's completed or no longer exists
-                       all-deps-done? (every? #(kanban-task-done? % completed) deps)]
+                       deps (get-task-dependencies task-id task)
+                       ;; A dep is satisfied if it's completed or no longer exists;
+                       ;; unreadable deps leave the task unready this tick
+                       all-deps-done? (and (set? deps)
+                                           (every? #(kanban-task-done? % completed) deps))]
+                   (when-not (set? deps)
+                     (log/warn "DAGWaves: dependencies of" task-id "unreadable; not ready this tick"))
                    (when all-deps-done?
-                     {:task-id task-id
-                      :title   (:title task)
-                      :description (:description task)
-                      :role    (task-role task)
-                      :deps    deps
-                      :dep-count (count deps)}))))
+                     (let [routing (card-routing task)]
+                       (cond-> {:task-id task-id
+                                :title   (:title task)
+                                :description (:description task)
+                                :role    (task-role task)
+                                :deps    deps
+                                :dep-count (count deps)}
+                         (seq routing) (assoc :routing routing)))))))
          vec))))
+
+;; boundary: reads the kanban port and the KG (both rescued); the sequential
+;; result is a vector of ReadyTask
+(m/=> find-ready-tasks [:function
+                        [:=> [:cat [:maybe :string] IdColl [:maybe [:map-of :any :any]] IdColl]
+                         [:vector ReadyTask]]
+                        [:=> [:cat [:maybe :string] IdColl [:maybe [:map-of :any :any]] IdColl IdColl]
+                         [:vector ReadyTask]]])
 
 ;; =============================================================================
 ;; Stateful Dispatch Functions
@@ -175,95 +317,123 @@
    uncapped — the pre-existing behaviour, now the exception rather than the
    rule."
   []
-  (try
-    (some-> (requiring-resolve 'hive-mcp.agent.hooks.budget/default-max-budget-usd)
-            deref)
-    (catch Throwable _ nil)))
+  (some-> (ext-soft/resolve-soft 'hive-mcp.agent.hooks.budget/default-max-budget-usd) deref))
+
+(defn- task-prompt
+  "The text a dispatched agent starts from: the plan rules, the card pointer,
+   the card's requires/establishes when it declares them, and the card
+   description. Rendered by hive-mcp.tools.kanban.card-brief/dag-prompt, the one
+   card renderer core owns."
+  [task-id title description rules triple]
+  (card-brief/dag-prompt (merge (select-keys triple [:requires :establishes])
+                                {:task-id task-id :title title
+                                 :description description :rules rules})))
 
 (defn- spawn-ling-for-task
-  "Attempt to spawn a ling for a single DAG task. Returns Result.
-   Threads the task :role (when present) into create-ling! via the
-   :spawn/request seam so Stage-A role overlay applies. Fail-soft: a
-   nil/blank role adds no request.
-   When :prefer-lightweight? is true (default), uses :headless spawn mode
-   which routes to TransparentAgenticLoop (~2MB vs ~280MB ProcessBuilder).
-   Threads :run-id (when present) into create-ling! so the ling's headless
-   completion publishes on hive.v1.wave.<run-id>.completed.<task-id>.
-   Threads :max-budget-usd so each dispatched ling carries a spend guardrail:
-   this scheduler auto-advances waves on completion, so an uncapped ling here
-   is an unbounded spend loop with no operator in it."
-  [task-id title role {:keys [cwd presets project-id prefer-lightweight? run-id max-budget-usd
-                              description parent]
-                       :or {prefer-lightweight? true}}]
-  (let [safe-title (-> (or title "task")
-                       str/lower-case
-                       (str/replace #"[^a-z0-9]+" "-"))
-        truncated (subs safe-title 0 (min 30 (count safe-title)))
-        ling-id (str "swarm-dag-" truncated "-" (System/currentTimeMillis))
-        role* (normalize-role role)
-        task (str title
-                  "\n\nKanban card " task-id ": read it in full with"
-                  " `project kanban get id=" task-id "` before starting."
-                  (when-not (str/blank? description) (str "\n\n" description)))]
-    (result/try-effect* :dag/spawn-failed
-                        (ling/create-ling! ling-id
-                                           (cond-> {:cwd cwd
-                                                    :presets (or presets ["ling"])
-                                                    :project-id project-id
-                                                    :kanban-task-id task-id
-                                                    :task task}
-                                             parent
-                                             (assoc :parent parent)
-                                             run-id
-                                             (assoc :run-id run-id)
-                                             (and max-budget-usd (pos? max-budget-usd))
-                                             (assoc :max-budget-usd max-budget-usd)
-                                             prefer-lightweight?
-                                             (assoc :spawn-mode :headless)
-                                             role*
-                                             (assoc :spawn/request {:role role*})))
-                        ling-id)))
+  "Dispatch a single DAG task through the :task-dispatch chain
+   (hive-mcp.swarm.task-dispatch) and nothing else: this namespace names no
+   spawn internals. Returns a Result whose ok value is
+   {:agent-id :run-id :via :resolved-by :skipped}; :via names the dispatcher
+   that served the task and :resolved-by :fallback says the preferred one did
+   not. The dispatch opts carry :run-id (completion lands on
+   hive.v1.wave.<run-id>.completed.<task-id>), :max-budget-usd (this scheduler
+   auto-advances waves, so an uncapped agent is an unbounded spend loop) and
+   :spawned-by, captured by `start-dag!` because later waves run on an event
+   thread with no request in flight. The card's :routing (tier, work class)
+   rides on the task as :tier / :work-class, which create-ling-opts hands the
+   spawn router under :spawn/request."
+  [task-id title role {:keys [description rules routing triple] :as opts}]
+  (let [task (merge {:task-id     task-id
+                     :title       title
+                     :description description
+                     :role        (normalize-role role)
+                     :project-id  (:project-id opts)
+                     :prompt      (task-prompt task-id title description rules triple)}
+                    (select-keys routing [:tier :work-class]))
+        out  (task-dispatch/dispatch! task (dissoc opts :description :rules :routing :triple))]
+    (if (result/ok? out)
+      (let [{:keys [value via resolved-by skipped]} (:ok out)]
+        (result/ok (assoc value :via via :resolved-by resolved-by :skipped skipped)))
+      (assoc out :error (or (:error out) :dag/spawn-failed)))))
+
+(defn- plan-wave
+  "Pure: split READY-TASKS by the free slots (`max-slots` less the DISPATCHED
+   count). `{:to-dispatch [...] :available n :skipped n}`."
+  [ready-tasks max-slots dispatched]
+  (let [available (max 0 (- max-slots (count dispatched)))
+        to-dispatch (vec (take available ready-tasks))]
+    {:to-dispatch to-dispatch
+     :available available
+     :skipped (- (count ready-tasks) (count to-dispatch))}))
+
+(m/=> plan-wave [:=> [:cat [:sequential :any] :int [:maybe :map]]
+                 [:map [:to-dispatch [:vector :any]] [:available :int] [:skipped :int]]])
+
+(defn- record-dispatched!
+  "Boundary: track a dispatched task in `dag-state` (slot + wave log) and warn
+   when the preferred dispatcher was passed over. Returns the wave row."
+  [{:keys [task-id title]} ling-id {:keys [via resolved-by skipped]}]
+  (when (= :fallback resolved-by)
+    (log/warn "DAGWaves: task" task-id "dispatched via" via
+              "after the preferred dispatcher was passed over:" (pr-str skipped)))
+  (swap! dag-state update :dispatched assoc task-id ling-id)
+  (swap! dag-state update :wave-log conj
+         {:event :dispatched
+          :task-id task-id
+          :ling-id ling-id
+          :via via
+          :resolved-by resolved-by
+          :skipped skipped
+          :title title
+          :timestamp (System/currentTimeMillis)})
+  {:task-id task-id :ling-id ling-id :status :dispatched
+   :via via :resolved-by resolved-by :skipped skipped})
+
+(defn- record-failed!
+  "Boundary: mark a task whose spawn failed so it is not retried. Returns the
+   wave row."
+  [{:keys [task-id]} r]
+  (swap! dag-state update :failed conj task-id)
+  {:task-id task-id :status :failed :error (:message r)})
+
+(defn- dispatch-task!
+  "Boundary: spawn one ready task and record the outcome in `dag-state`."
+  [{:keys [task-id title role description routing] :as task} opts]
+  (let [triple (select-keys task [:requires :establishes])
+        r (spawn-ling-for-task task-id title role
+                               (cond-> (assoc opts :description description)
+                                 (seq routing) (assoc :routing routing)
+                                 (seq triple)  (assoc :triple triple)))]
+    (if-let [ling-id (get-in r [:ok :agent-id])]
+      (record-dispatched! task ling-id (:ok r))
+      (record-failed! task r))))
 
 (defn dispatch-wave!
-  "Dispatch lings for ready tasks up to available slots."
+  "Dispatch lings for ready tasks up to available slots. A ready task's
+   :routing (its card's tier / work class) travels with its spawn.
+
+   CPPB: `plan-wave` (pure slot split) -> `dispatch-task!` per task (boundary)."
   [ready-tasks max-slots opts]
-  (let [current-dispatched (:dispatched @dag-state)
-        available-slots (max 0 (- max-slots (count current-dispatched)))
-        tasks-to-dispatch (take available-slots ready-tasks)
-        skipped (- (count ready-tasks) (count tasks-to-dispatch))]
-
-    (when (pos? (count tasks-to-dispatch))
-      (log/info "DAGWaves dispatching" (count tasks-to-dispatch)
-                "tasks (slots:" available-slots "ready:" (count ready-tasks) ")"))
-
-    (let [dispatched-results
-          (doall
-           (for [{:keys [task-id title role description]} tasks-to-dispatch]
-             (let [r (spawn-ling-for-task task-id title role
-                                          (assoc opts :description description))]
-               (if-let [ling-id (:ok r)]
-                 (do
-                   ;; Track dispatch in state
-                   (swap! dag-state update :dispatched assoc task-id ling-id)
-                   ;; Log wave progress
-                   (swap! dag-state update :wave-log conj
-                          {:event :dispatched
-                           :task-id task-id
-                           :ling-id ling-id
-                           :title title
-                           :timestamp (System/currentTimeMillis)})
-                   {:task-id task-id :ling-id ling-id :status :dispatched})
-                 (do
-                   ;; Mark as failed so we don't keep retrying
-                   (swap! dag-state update :failed conj task-id)
-                   {:task-id task-id :status :failed :error (:message r)})))))]
-
-      (when (pos? (count tasks-to-dispatch))
+  (let [{:keys [to-dispatch available skipped]}
+        (plan-wave ready-tasks max-slots (:dispatched @dag-state))
+        n (count to-dispatch)]
+    (when (pos? n)
+      (log/info "DAGWaves dispatching" n
+                "tasks (slots:" available "ready:" (count ready-tasks) ")"))
+    (let [results (mapv #(dispatch-task! % opts) to-dispatch)]
+      (when (pos? n)
         (emit-wave! :workflow/wave-dispatched))
-
-      {:dispatched-count (count (filter #(= :dispatched (:status %)) dispatched-results))
-       :dispatched-tasks dispatched-results
+      {:dispatched-count (count (filter #(= :dispatched (:status %)) results))
+       :dispatched-tasks results
        :skipped-count skipped})))
+
+;; boundary: spawns lings and mutates dag-state; max-slots bounds the wave
+(m/=> dispatch-wave! [:=> [:cat [:sequential [:map [:task-id :any]]] :int [:maybe :map]]
+                      [:map
+                       [:dispatched-count [:int {:min 0}]]
+                       [:dispatched-tasks [:sequential [:map [:task-id :any]
+                                                        [:status [:enum :dispatched :failed]]]]]
+                       [:skipped-count [:int {:min 0}]]]])
 
 ;; =============================================================================
 ;; Ling Outcome (data)
@@ -289,20 +459,32 @@
        sort
        vec))
 
+(m/=> terminal-event-types [:=> [:cat] [:vector :keyword]])
+
 (defn event-channel-topic
   "The hive-mcp.channel.core topic a hivemind event of EVENT-TYPE is published
    on — the same `hivemind-<name>` naming the delivery channels use."
   [event-type]
   (keyword (str "hivemind-" (name event-type))))
 
+;; `name` accepts a keyword, symbol or string
+(m/=> event-channel-topic [:=> [:cat [:or :keyword :symbol :string]] :keyword])
+
 (defn ling-outcome
   "Pure: :succeeded or :failed for a ling event of EVENT-TYPE carrying DATA.
-   An explicit `:result \"failure\"` in the data fails any event; an unknown
-   event type reads as success, as the completed channel always did."
+   An explicit `:result \"failure\"` fails any event, and so does a `:suspect`
+   verdict (hive-agent's :no-deliverable or :ended-blocked): a run that ended
+   without delivering must not unblock its card's dependents (friction
+   20261021123123-70298deb). An unknown event type reads as success."
   [event-type data]
-  (if (= "failure" (str (:result data)))
-    :failed
-    (get-in ling-event-outcomes [event-type :outcome] :succeeded)))
+  (let [suspect (:suspect data)]
+    (if (or (= "failure" (str (:result data)))
+            (and (some? suspect)
+                 (not (str/blank? (if (keyword? suspect) (name suspect) (str suspect))))))
+      :failed
+      (get-in ling-event-outcomes [event-type :outcome] :succeeded))))
+
+(m/=> ling-outcome [:=> [:cat :any [:maybe :map]] LingOutcome])
 
 ;; =============================================================================
 ;; Completion Handler
@@ -322,11 +504,16 @@
                                 :ling-id   ling-id
                                 :timestamp ts}))))
 
+;; any outcome other than :failed records as completed
+(m/=> record-outcome [:=> [:cat DagState :any :any :any :any] DagState])
+
 (defn plan-finished?
   "Pure: a plan is finished when nothing is ready and nothing is in flight.
    Dependents of a failed task never become ready, so they do not hold it open."
   [ready in-flight]
   (and (empty? ready) (empty? in-flight)))
+
+(m/=> plan-finished? [:=> [:cat [:maybe [:sequential :any]] [:maybe [:map-of :any :any]]] :boolean])
 
 (defn- depends-on-any?
   "True when some id in DEPS is in UNSATISFIABLE."
@@ -345,6 +532,8 @@
                       dep-graph)]
       (if (= grown blocked) blocked (recur grown)))))
 
+(m/=> blocked-task-ids [:=> [:cat [:maybe [:map-of :any IdColl]] IdColl] [:set :any]])
+
 (defn plan-summary
   "Pure: the final report of a finished plan STATE with SKIPPED task ids."
   [{:keys [plan-id completed failed opts]} skipped]
@@ -360,14 +549,23 @@
      :message     (str "All tasks complete. " n-ok " succeeded, " n-failed " failed, "
                        n-skipped " skipped.")}))
 
+;; failed / skipped are sorted, so their ids must be mutually comparable
+(m/=> plan-summary [:=> [:cat [:map [:plan-id {:optional true} :any]
+                               [:completed {:optional true} IdColl]
+                               [:failed {:optional true} [:maybe [:or [:set :string] [:sequential :string]]]]
+                               [:opts {:optional true} [:maybe :map]]]
+                         [:maybe [:or [:set :string] [:sequential :string]]]]
+                    PlanSummary])
+
 (defn- remaining-dep-graph
   "{task-id -> #{dep-id}} for every in-scope todo task the plan never handled."
   [directory {:keys [completed failed dispatched opts]}]
   (let [handled (into (set (keys dispatched)) (into completed failed))]
     (into {}
-          (comp (map :id)
-                (remove handled)
-                (map (juxt identity get-task-dependencies)))
+          (comp (remove #(contains? handled (:id %)))
+                (map (fn [task] [(:id task) (get-task-dependencies (:id task) task)]))
+                ;; unreadable deps: the task is neither blocked nor reported skipped
+                (filter (fn [[_ deps]] (set? deps))))
           (in-scope (:task-ids opts) (get-kanban-todos directory)))))
 
 (defn- announce-plan-complete!
@@ -432,6 +630,13 @@
             (settle-task! kanban-task-id agent-id (ling-outcome event-type* data) directory)
             (emit-wave! :workflow/wave-completed)
             (advance-dag! directory))))))
+
+;; boundary: answers nil when inactive or not a DAG task, else the advance
+;; step's wave report or the finished plan's summary
+(m/=> on-ling-complete [:=> [:cat [:map [:agent-id {:optional true} :any]
+                                   [:event-type {:optional true} :any]
+                                   [:data {:optional true} [:maybe :map]]]]
+                        [:maybe :map]])
 
 ;; =============================================================================
 ;; Channel Subscription (core.async pub/sub)
@@ -518,7 +723,8 @@
               presets ["ling"]}} opts
         task-ids (elig/run-scope plan-id opts
                                  (when-not (or (seq task-ids) (:board-wide? opts))
-                                   (get-task-dependencies plan-id)))
+                                   (let [deps (get-task-dependencies plan-id)]
+                                     (when (set? deps) deps))))
         effective-project-id (or project-id
                                  (when cwd (scope/get-current-project-id cwd)))
         effective-budget     (if (some? max-budget-usd)
@@ -539,7 +745,13 @@
                           :project-id effective-project-id
                           :run-id run-id
                           :max-budget-usd effective-budget
-                          :task-ids task-ids}})
+                          :task-ids task-ids
+                          :rules (:rules opts)
+                          ;; Captured now, inside the start request: later
+                          ;; waves spawn on the event listener thread.
+                          :spawned-by (if (string? (:spawned-by opts))
+                                        (:spawned-by opts)
+                                        (ling/request-spawner))}})
 
     ;; Start event listener for completion detection
     (start-event-listener!)
@@ -576,6 +788,28 @@
        :ready-count (count ready)
        :initial-dispatch result})))
 
+(def StartOpts
+  "start-dag! options (see its docstring). Open map."
+  [:maybe
+   [:map
+    [:max-slots {:optional true} :int]
+    [:cwd {:optional true} [:maybe :string]]
+    [:presets {:optional true} [:maybe [:sequential :string]]]
+    [:project-id {:optional true} [:maybe :string]]
+    [:run-id {:optional true} :any]
+    [:max-budget-usd {:optional true} [:maybe number?]]
+    [:task-ids {:optional true} IdColl]
+    [:board-wide? {:optional true} :any]
+    [:require-plan-scope? {:optional true} :any]]])
+
+;; throws ex-info when already active, on an empty :task-ids, or when a
+;; required plan scope resolves to nothing
+(m/=> start-dag! [:=> [:cat :any StartOpts]
+                  [:map [:started [:= true]] [:stopped :boolean] [:plan-id :any]
+                   [:max-slots :int] [:max-budget-usd [:maybe number?]]
+                   [:task-ids [:maybe [:set :any]]] [:ready-count [:int {:min 0}]]
+                   [:initial-dispatch [:maybe :map]]]])
+
 (defn stop-dag!
   "Stop the DAG scheduler."
   []
@@ -597,6 +831,8 @@
      :failed-count (count (:failed state))
      :dispatched-count (count (:dispatched state))
      :wave-log (:wave-log state)}))
+
+(m/=> stop-dag! [:=> [:cat] StopResult])
 
 ;; =============================================================================
 ;; Query Functions
@@ -626,6 +862,14 @@
      :failed-ids   (:failed state)
      :dispatched-map (:dispatched state)
      :wave-log     (take-last 20 (:wave-log state))}))
+
+(m/=> dag-status [:=> [:cat]
+                  [:map [:active :boolean] [:plan-id :any] [:task-ids :any]
+                   [:max-slots :int] [:completed :int] [:failed :int]
+                   [:dispatched :int] [:ready :int]
+                   [:completed-ids [:set :any]] [:failed-ids [:set :any]]
+                   [:dispatched-map [:map-of :any :any]]
+                   [:wave-log [:maybe [:sequential :map]]]]])
 
 ;; =============================================================================
 ;; Comment / REPL Usage

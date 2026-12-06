@@ -23,8 +23,10 @@
             [hive-mcp.server.lifecycle :as lifecycle]
             [hive-mcp.dns.result :as result]
             [clojure.core.async :as async]
+            [malli.core :as m]
             [taoensso.timbre :as log]
-            [hive-mcp.system.sweep-coordinator :as sweep-coordinator]))
+            [hive-mcp.system.sweep-coordinator :as sweep-coordinator]
+            [hive-mcp.extensions.soft :as ext-soft]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -98,6 +100,63 @@
       (log/info ":hive/housekeeping stopped"))))
 
 ;; =============================================================================
+;; :hive/await-registry — Parked awaiter registry, restored at boot
+;; =============================================================================
+;; Every awaiter is persisted, but nothing restored them until somebody
+;; happened to call `swarm await list`: a restart while a ling was parked left
+;; the wait asleep, deadlines that passed during the downtime never fired, and
+;; a wake that was mid-resume was never re-driven. This key is that boot hook
+;; (review B4), and its halt releases the single-writer lock so a restart in
+;; the same JVM can take it again.
+;;
+;; Resolved by symbol: the wake context is a tool surface, not a kernel
+;; dependency, and a build without it must still boot.
+
+(defn- resolve-soft
+  "The var `sym` resolves to, or nil when the namespace is not in this build."
+  [sym]
+  (ext-soft/resolve-soft sym))
+
+(defmethod ig/init-key :hive/await-registry
+  [_ config]
+  (log/info ":hive/await-registry init — restoring parked awaiters" config)
+  (let [boot!      (resolve-soft 'hive-mcp.await.registry/boot!)
+        shut!      (resolve-soft 'hive-mcp.await.registry/shutdown-process!)
+        install!   (resolve-soft 'hive-mcp.await.ling-events/install!)
+        uninstall! (resolve-soft 'hive-mcp.await.ling-events/uninstall!)
+        report     (when boot!
+                     (try (boot!)
+                          (catch Throwable t
+                            (log/warn t ":hive/await-registry — boot restore failed (non-fatal)")
+                            nil)))
+        ;; The :parked listener arms a parked ling's awaiter and cancels the
+        ;; pending awaiters of a ling that ended any other way. Installed even
+        ;; when the restore failed: the registry still answers lazily.
+        listener   (when (and boot! install!)
+                     (try (install!)
+                          (catch Throwable t
+                            (log/warn t ":hive/await-registry — ling-event listener not installed (non-fatal)")
+                            nil)))]
+    (when-not boot!
+      (log/info ":hive/await-registry — no await context in this build; nothing to restore"))
+    {:shutdown!            shut!
+     :uninstall-listener!  (when listener uninstall!)
+     :listener             listener
+     :report               report
+     :status               (cond (nil? boot!)                        :absent
+                                 (contains? (or report {}) :loaded)   :restored
+                                 :else                               :failed)}))
+
+(defmethod ig/halt-key! :hive/await-registry
+  [_ state]
+  (when-let [uninstall! (:uninstall-listener! state)]
+    (result/rescue nil (uninstall!)))
+  (when (and (:shutdown! state) (not= :absent (:status state)))
+    (log/info ":hive/await-registry halt — releasing the registry and its lock")
+    (result/rescue nil ((:shutdown! state)))))
+
+
+;; =============================================================================
 ;; :hive/sweep-coordinator — ISweepable registry heartbeat
 ;; =============================================================================
 
@@ -115,7 +174,8 @@
     ;; reasons. That is not a design, it is how it happens to work today.
     (doseq [sweeper-ns '[hive-mcp.system.sweepers.orphan-channel
                          hive-mcp.system.sweepers.async-result
-                         hive-mcp.system.sweepers.heap-pressure]]
+                         hive-mcp.system.sweepers.heap-pressure
+                         hive-mcp.system.sweepers.orphan-edge]]
       (require sweeper-ns))
     ;; ONE OWNER PER SWEEP, enforced at the REGISTRATION SITE, not here.
     ;; :hive/housekeeping owns terminal liveness on its own 5 minute timer, so
@@ -191,6 +251,15 @@
                                      ((requiring-resolve 'jsonrpc4clj.server/send-notification)
                                       server "notifications/tools/list_changed" {})))})))
 
+;; answers REGISTER!'s answer: the surface id for routes/register-surface!;
+;; nil when the context carries no :tools atom
+(m/=> register-stdio-surface!
+  [:=> [:cat [:fn {:gen/elements [(fn [id _surface] id)]} ifn?]
+        [:maybe [:map [:tools {:optional true}
+                       [:maybe [:fn {:gen/schema :nil :gen/fmap (fn [_] (atom {}))}
+                                #(instance? clojure.lang.IAtom %)]]]]]]
+   :any])
+
 (defmethod ig/init-key :hive/mcp-stdio
   [_ {:keys [hot-reload] :as _config}]
   (log/info ":hive/mcp-stdio init — building MCP server spec and starting stdio server")
@@ -206,7 +275,13 @@
                 spec        (assoc (routes-ns) :server-id server-id)
                 log-ch      (async/chan (async/sliding-buffer 20))
                 server      (io-server {:log-ch log-ch})
-                context     (assoc (create-ctx! spec) :server server)]
+                ;; MCP-CONCURRENT-REQUESTS: request handlers run on a bounded
+                ;; executor, not on jsonrpc4clj's read loop, so one stuck call
+                ;; no longer holds later requests or $/cancelRequest.
+                attach      (requiring-resolve 'hive-mcp.server.request-offload/attach)
+                get-cfg     (requiring-resolve 'hive-mcp.config.core/get-in-config)
+                context     (attach (assoc (create-ctx! spec) :server server)
+                                    (result/rescue nil (get-cfg [:server :request-concurrency])))]
             ;; Wire server context into hot-reload for MCP auto-heal after reload
             (when-let [ctx-atom (:server-context-atom hot-reload)]
               (reset! ctx-atom context)
@@ -228,6 +303,8 @@
   [_ state]
   (when (= :running (:status state))
     (log/info ":hive/mcp-stdio halt — closing log channel")
+      (when-let [detach! (requiring-resolve 'hive-mcp.server.request-offload/detach!)]
+        (detach! (:context state)))
     ;; Close the log channel. The actual stdio server shutdown is driven by
     ;; keepalive delivering :shutdown (which races the join promise).
     ;; We don't System/exit here — that's the caller's decision.

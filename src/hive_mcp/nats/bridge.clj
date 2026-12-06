@@ -19,7 +19,8 @@
             [hive-mcp.protocols.delivery-channel :as dc]
             [hive-mcp.channel.core :as channel-core]
             [hive-mcp.agent.error-summary :as es]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -47,6 +48,14 @@
   "True when an inbound payload was emitted by this process."
   [payload]
   (= (:nats/source-node payload) node-id))
+
+(defn source-node-id
+  "This process's node id, the value stamped on outbound payloads as
+   :nats/source-node."
+  []
+  node-id)
+
+(m/=> source-node-id [:=> [:cat] :string])
 
 ;; =============================================================================
 ;; Subject Hierarchy — Canonical Subject Definitions
@@ -89,7 +98,7 @@
   "Build subject for system events.
    E.g. hive.v1.event.agent-spawn"
   [event-type]
-  (str event-prefix "." (name event-type)))
+  (str event-prefix "." (safe-token event-type "unknown")))
 
 (defn event-wildcard
   "Build wildcard subject for all system events.
@@ -471,3 +480,81 @@
     (eb/unsubscribe! backbone (agent-wildcard :completed))
     (eb/unsubscribe! backbone (agent-wildcard :failed))
     (log/info "[Bridge] Subscriptions stopped")))
+;; =============================================================================
+;; Function Contracts (m16 coverage batch)
+;; =============================================================================
+
+;; Subject builders: tokens are strings, keywords, symbols or nil (blank/nil
+;; -> fallback), strings out. NOTE: safe-token calls (name x), so numbers throw
+;; ClassCastException — a genuine domain limit, recorded as a bug, not fixed.
+;; Publishers: payload maps in, publish return threaded out.
+
+(m/=> shout-subject
+      [:=> [:cat [:or :string :keyword :symbol :nil] [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> shout-wildcard
+      [:function
+       [:=> [:cat] :string]
+       [:=> [:cat :any] :string]])
+
+(m/=> event-subject
+      ;; nil/blank event-type -> hive.v1.event.unknown, like tool-subject: a
+      ;; publish-event! payload without :type must not NPE the publisher.
+      [:=> [:cat [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> event-wildcard
+      [:=> [:cat]
+       :string])
+
+(m/=> agent-subject
+      ;; ling-id is str'd (nil ok); event-type is (name x)'d and nil throws NPE
+      ;; (corrected in cov-facets f07).
+      [:=> [:cat [:or :string :keyword :symbol :nil] [:or :string :keyword :symbol]]
+       :string])
+
+(m/=> agent-wildcard
+      ;; (name nil) throws NPE: nil is outside the domain (corrected in cov-facets f07).
+      [:=> [:cat [:or :string :keyword :symbol]]
+       :string])
+
+(m/=> tool-subject
+      [:=> [:cat [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> tool-wildcard
+      [:=> [:cat]
+       :string])
+
+(m/=> wave-subject
+      [:=> [:cat [:or :string :keyword :symbol :nil] [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> publish-wave-event!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-shout!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-event!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-tool-notification!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-agent-event!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> start-subscriptions!
+      [:=> [:cat]
+       :any])
+
+(m/=> stop-subscriptions!
+      [:=> [:cat]
+       :any])

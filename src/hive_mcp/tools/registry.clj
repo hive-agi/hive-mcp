@@ -39,7 +39,12 @@
             [hive-mcp.tools.consolidated.hot :as c-hot]
             [hive-mcp.spi.contributions :as contrib]
             [hive-mcp.tools.schema-keys :as schema-keys]
-            [hive-mcp.tools.async-params :as async-params]))
+            [hive-mcp.tools.async-params :as async-params]
+            [malli.core :as m]
+            [hive-spi.swarm.guards :as guards]
+            [hive-mcp.addons.core :as addons]
+            [hive-mcp.dispatch.handler :as dispatch]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -79,14 +84,12 @@
    Read from config.edn [:tool-roots :visible]. Returns a set, or nil
    when unconfigured — nil means NO gating (current/legacy behavior)."
   []
-  (try
-    (let [cfg   ((requiring-resolve 'hive-mcp.config.core/get-global-config))
+  (swallow/attempt-ex (let [cfg   ((requiring-resolve 'hive-mcp.config.core/get-global-config))
           names (get-in cfg [:tool-roots :visible])]
       (cond
         (set? names)        names
         (sequential? names) (set names)
-        :else               nil))
-    (catch Exception _ nil)))
+        :else               nil))))
 
 (defn apply-visibility-gate
   "Mark every tool whose :name is NOT in the visible allowlist as
@@ -147,19 +150,24 @@
    `tool-manifest-resource`). Deterministic in both halves, which is what the
    caller's prompt cache depends on.
 
+   Each root is read through `dispatch/current`, so a root whose folded
+   subdomain params came from a failed load (composite/fold-subdomain-props)
+   is advertised as it stands NOW, with the params of a recovered subdomain.
+
    Dereferencing `manifest-loaded` is what loads those domains, and loading is
    what registers their handlers, so it must happen before the roots are read."
   []
   @manifest-loaded
-  (vec (concat c-code/tools
-               c-swarm/tools
-               c-project/tools
-               c-fs/tools
-               c-web/tools
-               c-events/tools
-               c-multi/tools
-               c-hot/tools
-               (contributed-roots))))
+  (mapv dispatch/current
+        (concat c-code/tools
+                c-swarm/tools
+                c-project/tools
+                c-fs/tools
+                c-web/tools
+                c-events/tools
+                c-multi/tools
+                c-hot/tools
+                (contributed-roots))))
 
 (defn core-tools
   "The host's OWN tool defs: channel tools + domain roots, never an
@@ -249,19 +257,6 @@
     (log/info "Filtered tools for listing:" (count visible-tools))
     visible-tools))
 
-(defn- distinct-by-name
-  "Dedupe a tool seq by :name, keeping the FIRST occurrence and preserving
-   order. Consolidated native roots are listed first, so a native supertool
-   wins over a same-named addon tool (no false-discoverability duplicate)."
-  [tools]
-  (-> (reduce (fn [[seen acc] t]
-                (if (contains? seen (:name t))
-                  [seen acc]
-                  [(conj seen (:name t)) (conj acc t)]))
-              [#{} []]
-              tools)
-      second))
-
 (defn- merge-schema-ext
   "Fold addon-contributed schema extensions into a tool's :inputSchema, mirroring
    server.routes/make-tool. External loaders (bb-mcp) read :inputSchema straight
@@ -313,42 +308,6 @@
                                      (not= "async" (name k))
                                      (subcommand-scoped? v))))
                       props)))))
-
-(defn get-advertised-tools
-  "Canonical MCP surface for external loaders (e.g. the bb-mcp dynamic loader).
-
-   = consolidated native roots ++ addon/extension tools, deduped by name
-   (consolidated wins), with the visibility gate applied, and with addon
-   command contributions (`fold-contributions`), addon schema extensions and
-   the `async` params (`async-params/with-async-params`, after the fold so a
-   contributed default-async verb gets the opt-out wording) merged into each
-   :inputSchema. Non-allowlisted tools are KEPT in the list but marked
-   :deprecated, so a consumer can hide them from tools/list while still
-   dispatching them via tools/call (back-compat).
-
-   Single-sources the gate: build-server-spec, refresh-tools! and any external
-   loader all derive their surface from `apply-visibility-gate`, so the
-   advertised set can no longer drift from the gate config. Schema-ext merge
-   keeps this surface in sync with the stdio/server-context path (make-tool).
-
-   Every property key is provider-legal (`schema-keys/legal-tool`): a client
-   forwards this surface to an LLM provider, which rejects the whole request
-   over one key like `kg-rank?`.
-
-   With opts {:compact-schema? true} each advertised :inputSchema omits its
-   subcommand-scoped params. Opt-in per request; the zero-arity surface and
-   every dispatch path are unchanged."
-  ([] (get-advertised-tools nil))
-  ([{:keys [compact-schema?]}]
-   (let [tools (mapv (comp schema-keys/legal-tool async-params/with-async-params
-                           merge-schema-ext fold-contributions)
-                     (apply-visibility-gate
-                      (distinct-by-name
-                       (concat (filterv :consolidated (get-all-tools :include-deprecated? false))
-                               (ext/get-registered-tools)))))]
-     (if compact-schema?
-       (mapv compact-schema tools)
-       tools))))
 
 ;; =============================================================================
 ;; The advertised surface: ONE pure function (Collect -> PROMOTE)
@@ -416,6 +375,61 @@
            (surface-order inputs winners))
      visible)))
 
+(defn collect-surface-inputs
+  "COLLECT: read every source of the advertised surface once, into a
+   `SurfaceInputs` value. The only impure step of the surface; everything
+   after it is `advertised-tools`.
+
+   The :addon layer is the addon tools the claim rules installed
+   (`addons/resolve-addon-tools`), so a name an addon claims over core is
+   held by the addon through `surface-precedence`.
+
+   A child ling sees the same layers with `child-excluded-tool-names`
+   dropped, whichever layer would have supplied them."
+  []
+  {:base     (core-tools)
+   :dynamic  (vec (ext/get-registered-tools))
+   :addon    (vec (:installed (addons/resolve-addon-tools)))
+   :absorbed (absorbed-root-names)
+   :excluded (if (guards/child-ling?) child-excluded-tool-names #{})
+   :visible  (visible-root-names)})
+
+(defn advertised-tool-defs
+  "The ONE advertised tool surface (raw handlers, claims applied, deduped and
+   gated): boot, every refresh, every transport, agent delegation, external
+   loaders (`get-advertised-tools`) and the dispatch coherence check all read
+   it."
+  []
+  (advertised-tools (collect-surface-inputs)))
+
+(defn get-advertised-tools
+  "Canonical MCP surface for external loaders (e.g. the bb-mcp dynamic loader).
+
+   = `advertised-tool-defs`, the very surface the server spec is built from
+   (addon claims over core names applied), with addon command contributions
+   (`fold-contributions`), addon schema extensions and the `async` params
+   (`async-params/with-async-params`, after the fold so a contributed
+   default-async verb gets the opt-out wording) merged into each
+   :inputSchema. Non-allowlisted tools are KEPT in the list but marked
+   :deprecated, so a consumer can hide them from tools/list while still
+   dispatching them via tools/call (back-compat).
+
+   Every property key is provider-legal (`schema-keys/legal-tool`): a client
+   forwards this surface to an LLM provider, which rejects the whole request
+   over one key like `kg-rank?`.
+
+   With opts {:compact-schema? true} each advertised :inputSchema omits its
+   subcommand-scoped params. Opt-in per request; the zero-arity surface and
+   every dispatch path are unchanged."
+  ([] (get-advertised-tools nil))
+  ([{:keys [compact-schema?]}]
+   (let [tools (mapv (comp schema-keys/legal-tool async-params/with-async-params
+                           merge-schema-ext fold-contributions)
+                     (advertised-tool-defs))]
+     (if compact-schema?
+       (mapv compact-schema tools)
+       tools))))
+
 (def tools
   "Static aggregation (deprecated — use get-filtered-tools)."
   (get-base-tools))
@@ -424,6 +438,57 @@
   "Find a tool definition by name."
   [name]
   (first (filter #(= (:name %) name) (get-all-tools))))
+
+;; -----------------------------------------------------------------------------
+;; Contracts
+;; -----------------------------------------------------------------------------
+
+(def ToolDefs
+  "A realized tool table: always a vector of tool defs."
+  [:vector ToolDef])
+
+(m/=> collect-surface-inputs [:=> [:cat] SurfaceInputs])
+
+(m/=> advertised-tool-defs [:=> [:cat] ToolDefs])
+
+(m/=> get-base-tools [:=> [:cat] ToolDefs])
+
+(m/=> absorbed-root-names [:=> [:cat] [:set :any]])
+
+(m/=> visible-root-names [:=> [:cat] [:maybe [:set :any]]])
+
+(m/=> apply-visibility-gate
+      [:function
+       [:=> [:cat [:maybe [:sequential :map]]] [:vector :map]]
+       [:=> [:cat [:maybe [:sequential :map]] [:maybe [:set :any]]] [:vector :map]]])
+
+(m/=> loaded-tool-domains
+      [:=> [:cat] [:map
+                   [:contributed {:optional true} [:sequential :keyword]]
+                   [:absent {:optional true} [:sequential :keyword]]]])
+
+(m/=> contributed-roots [:=> [:cat] ToolDefs])
+
+(m/=> core-tools [:=> [:cat] ToolDefs])
+
+(m/=> child-ling-excluded? [:=> [:cat [:maybe :map]] :boolean])
+
+(m/=> get-child-ling-tools [:=> [:cat] ToolDefs])
+
+(m/=> get-all-tools [:=> [:cat [:* :any]] ToolDefs])
+
+(m/=> get-consolidated-tools [:=> [:cat] ToolDefs])
+
+(m/=> get-filtered-tools [:=> [:cat] ToolDefs])
+
+(m/=> get-advertised-tools
+      [:function
+       [:=> [:cat] ToolDefs]
+       [:=> [:cat [:maybe [:map [:compact-schema? {:optional true} :any]]]] ToolDefs]])
+
+(m/=> advertised-tools [:=> [:cat SurfaceInputs] ToolDefs])
+
+(m/=> get-tool-by-name [:=> [:cat :any] [:maybe ToolDef]])
 
 ;; =============================================================================
 ;; Sub-command introspection

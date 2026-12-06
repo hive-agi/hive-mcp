@@ -19,7 +19,9 @@
             [hive-mcp.swarm.datascript.queries :as ds-queries]
             [hive-mcp.transport.olympus.snapshots :as snap]
             [hive-mcp.transport.olympus.stream :as stream]
-            [hive-mcp.transport.olympus.state-bridge :as state-bridge]))
+            [hive-mcp.transport.olympus.state-bridge :as state-bridge]
+            [malli.core :as m]
+            [hive-mcp.transport.origin :as origin]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -45,6 +47,9 @@
              "Access-Control-Allow-Methods" "GET, POST, OPTIONS"
              "Access-Control-Allow-Headers" "Content-Type"}
    :body (json/write-str data)})
+
+(m/=> json-response [:=> [:cat :int :any]
+                      [:map [:status :int] [:headers [:map-of :string :string]] [:body :string]]])
 
 (def ^:private content-types
   "MIME types for static file serving."
@@ -230,25 +235,43 @@
 
    Options:
      :port - Port number (default: 7911, env: HIVE_MCP_OLYMPUS_WS_PORT)
+     :host - Address to listen on (default: 127.0.0.1,
+             env: HIVE_MCP_OLYMPUS_WS_HOST); the feed has no authentication
+
+   Every request whose Origin is not loopback answers 403
+   (`hive-mcp.transport.origin/wrap-loopback-origin`).
 
    Returns the actual port number."
   ([] (start! {}))
-  ([{:keys [port]}]
+  ([{:keys [port host]}]
    (let [port (or port
                   (config/get-service-value :olympus :ws-port
                                             :env "HIVE_MCP_OLYMPUS_WS_PORT"
                                             :parse parse-long
-                                            :default 7911))]
+                                            :default 7911))
+         host (or host
+                  (config/get-service-value :olympus :ws-host
+                                            :env "HIVE_MCP_OLYMPUS_WS_HOST"
+                                            :default "127.0.0.1"))]
      (if @server-atom
        (do
          (log/warn "Olympus WS server already running on port" (:port @server-atom))
          (:port @server-atom))
        (result/rescue nil
-                      (let [server (http/start-server http-handler {:port port})
+                      (let [server (http/start-server (origin/wrap-loopback-origin #'http-handler)
+                                                      {:socket-address (java.net.InetSocketAddress. ^String host (int port))})
                             actual-port (netty/port server)]
                         (reset! server-atom {:server server :port actual-port})
-                        (log/info "Olympus WebSocket server started on port" actual-port)
+                        (log/info "Olympus WebSocket server started on" (str host ":" actual-port))
                         actual-port))))))
+
+(def Port [:int {:min 0 :max 65535}])
+
+;; The bound port; nil when the server could not start.
+(m/=> start!
+      [:function
+       [:=> [:cat] [:maybe Port]]
+       [:=> [:cat [:maybe [:map [:port {:optional true} [:maybe Port]]]]] [:maybe Port]]])
 
 (defn stop!
   "Stop the Olympus WebSocket server, DS state bridge, and channel subscriptions."
@@ -267,6 +290,9 @@
     (log/info "Olympus WebSocket server stopped (was on port" port ")")
     true))
 
+;; true when a running server was stopped, nil when none was running.
+(m/=> stop! [:=> [:cat] [:maybe [:= true]]])
+
 (defn status
   "Get Olympus WS server status including DS bridge state."
   []
@@ -276,3 +302,12 @@
    :connected? (pos? (count @stream/clients))
    :ds-bridge {:active? (boolean @state-bridge/ds-bridge-thread)
                :queue-size (.size state-bridge/ds-bridge-queue)}})
+
+(m/=> status
+      [:=> [:cat]
+       [:map
+        [:running? :boolean]
+        [:port [:maybe Port]]
+        [:clients [:int {:min 0}]]
+        [:connected? :boolean]
+        [:ds-bridge [:map [:active? :boolean] [:queue-size [:int {:min 0}]]]]]])

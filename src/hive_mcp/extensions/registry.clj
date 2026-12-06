@@ -19,7 +19,8 @@
   (:require [hive-mcp.protocols.registry :as reg]
             [malli.core :as m]
             [hive-addon.registry.commands :as addon-cmds]
-            [hive-addon.tool-contract :as tool-contract]))
+            [hive-addon.tool-contract :as tool-contract]
+            [hive-mcp.extensions.departures :as departures]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -98,7 +99,7 @@
 (defn extension-available?
   "Check if an extension is registered under the given key."
   [k]
-  (contains? (reg/reg-snapshot ext-slot) k))
+  (reg/reg-has? ext-slot k))
 
 (m/=> extension-available? [:=> [:cat :any] :boolean])
 
@@ -303,7 +304,8 @@
   "Register a full MCP tool definition for dynamic discovery.
    Tool-def must have :handler (ifn?) and satisfy the MCP root tool contract
    (`hive-addon.tool-contract/RootToolDef`): non-blank :name and :description,
-   :inputSchema of type \"object\" with at least one property. Throws ex-info
+   :inputSchema of type \"object\" with a :properties map, which may be empty
+   for a zero-argument tool (hive-addon 1.1.11). Throws ex-info
    {:type :hive-addon/root-tool-contract} otherwise; nothing is registered.
    Thread-safe, idempotent. Last-write-wins by tool name."
   [tool-def]
@@ -441,9 +443,11 @@
 (m/=> contribute-commands! [:=> [:cat :string :any [:map-of :any :map]] CommandContributions])
 
 (defn retract-commands!
-  "Remove all commands contributed by an addon from a tool. Notifies the
-   contribution listeners afterwards."
+  "Remove all commands contributed by an addon from a tool, recording them as
+   departed (hive-mcp.extensions.departures) first. Notifies the contribution
+   listeners afterwards."
   [tool-name addon-id]
+  (departures/record-owned! {tool-name (addon-cmds/get-commands tool-name)} addon-id)
   (addon-cmds/retract! tool-name addon-id)
   (notify-once! {:type :retract :tool-name tool-name :addon-id addon-id})
   (all-contributions))
@@ -451,14 +455,13 @@
 (m/=> retract-commands! [:=> [:cat :string :any] CommandContributions])
 
 (defn retract-all-by-addon!
-  "Remove all contributions from an addon across all tools (for shutdown).
+  "Remove all contributions from an addon across all tools (for shutdown),
+   recording them as departed (hive-mcp.extensions.departures) first.
    Notifies the contribution listeners once per tool the addon had touched."
   [addon-id]
   ;; the touched set must be read BEFORE the retraction, or there is nothing
   ;; left to attribute the notifications to
-  (let [touched (into [] (keep (fn [[tn cmds]]
-                                 (when (some #(= addon-id (:addon (val %))) cmds) tn)))
-                      (all-contributions))]
+  (let [touched (departures/record-owned! (all-contributions) addon-id)]
     (addon-cmds/retract-all! addon-id)
     (doseq [tn touched]
       (notify-once! {:type :retract :tool-name tn :addon-id addon-id}))
@@ -481,6 +484,31 @@
     (doseq [tn touched]
       (notify-contribution! {:type :retract-schema :tool-name tn :addon-id owner}))
     touched))
+
+(defn notify-tools-registered!
+  "Tell the contribution listeners that ADDON-ID's root tools (TOOL-NAMES)
+   were registered, so the advertised surface and the agent-delegation
+   registry are rebuilt WITH them. Returns TOOL-NAMES.
+
+   An addon's `initialize!` contributes its commands before its root tools are
+   registered and before it is :active, and that contribution's refresh is the
+   last one a remount used to trigger. The agent registry was therefore
+   re-seated from a table without the addon's own root tools: after a
+   `hive.carto` reload a running ling got \"Unknown tool: carto\" while
+   `code carto <verb>` kept working (tool-friction 20261020202536-3357f82c).
+
+   Notified DIRECTLY, like a schema retraction: hive-addon's listener seam
+   carries command events only. Before the surface listener is installed (the
+   boot pass, which builds the tables once afterwards) nothing listens and
+   this is a no-op."
+  [addon-id tool-names]
+  (notify-contribution! {:type      :tools-registered
+                         :tool-name nil
+                         :addon-id  addon-id
+                         :tools     (vec tool-names)})
+  tool-names)
+
+(m/=> notify-tools-registered! [:=> [:cat SchemaOwner [:sequential :string]] [:sequential :string]])
 
 (m/=> retract-schemas-by-owner! [:=> [:cat SchemaOwner] [:vector :string]])
 

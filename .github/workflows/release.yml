@@ -10,6 +10,9 @@ on:
       - 'src/**'
       - 'resources/**'
       - 'deps.edn'
+      # version.edn decides what the jar carries (:src-dirs, :publish),
+      # and VERSION is the release floor: both must be able to release.
+      - 'version.edn'
       - 'VERSION'
   # A change to this file alone must not fire a release: VERSION is already
   # published, so the run could only end red. Re-run a release by hand instead.
@@ -25,19 +28,47 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: DeLaGuardo/setup-clojure@13.2
+      - name: Setup Java
+        uses: actions/setup-java@v6
         with:
-          cli: '1.12.5.1664'
+          distribution: temurin
+          java-version: '25'
+
+      # Caches the resolved dependency tree across runs, keyed on the files
+      # that declare it.
+      - name: Cache Maven and gitlibs
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+          key: deps-${{ runner.os }}-${{ hashFiles('deps.edn', 'bb.edn') }}
+          restore-keys: |
+            deps-${{ runner.os }}-
+
+      - uses: DeLaGuardo/setup-clojure@13.7.0
+        with:
+          cli: '1.12.7.1681'
 
       # Gate BEFORE the deploy, as every other hive repo does: a published
       # pom is immutable on Clojars, so a red suite must never be able to
       # ship a version that cannot be withdrawn.
       - name: Test
-        run: clojure -M:test-unit
+        run: |
+          set +e
+          clojure -M:test-unit 2>&1 | tee unit-tests.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          bin/test-count-floor.sh unit-tests.log "$rc"
+
+      # LICENSE, version.edn :license and the src SPDX headers must agree
+      # before a pom is published; Deploy alone only warns.
+      - name: Verify license
+        run: clojure -T:build verify-license :strict true
 
       # A published coordinate is immutable, so a version already on Clojars
       # makes Deploy a no-op rather than a 403. The tag step below still says
@@ -95,7 +126,7 @@ jobs:
           fi
 
       - name: GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.notes.outputs.version }}
           name: v${{ steps.notes.outputs.version }}

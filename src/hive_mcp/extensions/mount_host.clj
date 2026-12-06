@@ -164,6 +164,33 @@
         (map->AddonRegistryHost (into {} host)))
     host))
 
+(defn- stale-registry-host?
+  "A record named like AddonRegistryHost but of an earlier class object."
+  [host]
+  (and (record? host)
+       (not (instance? AddonRegistryHost host))
+       (= (.getName ^Class (class host)) (.getName ^Class AddonRegistryHost))))
+
+;; Any value in. The answer is that same value, unless it was a stale
+;; AddonRegistryHost, which comes back as a current one carrying its seams.
+(m/=> current [:=> [:cat :any] :any
+               [:fn {:error/message "current answers its host, or rebuilds a stale registry host"}
+                (fn [[[host] out]]
+                  (if (stale-registry-host? host)
+                    (and (instance? AddonRegistryHost out) (= (into {} host) (into {} out)))
+                    (identical? host out)))]])
+
+(defn registry-host?
+  "Is HOST an AddonRegistryHost, of the current class or of an earlier one a
+   reload of this namespace left behind? The class is read HERE, at call
+   time, so a caller never compiles in a class object that a reload of this
+   namespace can make stale: an `instance?` in another namespace answers
+   false for every host built after such a reload."
+  [host]
+  (or (instance? AddonRegistryHost host) (stale-registry-host? host)))
+
+(m/=> registry-host? [:=> [:cat :any] :boolean])
+
 ;; =============================================================================
 ;; Boundary: unregister ids after teardown
 ;; =============================================================================

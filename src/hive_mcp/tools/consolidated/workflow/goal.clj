@@ -12,7 +12,9 @@
                  lazily so the tool loads even when the hive-spi workflow schemas
                  are off the runtime classpath."
   (:require [clojure.edn :as edn]
-            [hive-mcp.tools.core :refer [mcp-error mcp-json]]))
+            [hive-mcp.tools.core :refer [mcp-error mcp-json]]
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -24,8 +26,7 @@
   "Resolve a hive-workflows.mcp fn and apply it, or return the absent sentinel
    when hive-workflows is off the runtime classpath."
   [fn-name & args]
-  (if-let [f (try (requiring-resolve (symbol "hive-workflows.mcp" (name fn-name)))
-                  (catch Throwable _ nil))]
+  (if-let [f (swallow/attempt (requiring-resolve (symbol "hive-workflows.mcp" (name fn-name))))]
     (apply f args)
     sentinel-absent))
 
@@ -46,7 +47,7 @@
   "requiring-resolve `sym` to its var, or nil when its namespace is off the
    runtime classpath. Never throws."
   [sym]
-  (try (requiring-resolve sym) (catch Throwable _ nil)))
+  (swallow/attempt (requiring-resolve sym)))
 
 (def ^:private bad-edn ::bad-edn)
 
@@ -83,6 +84,8 @@
                                    :predicates     (into #{} (map keyword) (:predicates params))
                                    :directory      (:directory params)}
                             (some? vi) (assoc :verb-index vi)))))))
+
+(m/=> handle-plan-goal [:=> [:cat [:maybe :map]] hive-mcp.tools.core/McpResponse])
 
 ;; ── goal-schema ──────────────────────────────────────────────────────────────
 
@@ -123,3 +126,5 @@
                                    "through the author path (fail-loud on unsound / unknown refs). The :example "
                                    "with :example-verb-index above plans to a sound 4-step workflow verbatim.")}))
       (mcp-error "goal-schema unavailable: hive-spi.workflow.planner not on the runtime classpath."))))
+
+(m/=> handle-goal-schema [:=> [:cat [:maybe :map]] hive-mcp.tools.core/McpResponse])

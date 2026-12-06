@@ -15,12 +15,15 @@
    follow-up work; correctness ships first."
   (:require [hive-mcp.tools.memory.core :refer [with-store]]
             [hive-mcp.tools.memory.duration :as duration]
-            [hive-mcp.tools.core :refer [mcp-json mcp-error]]
+            [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
             [hive-mcp.protocols.memory :as mem-proto]
+            [hive-mcp.plan.plans :as plans]
             [hive-mcp.memory.type-registry :as type-registry]
             [clojure.string :as str]
             [taoensso.timbre :as log]
-            [hive-mcp.memory.write-events :as write-events]))
+            [hive-mcp.memory.write-events :as write-events]
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -142,11 +145,35 @@
       :else
       (find-replace (or current "") find replace))))
 
+(defn- requested-duration
+  "The duration an edit EXPLICITLY asks for, as a duration-name string, or nil
+   when it asks for none. Absent, nil and blank all mean 'not passed', so
+   the stored duration is preserved. A blank value used to be written through
+   as an empty duration with no expiry (card 20261102185846-041d31e2). A
+   value that is not a duration name throws {:type :invalid-edit}, and
+   nothing is written."
+  [params]
+  (let [d (get params :duration)
+        s (some-> d (#(if (keyword? %) (name %) (str %))) str/trim not-empty)]
+    (when s
+      (when-not (duration/valid-duration? s)
+        (invalid-edit! (str "duration must be one of "
+                            (str/join ", " duration/duration-order)
+                            "; got " (pr-str d))
+                       {:duration d}))
+      s)))
+
 (defn- build-updates
   "Compute the partial-update map from the incoming edit params against the
-   existing entry. Returns [updates content-changed?]."
-  [existing {:keys [type tags duration abstraction_level] :as params}]
+   existing entry. Returns [updates content-changed?].
+
+   :duration and :expires are written ONLY when the caller passed a duration
+   (`requested-duration`). Every other edit (content, find/replace, tags,
+   type, including a review landing an axiom) leaves the stored duration
+   exactly as it is."
+  [existing {:keys [type tags abstraction_level] :as params}]
   (let [content (resolve-content existing params)
+        duration (requested-duration params)
         ;; Same write gate as the add path: an edit may not launder an entry
         ;; into a human-gated type either. Parking rewrites BOTH the type and
         ;; the tags, merging onto the entry's existing tags when the edit did
@@ -191,38 +218,122 @@
     (or (when-let [e (mem-proto/get-entry default id)]
           [default e])
         (some (fn [s]
-                (when-let [e (try (mem-proto/get-entry s id)
-                                  (catch Throwable _ nil))]
+                (when-let [e (swallow/attempt (mem-proto/get-entry s id))]
                   [s e]))
               others))))
+
+(defn- write-visible?
+  "True when `entry` (a fresh read) already carries every field `updates`
+   asked for. :updated is a timestamp the store may restamp, so it is not
+   compared; tags are compared as sets because stores do not keep order."
+  [entry updates]
+  (boolean
+   (and (map? entry)
+        (not (:error entry))
+        (every? (fn [[k v]]
+                  (case k
+                    :updated true
+                    :tags    (= (set v) (set (:tags entry)))
+                    (= v (get entry k))))
+                updates))))
+
+(defn- readback-verified
+  "Fresh read of `id`, marked `:readback :verified`, when it already shows
+   `updates`; nil otherwise or when the read itself fails."
+  [store id updates]
+  (let [e (swallow/attempt (mem-proto/get-entry store id))]
+    (when (write-visible? e updates)
+      (assoc e :readback :verified))))
 
 (defn- updated-entry
   "Normalize the store-dependent return of `IMemoryStore/update-entry!`.
 
    Milvus/Chroma answer with the updated entry MAP; the qdrant store backing
    the :kanban slot answers with the entry ID STRING. Both are successes.
-   Returns the updated entry map, or nil when the store signalled failure.
+   Returns the updated entry map, or nil when the write did not land.
 
    An id answer whose read-back is not visible yet (eventual store) is a
-   success marked `:readback :pending`. Any other answer counts as success
-   only when a fresh read shows the written :content-hash."
-  [store id updated updates]
-  (cond
-    (and (map? updated) (not (:error updated))) updated
-    (and (string? updated) (= updated id))      (or (mem-proto/get-entry store id)
-                                                    {:id id :readback :pending})
-    :else (let [h (:content-hash updates)
-                e (when h (mem-proto/get-entry store id))]
-            (when (and e (= h (:content-hash e))) e))))
+   success marked `:readback :pending`.
+
+   ANY OTHER ANSWER (an `{:error ..}` failure map, nil, a thrown call) does
+   not mean the write was lost. Under contention the milvus store answers a
+   failure when an RPC deref or the embedding gate times out, while the
+   upsert it already sent can still land (seen on async `memory review`: 3 of
+   7 'failed' reviews were saved). So the verdict is read from the store:
+   a fresh read showing every requested field is a success. When it does not
+   show them, the update is sent ONCE more (it carries absolute values, so a
+   repeat is idempotent) and judged the same way. `retry!` performs that
+   repeat; it is the store call itself in production."
+  ([store id updated updates]
+   (updated-entry store id updated updates
+                  #(mem-proto/update-entry! store id updates)))
+  ([store id updated updates retry!]
+   (cond
+     (and (map? updated) (not (:error updated))) updated
+     (and (string? updated) (= updated id))      (or (mem-proto/get-entry store id)
+                                                     {:id id :readback :pending})
+     :else
+     (or (readback-verified store id updates)
+         (let [again (try (retry!) (catch Throwable t
+                                     (log/warn "Memory edit retry threw for" id ":" (ex-message t))
+                                     nil))]
+           (cond
+             (and (map? again) (not (:error again))) again
+             (and (string? again) (= again id))      (or (mem-proto/get-entry store id)
+                                                         {:id id :readback :pending})
+             :else (readback-verified store id updates)))))))
 
 (def ^:private edit-locks
   (vec (repeatedly 256 #(Object.))))
+
+(defn- plan-entry?
+  "True when `entry` is a plan record — the only type mirrored into the
+   dedicated plans collection."
+  [entry]
+  (= "plan" (some-> (:type entry) name)))
+
+(defn- reindex-plan!
+  "Re-mirror an edited plan into the `hive-mcp-plans` index.
+
+   The main store is authoritative and already holds the edit; the index is
+   derived state keyed by the same id, so index-plan!'s upsert simply replaces
+   the stale document. It is re-run on ANY plan edit, not just a content
+   change: tags, project, duration and status live in the indexed metadata
+   too, and leaving those stale makes `plan query` filter on a lie.
+
+   `plan-status` is carried over from the stored entry rather than hardcoded,
+   so an edit can never silently reset an `active` plan to `draft`.
+
+   A failed index must not fail an edit that already landed: it is logged and
+   swallowed."
+  [entry]
+  (try
+    (let [steps (plans/count-plan-steps (:content entry))]
+      (plans/index-plan!
+       (cond-> {:id              (:id entry)
+                :type            "plan"
+                :content         (:content entry)
+                :tags            (:tags entry)
+                :project-id      (:project-id entry)
+                :duration        (:duration entry)
+                :expires         (:expires entry)
+                :content-hash    (:content-hash entry)
+                :plan-status     (or (:plan-status entry) "draft")
+                :abstraction-level (:abstraction-level entry)
+                :knowledge-gaps  (:knowledge-gaps entry)
+                :agent-id        (:agent-id entry)}
+         steps (assoc :steps-count steps))))
+    (catch Throwable t
+      (log/warn "Plan re-index failed for" (:id entry) "(edit kept, index stale):"
+                (or (ex-message t) (str (class t)))))))
+
 
 (defn- apply-edit!
   "Apply a single edit to whichever registered store holds the entry. Returns a
    result map describing the outcome, or nil when no store has the id. Does not
    build MCP-shaped responses — leaves that to the caller so batch ops can
-   aggregate cleanly. Announces a successful write through write-events."
+   aggregate cleanly. Announces a successful write through write-events, and
+   re-mirrors a plan edit into the plans index (`reindex-plan!`)."
   [{:keys [id reason] :as params}]
   (locking (nth edit-locks (mod (hash id) (count edit-locks)))
     (when-let [[store existing] (store-holding id)]
@@ -230,12 +341,22 @@
         (if (empty? updates)
           {:id id :noop true :existing existing}
           (do
-            (let [raw     (mem-proto/update-entry! store id updates)
+            (let [raw     (try (mem-proto/update-entry! store id updates)
+                               ;; A timed-out call can still land its write:
+                               ;; the verdict comes from updated-entry's read-back.
+                               (catch Exception e
+                                 (log/warn "Memory edit store call threw for" id ":" (ex-message e))
+                                 {:error (or (ex-message e) (str (class e)))}))
                   updated (updated-entry store id raw updates)]
               (when-not updated
-                (throw (ex-info (str "Memory store update failed for " id)
+                (throw (ex-info (str "Memory store update failed for " id
+                                     " (not visible on read-back after one retry"
+                                     (when-let [err (and (map? raw) (:error raw))]
+                                       (str "; store said " (pr-str err)))
+                                     ")")
                                 {:type :memory-update-failed
                                  :id id
+                                 :store-error (when (map? raw) (:error raw))
                                  :result-type (some-> raw class str)})))
               (log/info "Memory edit:" id
                         "fields:" (vec (keys updates))
@@ -246,6 +367,8 @@
                                               :tags        (:tags updated)
                                               :project-id  (:project-id updated)
                                               :fields      (vec (keys updates))})
+              (when (plan-entry? updated)
+                (reindex-plan! updated))
               {:id               id
                :updated          updated
                :fields-changed   (vec (keys updates))
@@ -389,3 +512,24 @@
         (let [results (mapv batch-op-result operations)
               summary (tally-statuses results)]
           (mcp-json (assoc summary :results results)))))))
+
+;;; =============================================================================
+;;; Contracts
+;;; =============================================================================
+
+(def DryRunResult
+  "One dry-run verdict: {:id :ok true} or {:id :ok false :error msg}. The id
+   is echoed as given (it may be absent or blank on a refused op)."
+  [:or
+   [:map [:id :any] [:ok [:= true]]]
+   [:map [:id :any] [:ok [:= false]] [:error [:maybe :string]]]])
+
+(m/=> unrecognised-params [:=> [:cat [:maybe :map]] [:vector :string]])
+
+(m/=> dry-run-op [:=> [:cat ifn? [:maybe :map]] DryRunResult])
+
+;; Both handlers answer one MCP text response (mcp-json or mcp-error); a
+;; with-store boundary turns a store failure into mcp-error.
+(m/=> handle-edit [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-batch-edit [:=> [:cat [:maybe :map]] core/McpResponse])

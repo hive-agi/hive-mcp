@@ -7,6 +7,7 @@
             [malli.generator :as mg]
             [hive-mcp.extensions.deftool]
             [hive-mcp.extensions.delegate]
+            [hive-mcp.extensions.departures]
             [hive-mcp.extensions.dispatch-wrap]
             [hive-mcp.extensions.lifecycle]
             [hive-mcp.extensions.loader]
@@ -21,15 +22,17 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (def ^:private exemptions
-  {'hive-mcp.extensions.mount-host/current
-   "Identity on every value that is not a stale AddonRegistryHost: it is handed any IMountHost (or :not-a-host) and answers that same value, so its only true contract is [:=> [:cat :any] :any], which contracts nothing. The rebuild arm is pinned by mount-host-contract-test and mount_host_test."})
+  "None left: mount-host/current carries an :any -> :any contract whose :fn
+   guard states the identity-or-rebuild relation."
+  {})
 
 (coverage/deftest-contract-coverage extension-contracts
   {:paths ["src/hive_mcp/extensions"]
    :exempt exemptions})
 
 (def ^:private extension-namespaces
-  '[hive-mcp.extensions.deftool hive-mcp.extensions.delegate hive-mcp.extensions.dispatch-wrap
+  '[hive-mcp.extensions.deftool hive-mcp.extensions.delegate hive-mcp.extensions.departures
+    hive-mcp.extensions.dispatch-wrap
     hive-mcp.extensions.lifecycle hive-mcp.extensions.loader hive-mcp.extensions.mount-host
     hive-mcp.extensions.reactive hive-mcp.extensions.registry hive-mcp.extensions.runtime
     hive-mcp.extensions.soft])

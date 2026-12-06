@@ -23,7 +23,8 @@
    No I/O. Property-testable. Single fn `classify` is the public
    surface; everything else is private."
   (:require [clojure.string :as str]
-            [hive-mcp.resilience.protocol :as proto]))
+            [hive-mcp.resilience.protocol :as proto]
+            [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -61,6 +62,8 @@
     (string? v)         v
     (instance? Throwable v) (or (.getMessage ^Throwable v) (str v))
     :else               (str v)))
+
+(m/=> ->msg [:=> [:cat :any] :string])
 
 (defn- ex-data-class
   "Examine the ex-data of a single throwable link. Returns an
@@ -133,12 +136,49 @@
       (io-class link)
       (message-class link)))
 
+(def Throwable_
+  "A java.lang.Throwable. Generated as a root cause from each arm of the
+   classifier's domain (Milvus validation code, HTTP auth, `:cause :io`,
+   the `:err/tag` families, raw IOException, a transient message marker,
+   an untagged RuntimeException), wrapped in zero to three
+   ExecutionException / RuntimeException / empty-ex-data ex-info links, so
+   a generated value reaches every branch and the cause-chain walk."
+  [:fn {:gen/schema [:tuple
+                     [:enum :milvus-validation :http-auth :cause-io :input-too-large
+                      :dim-mismatch :io-exception :message-marker :untagged]
+                     [:vector {:max 3} [:enum :execution :runtime :ex-info]]]
+        :gen/fmap (fn [[root wraps]]
+                    (reduce (fn [^Throwable t w]
+                              (case w
+                                :execution (java.util.concurrent.ExecutionException. "wrapped" t)
+                                :runtime   (RuntimeException. "wrapped" t)
+                                :ex-info   (ex-info "wrapped" {} t)))
+                            (case root
+                              :milvus-validation (ex-info "Milvus code=1804"
+                                                          {:milvus-clj.client/transport :http
+                                                           :code 1804 :message "dim"})
+                              :http-auth         (ex-info "auth"
+                                                          {:milvus-clj.client/transport :http
+                                                           :status 401})
+                              :cause-io          (ex-info "transport drop" {:cause :io})
+                              :input-too-large   (ex-info "too large"
+                                                          {:err/tag :embedder/input-too-large})
+                              :dim-mismatch      (ex-info "dim mismatch"
+                                                          {:err/tag :collection/dim-mismatch})
+                              :io-exception      (java.io.IOException. "eof")
+                              :message-marker    (RuntimeException. "Broken pipe")
+                              :untagged          (RuntimeException. "something else"))
+                            wraps))}
+   (partial instance? Throwable)])
+
 (defn classify
   "Total fn — Throwable → `ErrorClass` ADT. Never throws."
   [^Throwable t]
   (or (some link-class (causal-chain t))
       (proto/error-class :err/unknown
                          {:message (->msg (some-> t .getMessage))})))
+
+(m/=> classify [:=> [:cat Throwable_] proto/ErrorClassValue])
 
 (deftype DefaultClassifier []
   proto/IErrorClassifier
@@ -148,3 +188,8 @@
   "Construct the default `IErrorClassifier`. No state — safe to share."
   []
   (->DefaultClassifier))
+
+(m/=> default-classifier
+      [:=> [:cat]
+       [:fn {:gen/schema :nil :gen/fmap (fn [_] (->DefaultClassifier))}
+        (partial satisfies? proto/IErrorClassifier)]])

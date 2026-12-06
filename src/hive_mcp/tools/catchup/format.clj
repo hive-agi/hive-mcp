@@ -6,7 +6,9 @@
             [taoensso.timbre :as log]
             [hive-mcp.schema.type-token :as token]
             [hive-mcp.tools.catchup.outcome :as outcome]
-            [hive-mcp.addons.boot-health :as boot-health]))
+            [hive-mcp.addons.boot-health :as boot-health]
+            [hive-mcp.tools.catchup.shapes :as shapes]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -207,6 +209,76 @@
                                   {:_block bname :value value}))))))
         contributed))
 
+(def ^:private carto-ready-readiness
+  "Carto readiness values that are not a degradation."
+  #{:ready :ok :indexed :empty "ready" "ok" "indexed" "empty"})
+
+(defn degraded-subsystems
+  "Pure: the subsystems a catchup answered from in a degraded state, each
+   {:subsystem name :status s :why text}, in header order. Memory is degraded
+   when its query outcome is not :ok or carries warnings; carto when its
+   readiness is outside `carto-ready-readiness` or it reports warnings."
+  [memory-status carto-status]
+  (let [mem-st (:status memory-status)]
+    (cond-> []
+      (and memory-status
+           (or (not (contains? #{:ok "ok"} mem-st)) (seq (:warnings memory-status))))
+      (conj {:subsystem "memory"
+             :status    (some-> mem-st name)
+             :why       (or (some-> (:warnings memory-status) first str)
+                            "memory query outcome is not ok")})
+
+      (and carto-status
+           (or (not (contains? carto-ready-readiness (:readiness carto-status)))
+               (seq (:warnings carto-status))))
+      (conj {:subsystem "carto"
+             :status    (some-> (:readiness carto-status) name)
+             :why       (or (some-> (:warnings carto-status) first str)
+                            "carto readiness is not ready")}))))
+
+(def degraded-note
+  "Header note when a subsystem is degraded."
+  (str "Degraded subsystems answered this catchup: counts and blocks from them "
+       "may undercount. A zero or missing count is not evidence of absence; "
+       "axioms, principles and priority conventions still drain via ---MEMORY--- "
+       "piggyback blocks."))
+
+(m/=> degraded-subsystems
+      [:=> [:cat [:maybe :map] [:maybe :map]]
+       [:vector [:map [:subsystem :string] [:status [:maybe :string]] [:why :string]]]])
+
+(defn carto-status-block
+  "Pure: the carto-status catchup block for `carto-status`. The last known
+   indexed-form count and its age (:indexed-forms-cached :cached-at
+   :cached-age-ms) ride along when the provider reports them, so a session
+   whose live count is slow or unanswered still sees how big the index was
+   and when (friction 20261109101930-6115ab49). Absent keys stay absent."
+  [carto-status]
+  (merge
+   {:_block "carto-status"
+    :lsp-up? (:lsp-up? carto-status)
+    :carto-store? (:carto-store? carto-status)
+    :indexed-forms (:indexed-forms carto-status)
+    :last-scan-ts (:last-scan-ts carto-status)
+    :scan-status (:scan-status carto-status)
+    :scan-result (:scan-result carto-status)
+    :readiness (:readiness carto-status)
+    :warnings (or (:warnings carto-status) [])
+    :hint (or (:hint carto-status)
+              "Carto readiness at-a-glance.")}
+   (select-keys carto-status [:indexed-forms-cached :cached-at :cached-age-ms
+                              :indexed-forms-pending? :indexed-forms-populated?])))
+
+(m/=> carto-status-block
+      [:=> [:cat [:maybe :map]]
+       [:map
+        [:_block [:= "carto-status"]]
+        [:warnings :any]
+        [:hint :any]
+        [:indexed-forms-cached {:optional true} :any]
+        [:cached-at {:optional true} :any]
+        [:cached-age-ms {:optional true} :any]]])
+
 (defn build-catchup-response
   [{:keys [project-name project-id scopes git-info permeation
            axioms-meta axiom-candidates-meta
@@ -253,7 +325,15 @@
                 :permeation permeation
                 :memory-status memory-status
                 :memory-piggyback piggyback}
-         memory-available? (assoc :counts counts)))
+         memory-available? (assoc :counts counts)
+         (and memory-available? (every? zero? (vals counts)))
+         (assoc :counts-note (str "Every count is 0 for what this catchup's queries "
+                                  "returned; that is not evidence of an empty knowledge "
+                                  "base. Axioms, principles and priority conventions "
+                                  "drain via ---MEMORY--- piggyback blocks independently."))
+         (seq (degraded-subsystems memory-status carto-status))
+         (assoc :degraded (degraded-subsystems memory-status carto-status)
+                :degraded-note degraded-note)))
       ;; Review queue first after the header: a pending nomination is a
       ;; decision only the human can make, and it blocks nothing else.
       ;; Omitted entirely when the queue is empty — an empty queue is not news.
@@ -296,24 +376,12 @@
         :hint (if memory-available?
                 "Axioms and priority conventions are being delivered via ---MEMORY--- piggyback blocks. AXIOMS are INVIOLABLE - follow them word-for-word. Entries with :kg key have Knowledge Graph relationships."
                 "Memory is unavailable; no empty-memory claim or piggyback delivery was made.")})
-      ;; Contributed blocks (hive-mcp.spi.catchup-registry), already in
+      ;; Contributed blocks (hive-spi.catchup.registry), already in
       ;; :block/order. Each becomes its own section named after its id; the
       ;; host never names a contributor.
       (seq (contributed-sections contributed-blocks))
       (when carto-status
-        (make-block
-         "carto-status"
-         {:_block "carto-status"
-          :lsp-up? (:lsp-up? carto-status)
-          :carto-store? (:carto-store? carto-status)
-          :indexed-forms (:indexed-forms carto-status)
-          :last-scan-ts (:last-scan-ts carto-status)
-          :scan-status (:scan-status carto-status)
-          :scan-result (:scan-result carto-status)
-          :readiness (:readiness carto-status)
-          :warnings (or (:warnings carto-status) [])
-          :hint (or (:hint carto-status)
-                    "Carto readiness at-a-glance.")}))])))
+        (make-block "carto-status" (carto-status-block carto-status)))])))
 
 (defn store-not-configured-error
   "Return error response when no IMemoryStore is registered."
@@ -411,3 +479,134 @@
        (format-spawn-decisions decisions)
        (format-spawn-stale-files stale-files)
        (format-spawn-git git-info)))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def TextBlock
+  "One MCP text content block."
+  [:map [:type [:= "text"]] [:text :string]])
+
+(def ErrorBlock
+  "An MCP error content block."
+  [:map [:type [:= "text"]] [:text :string] [:isError [:= true]]])
+
+(def CatchupMeta
+  "`entry->catchup-meta`: id, type name, preview."
+  [:map {:closed true} [:id :any] [:T :string] [:P :string]])
+
+(def AxiomMeta
+  [:map {:closed true}
+   [:id :any] [:type [:= "axiom"]] [:tags [:vector :any]] [:content :any]
+   [:severity [:= "INVIOLABLE"]]])
+
+(def PriorityMeta
+  [:map {:closed true}
+   [:id :any] [:type [:= "convention"]] [:tags [:vector :any]] [:content :any]])
+
+(def ReviewMeta
+  [:map {:closed true}
+   [:id :any] [:requested :string] [:tags [:vector :any]]
+   [:preview :string] [:approve :string] [:reject :string]])
+
+(def WrapPreview
+  [:map {:closed true}
+   [:id :any] [:created :any] [:tags [:vector :any]] [:preview :string]])
+
+(def ^:private JsonValue
+  "A value `json/write-str` accepts; what contributed blocks carry."
+  [:any {:gen/schema [:or :nil :string :int :boolean
+                      [:map-of {:gen/max 3} [:enum :n :items :_block] [:or :int :string [:vector {:gen/max 3} :int]]]
+                      [:vector {:gen/max 3} :string]]}])
+
+(def ^:private JsonMap
+  "A map block payload."
+  [:map-of {:gen/schema [:map-of {:gen/max 4} [:enum :_block :a :items :note]
+                         [:or :string :int [:vector {:gen/max 30} [:string {:gen/max 40}]]]]}
+   :any :any])
+
+(def Contributed
+  "[[id value] ...] in :block/order."
+  [:maybe [:sequential [:tuple [:any {:gen/schema [:enum :kanban :x/y "s"]}] JsonValue]]])
+
+(def KgInsights
+  "KG insights; open, only the listed keys are trimmed."
+  [:maybe [:map
+           [:stale-files {:optional true} [:maybe [:sequential :any]]]
+           [:contradictions {:optional true} [:maybe [:sequential :any]]]
+           [:superseded {:optional true} [:maybe [:sequential :any]]]
+           [:grounding-warnings {:optional true}
+            [:maybe [:map [:stale-entries {:optional true} [:maybe [:sequential :any]]]]]]]])
+
+(def GitInfoIn
+  "Git info as the spawn formatter reads it."
+  [:maybe [:map
+           [:branch {:optional true} [:maybe :string]]
+           [:uncommitted {:optional true} :any]
+           [:last-commit {:optional true} [:maybe :string]]]])
+
+(def ContentEntries
+  "Entries whose :content the spawn formatters print."
+  [:maybe [:sequential [:map [:content {:optional true} :any]]]])
+
+(def DecisionMetas
+  [:maybe [:sequential [:map [:preview {:optional true} [:maybe :string]] [:P {:optional true} [:maybe :string]]]]])
+
+(def StaleFiles
+  "disc top-stale-files rows."
+  [:maybe [:sequential [:map
+                        [:path :any]
+                        [:score number?]
+                        [:days-since-read {:optional true} [:maybe :int]]
+                        [:hash-mismatch? {:optional true} :any]]]])
+
+(def ResponseIn
+  "build-catchup-response input. Open: every key optional."
+  [:map
+   [:memory-status {:optional true} [:maybe outcome/QueryOutcome]]
+   [:project-name {:optional true} [:maybe :string]]
+   [:project-id {:optional true} shapes/ProjectId]
+   [:scopes {:optional true} [:maybe [:sequential :string]]]
+   [:kg-insights {:optional true} KgInsights]
+   [:contributed-blocks {:optional true} Contributed]
+   [:carto-status {:optional true} [:maybe :map]]
+   [:context-refs {:optional true} [:maybe :map]]])
+
+(def Throwable?
+  [:fn {:gen/elements [(ex-info "boom" {}) (RuntimeException. "rt")]} #(instance? Throwable %)])
+
+(m/=> entry->catchup-meta [:=> [:cat [:maybe shapes/Entry] [:maybe nat-int?]] CatchupMeta])
+(m/=> entry->axiom-meta [:=> [:cat [:maybe shapes/Entry]] AxiomMeta])
+(m/=> entry->review-meta [:=> [:cat [:maybe shapes/Entry]] ReviewMeta])
+(m/=> entry->priority-meta [:=> [:cat [:maybe shapes/Entry]] PriorityMeta])
+(m/=> build-scopes [:=> [:cat [:maybe :string] shapes/ProjectId] [:vector :string]])
+(m/=> cap-axiom-content [:=> [:cat [:maybe shapes/Entry]] [:maybe shapes/Entry]])
+(m/=> cap-piggyback-entry [:=> [:cat [:maybe shapes/Entry]] [:maybe shapes/Entry]])
+(m/=> entry->wrap-preview [:=> [:cat [:maybe shapes/Entry]] WrapPreview])
+(m/=> trim-kg-insights [:=> [:cat KgInsights] KgInsights])
+(m/=> enforce-block-budget
+      [:function
+       [:=> [:cat JsonMap] :map]
+       [:=> [:cat JsonMap nat-int?] :map]])
+(m/=> block-name [:=> [:cat [:any {:gen/schema [:or :keyword :qualified-keyword :string]}]] :string])
+(m/=> contributed-sections [:=> [:cat Contributed] [:vector TextBlock]])
+(m/=> build-catchup-response [:=> [:cat ResponseIn] [:vector TextBlock]])
+(m/=> store-not-configured-error [:=> [:cat] ErrorBlock])
+(m/=> catchup-error [:=> [:cat Throwable?] ErrorBlock])
+(m/=> format-spawn-axioms [:=> [:cat ContentEntries] [:maybe :string]])
+(m/=> format-spawn-priorities [:=> [:cat ContentEntries] [:maybe :string]])
+(m/=> format-spawn-decisions [:=> [:cat DecisionMetas] [:maybe :string]])
+(m/=> format-spawn-git [:=> [:cat GitInfoIn] [:maybe :string]])
+(m/=> format-spawn-stale-files [:=> [:cat StaleFiles] [:maybe :string]])
+(m/=> serialize-spawn-context
+      [:=> [:cat [:map
+                  [:axioms {:optional true} ContentEntries]
+                  [:priority-conventions {:optional true} ContentEntries]
+                  [:decisions {:optional true} DecisionMetas]
+                  [:git-info {:optional true} GitInfoIn]
+                  [:project-name {:optional true} [:maybe :string]]
+                  [:stale-files {:optional true} StaleFiles]]]
+       :string])
+
+(malli.core/=> make-block [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :any :any] :map])

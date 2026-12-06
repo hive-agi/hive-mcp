@@ -12,7 +12,9 @@
 
    The router (`core.clj`) wraps these with `mcp-json` for the MCP boundary."
   (:require [clojure.string  :as str]
-            [hive-dsl.result :as r]))
+            [hive-dsl.result :as r]
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; =============================================================================
 ;; Helpers
@@ -31,8 +33,7 @@
   [sym-str]
   (let [sym (cond
               (symbol? sym-str)  sym-str
-              (string? sym-str)  (try (symbol sym-str)
-                                   (catch Exception _ nil))
+              (string? sym-str)  (swallow/attempt-ex (symbol sym-str))
               :else nil)]
     (when (or (nil? sym) (nil? (namespace sym)))
       (throw (ex-info "Symbol must be fully-qualified ns/name" {:symbol sym-str})))
@@ -42,6 +43,9 @@
       (catch Throwable t
         (throw (ex-info (str "Could not resolve symbol: " (ex-message t))
                         {:symbol sym}))))))
+
+(m/=> resolve-or-throw [:=> [:cat [:or :symbol :string]]
+                         [:fn {:gen/elements [#'clojure.core/inc]} var?]])
 
 (defn- normalize-agent-ids
   "Coerce :agent-ids/:agent_ids/:all into the shape `hive-agent.events.observers/enable!`
@@ -79,6 +83,20 @@
                                  :else        flt)
                        :enabled? true}))))))
 
+(def EventsReply
+  "Every events subcommand answers this envelope (see the ns docstring):
+   success {:ok true :command kw :result data}, error {:ok false :command kw
+   :error msg}."
+  [:or
+   [:map [:ok [:= true]] [:command :keyword] [:result :any]]
+   [:map [:ok [:= false]] [:command :any] [:error :string]]])
+
+(def EventsParams
+  "The params a subcommand reads; open, since MCP forwards every key."
+  [:maybe :map])
+
+(m/=> handle-enable [:=> [:cat EventsParams] EventsReply])
+
 (defn handle-disable
   [params]
   (r/rescue (err :disable "Internal error in events.disable")
@@ -90,6 +108,8 @@
                               (set? flt)   (vec flt)
                               :else        flt)
                     :enabled? (boolean flt)}))))
+
+(m/=> handle-disable [:=> [:cat EventsParams] EventsReply])
 
 ;; =============================================================================
 ;; tail / dump / stats
@@ -118,6 +138,8 @@
                      :count    (count entries)
                      :entries  (mapv entry->edn entries)}))))))
 
+(m/=> handle-tail [:=> [:cat EventsParams] EventsReply])
+
 (defn handle-dump
   [params]
   (r/rescue (err :dump "Internal error in events.dump")
@@ -130,11 +152,11 @@
                      :count    (count entries)
                      :entries  (mapv entry->edn entries)}))))))
 
+(m/=> handle-dump [:=> [:cat EventsParams] EventsReply])
+
 (defn- handler-registered?-fn
   []
-  (try
-    (requiring-resolve 'hive.events/handler-registered?)
-    (catch Throwable _ nil)))
+  (swallow/attempt (requiring-resolve 'hive.events/handler-registered?)))
 
 (defn- observed-events-set
   []
@@ -163,6 +185,8 @@
                                       (update :last-ts  #(some-> % str))))
                       :handlers registered}))))))
 
+(m/=> handle-stats [:=> [:cat EventsParams] EventsReply])
+
 ;; =============================================================================
 ;; register-handler / unreg-fx
 ;; =============================================================================
@@ -187,6 +211,8 @@
           (ok :register-handler {:event-id eid-kw
                                  :symbol   (str fq)}))))))
 
+(m/=> handle-register-handler [:=> [:cat EventsParams] EventsReply])
+
 (defn handle-unreg-fx
   [{:keys [fx-id fx_id]}]
   (r/rescue (err :unreg-fx "Internal error in events.unreg-fx")
@@ -198,9 +224,30 @@
           (unreg fxkw)
           (ok :unreg-fx {:fx-id fxkw}))))))
 
+(m/=> handle-unreg-fx [:=> [:cat EventsParams] EventsReply])
+
 ;; =============================================================================
 ;; help
 ;; =============================================================================
+
+(defn handle-bus-status
+  "Which event backbone is active and whether it is connected."
+  [_params]
+  (r/rescue (err :bus-status "Internal error in events.bus-status")
+    (let [status (resolve-or-throw 'hive-mcp.nats.bus/bus-status)]
+      (ok :bus-status (status)))))
+
+(defn handle-transport-status
+  "Every transport chain port: its chain, the active adapter and whether it is
+   the preferred one, each adapter's status and last-ok-at, and recent
+   :active switches."
+  [_params]
+  (r/rescue (err :transport-status "Internal error in events.transport-status")
+    (let [status (resolve-or-throw 'hive-mcp.transport.registry/status)]
+      (ok :transport-status (status)))))
+
+(m/=> handle-bus-status [:=> [:cat EventsParams] EventsReply])
+(m/=> handle-transport-status [:=> [:cat EventsParams] EventsReply])
 
 (def help-text
   (str "events tool — hive-agent observability surface\n"
@@ -220,9 +267,20 @@
        "      Register a handler at runtime by fully-qualified symbol.\n"
        "  unreg-fx {:fx-id KW}\n"
        "      Drop a registered fx handler from hive.events.fx.\n"
+       "  bus-status\n"
+       "      Which event backbone is active and whether it is connected.\n"
+       "  transport-status\n"
+       "      Every transport chain port: chain, active adapter, per-adapter\n"
+       "      status and last-ok-at, recent :active switches.\n"
        "  help\n"
        "      Show this text."))
 
 (defn handle-help
   [_params]
   (ok :help help-text))
+
+(m/=> handle-help [:=> [:cat EventsParams] [:map [:ok [:= true]] [:command [:= :help]] [:result :string]]])
+
+(malli.core/=> err [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :any :any] :map])
+
+(malli.core/=> ok [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :any :any] :map])

@@ -10,7 +10,7 @@
    - handlers.claim   - File claims (:claim/file-released, :claim/notify-waiting)
    - handlers.hot-reload - Hot reload lifecycle (:hot/reload-start, :hot/reload-success, :file/changed)
    - handlers.kg     - Knowledge Graph (:kg/edge-created, :kg/edge-updated, :kg/edge-removed, :kg/node-promoted)
-   - handlers.agora  - Agora dialogue events (:agora/turn-dispatched, :agora/timeout, :agora/turn-completed, :agora/dispatch-next, :agora/consensus)
+   - handlers.agora  - Agora dialogue events (:agora/turn-completed, :agora/dispatch-next, :agora/consensus)
    - handlers.saa    - SAA workflow (:saa/started, :saa/phase-complete, :saa/completed, :saa/failed)
    - handlers.lifecycle - GC lifecycle (:lifecycle/sweep)
 
@@ -43,8 +43,6 @@
    - :kg/edge-updated       - KG edge confidence changed
    - :kg/edge-removed       - KG edge deleted
    - :kg/node-promoted      - Knowledge promoted to parent scope
-   - :agora/turn-dispatched   - Agora turn dispatched to ling
-   - :agora/timeout           - Agora timeout
    - :agora/turn-completed    - Unified ling turn completion
    - :agora/dispatch-next     - Relay the next turn to a ling participant
    - :agora/consensus         - Crystallize dialogue result to memory
@@ -63,7 +61,8 @@
             [clojure.set :as set]
             [hive-mcp.events.handlers.resilience :as resilience]
             [hive-mcp.events.contributions :as contrib]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-spi.log.ports :as log-ports]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -115,10 +114,9 @@
         missing    (set/difference expected registered)
         extra      (set/difference registered expected)]
     (when (seq missing)
-      (binding [*out* *err*]
-        (println "[hive-events] WARNING: missing handlers:" (sort missing))))
+      (log-ports/warn "[hive-events] missing handlers:" (sort missing)))
     (when (seq extra)
-      (println "[hive-events] Extra handlers registered (not declared):" (sort extra)))
+      (log-ports/info "[hive-events] Extra handlers registered (not declared):" (sort extra)))
     {:registered registered :missing missing :extra extra}))
 
 (m/=> verify-handlers!
@@ -174,13 +172,12 @@
     (contrib/load-manifest!)
     (let [{:keys [failed]} (contrib/register-all! :handlers)]
       (when (seq failed)
-        (binding [*out* *err*]
-          (println "[hive-events] handler contributions failed:" (sort (keys failed))))))
+        (log-ports/warn "[hive-events] handler contributions failed:" (sort (keys failed)))))
 
     (verify-handlers!)
     (reset! *registered true)
     (when first?
-      (println "[hive-events] Handlers registered:" (sort (expected-events))))
+      (log-ports/info "[hive-events] Handlers registered:" (sort (expected-events))))
     true))
 
 (m/=> register-handlers! [:=> [:cat] [:= true]])

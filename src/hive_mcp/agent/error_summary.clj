@@ -20,7 +20,8 @@
       :line   long}
 
    All rendering is pure; callers choose how to ship the summary (log, shout,
-   metric). `summary->line` provides a single-line renderer honoring a budget.")
+   metric). `summary->line` provides a single-line renderer honoring a budget."
+  (:require [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -53,10 +54,6 @@
   (into [] (comp (take limit) (map ste->frame))
         (.getStackTrace t)))
 
-(defn- throwable-message
-  [^Throwable t]
-  (or (ex-message t) (.getName (class t))))
-
 (defn- cause-of
   "Walk either Java getCause or ex-info :cause — whichever is set."
   [^Throwable t]
@@ -70,7 +67,7 @@
 
 (defn- summarize-throwable
   [^Throwable t {:keys [max-message max-frames max-cause-depth] :as opts}]
-  (let [msg         (throwable-message t)
+  (let [msg         (or (ex-message t) (.getName (class t)))
         data        (when (instance? clojure.lang.IExceptionInfo t) (ex-data t))
         etype       (:error/type data)
         class-name  (.getName (class t))
@@ -177,10 +174,6 @@
          fit        (some (fn [c] (when (<= (count c) budget) c)) candidates)]
      (or fit (truncate budget head)))))
 
-(defn- serialized-size
-  [s]
-  (count (pr-str s)))
-
 (defn fit-to-budget
   "Progressively trim a summary until (count (pr-str summary)) <= budget.
 
@@ -191,7 +184,7 @@
      4. drop frames + cause
      5. minimal (truncate message to fit)"
   [summary budget]
-  (let [try-fit   (fn [s] (when (<= (serialized-size s) budget) s))
+  (let [try-fit   (fn [s] (when (<= (count (pr-str s)) budget) s))
         halved    (update summary :frames #(vec (take (quot (count %) 2) %)))
         no-frames (assoc summary :frames [])
         no-cause  (dissoc summary :cause)
@@ -207,3 +200,58 @@
         (try-fit bare)
         (try-fit minimal)
         minimal)))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+;; `truncate` stringifies its second argument (`(str s)`), so any value is fine.
+(m/=> truncate [:=> [:cat :int :any] :string])
+
+(def ^:private SummarizeOpts
+  [:maybe [:map
+           [:max-message {:optional true} :int]
+           [:max-frames {:optional true} :int]
+           [:max-cause-depth {:optional true} :int]]])
+
+;; ---------------------------------------------------------------------------
+;; Contract schemas. They live in this namespace because hive-mcp.agent.* is a
+;; frozen extraction prefix (hive-mcp.kernel.census): no new namespace may be
+;; added under it. Every schema generates.
+;; ---------------------------------------------------------------------------
+
+(def Frame
+  "One stack frame of an error summary."
+  [:map
+   [:class :string]
+   [:method :string]
+   [:file [:maybe :string]]
+   [:line :int]])
+
+(def ErrorSummary
+  "A bounded, structured summary of an error payload (see error-summary)."
+  [:schema {:registry {::summary
+                       [:map
+                        [:class :string]
+                        [:message :string]
+                        [:frames [:vector Frame]]
+                        [:error-type {:optional true} :any]
+                        [:cause {:optional true} [:ref ::summary]]]}}
+   ::summary])
+
+;; Any value is an error payload: nil, Throwable, string, map, coll or other.
+(m/=> summarize-error
+      [:function
+       [:=> [:cat :any] ErrorSummary]
+       [:=> [:cat :any SummarizeOpts] ErrorSummary]])
+
+;; The renderer destructures its argument, so any map is read; the line is a
+;; string whatever is missing.
+(m/=> summary->line
+      [:function
+       [:=> [:cat :map] :string]
+       [:=> [:cat :map [:maybe [:map [:budget {:optional true} :int]]]] :string]])
+
+;; Trims a summary until its printed size fits; every fallback keeps the map
+;; shape, so the output is a map.
+(m/=> fit-to-budget [:=> [:cat :map :int] :map])

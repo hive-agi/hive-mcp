@@ -14,10 +14,12 @@
             [hive-mcp.tools.memory.crud.edit :as edit]
             [hive-mcp.tools.memory.crud.query :as query]
             [hive-mcp.tools.memory.core :refer [with-entry]]
-            [hive-mcp.tools.core :refer [mcp-error mcp-json]]
+            [hive-mcp.tools.core :as tcore :refer [mcp-error mcp-json]]
             [hive-mcp.memory.type-registry :as type-registry]
             [clojure.string :as str]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]
+            [hive-mcp.tools.memory.schema :as ms]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -62,23 +64,33 @@
 
 (defn- resolve-entry!
   "Land `entry` on `new-type`, stripping queue residue and stamping the verdict.
-   Runs the edit with the write gate bypassed — this is the authority."
+   Runs the edit with the write gate bypassed; this is the authority.
+
+   On approve the entry also takes the landed type's registry duration (an
+   :axiom is :permanent), passed EXPLICITLY. A candidate parked before the add
+   path read the registry carries `long` (90 days), and an approved axiom must
+   not expire out of catchup (card 20261102185846-041d31e2). Reject passes no
+   duration, so the candidate's own duration is preserved."
   [entry id new-type verdict reason]
   (let [requested (type-registry/requested-type-of (:tags entry))
         tags      (->> (verdict-tags verdict requested new-type)
                        (into (type-registry/strip-queue-tags (:tags entry)))
                        distinct
-                       vec)]
+                       vec)
+        duration  (when (= :approve verdict)
+                    (type-registry/default-duration new-type))]
     (log/info "memory review:" id (name verdict) "->" new-type
+              (when duration (str "duration:" duration))
               (when reason (str "reason:" reason)))
     (binding [type-registry/*gate-bypass?* true]
       ;; Synchronous on this thread, so the binding is in scope for the seam.
-      (edit/handle-edit {:id     id
-                         :type   new-type
-                         :tags   tags
-                         :reason (or reason
-                                     (str "axiom review: " (name verdict)
-                                          " -> " new-type))}))))
+      (edit/handle-edit (cond-> {:id     id
+                                 :type   new-type
+                                 :tags   tags
+                                 :reason (or reason
+                                             (str "axiom review: " (name verdict)
+                                                  " -> " new-type))}
+                          duration (assoc :duration duration))))))
 
 (defn- pending-entry?
   "True when `entry` is actually parked awaiting review. Guards against
@@ -150,3 +162,23 @@
             (if-not (type-registry/valid-type? target)
               (mcp-error (str "Invalid target type for reject: " (pr-str as)))
               (resolve-entry! entry id target v reason))))))))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(m/=> queue-types [:=> [:cat] [:set :string]])
+
+(m/=> group-queues
+      [:=> [:cat [:sequential [:tuple :string [:sequential any?]]]] ms/QueueGroups])
+
+(m/=> handle-review
+      [:=> [:cat [:map
+                  [:id {:optional true} [:any {:gen/schema [:maybe [:enum "e1" "" "nope"]]}]]
+                  [:verdict {:optional true} [:any {:gen/schema [:maybe [:enum "approve" "reject" "x"]]}]]
+                  [:as {:optional true} [:maybe :string]]
+                  [:type {:optional true} [:any {:gen/schema [:maybe [:enum "axiom-candidate" "nope"]]}]]
+                  [:reason {:optional true} [:maybe :string]]]]
+       ;; A failed *query-port* response is passed through as the port gave it.
+       [:or tcore/McpResponse [:map [:isError [:= true]] [:text [:maybe :string]]]]])
+

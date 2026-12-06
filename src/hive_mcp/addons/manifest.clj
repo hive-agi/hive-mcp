@@ -37,7 +37,9 @@
             [clojure.string :as str]
             [taoensso.timbre :as log]
             [hive-mcp.addons.core :as addon-core]
-            [hive-mcp.addons.schema :as schema])
+            [hive-mcp.addons.schema :as schema]
+            [hive-mcp.addons.metrics :as addon-metrics]
+            [hive-mcp.addons.placement :as placement])
   (:import [java.util.jar JarFile]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -97,7 +99,9 @@
    - :addon/dependencies  Set of other addon IDs required
    - :addon/description   Human-readable description
    - :addon/author        Author name or org
-   - :addon/license       License identifier string"
+   - :addon/license       License identifier string
+   - :addon/placement     Why the addon must run where it runs, as a reason
+                          set (hive-mcp.addons.placement/Placement)"
   [:map
    [:addon/id AddonId]
    [:addon/type AddonType]
@@ -110,7 +114,8 @@
    [:addon/dependencies {:optional true :default #{}} [:set AddonId]]
    [:addon/description {:optional true} [:maybe :string]]
    [:addon/author {:optional true} [:maybe :string]]
-   [:addon/license {:optional true} [:maybe :string]]])
+   [:addon/license {:optional true} [:maybe :string]]
+   [:addon/placement {:optional true} placement/Placement]])
 
 ;; =============================================================================
 ;; Validation
@@ -486,9 +491,13 @@
   [manifest register-fn! init-addon-fn!]
   (let [addon-id (:addon/id manifest)
         effect   (r/try-effect* :manifest/init-error
-                                (if-let [ctor (resolve-constructor manifest)]
+                                (if-let [ctor (addon-metrics/timed-call
+                                               [:addon/load (addon-metrics/label addon-id) "resolve"]
+                                               #(resolve-constructor manifest))]
                                   (let [config (prepare-config manifest)
-                                        result (ctor config)]
+                                        result (addon-metrics/timed-call
+                                                [:addon/load (addon-metrics/label addon-id) "construct"]
+                                                #(ctor config))]
                                     (if (satisfies? proto/IAddon result)
                                       (do
                                         (register-fn! result)

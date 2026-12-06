@@ -4,29 +4,48 @@
   (:require [hive-dsl.bounded-atom :refer [bput! bget bounded-swap!]]
             [hive-mcp.channel.core :as channel]
             [hive-mcp.channel.websocket :as ws]
-            [hive-mcp.hivemind.state :as state]
+            [hive-mcp.swarm.delegate :as delegate]
             [hive-mcp.swarm.datascript.registry :as registry]
             [hive-mcp.swarm.logic :as logic]
             [hive-spi.swarm.protocol :as proto]
             [hive-mcp.project.scope :as project-scope]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;; Both resolved per CALL, never captured at load: a load-time capture is nil
+;; offline and NPEs, and goes stale when the swarm addon reloads. Offline each
+;; raises the delegate's documented :swarm/addon-missing.
+
+(defn- swarm-registry
+  "The swarm registry. Offline the shim call raises :swarm/addon-missing."
+  []
+  (registry/get-default-registry))
+
+(defn- hivemind-state
+  "The value of hive-agent's hivemind state var SYM (a bounded atom or an
+   atom). Offline it raises :swarm/addon-missing rather than answering nil."
+  [sym]
+  (let [ns-str "hive-agent.swarm.hivemind.state"]
+    (or (some-> (delegate/resolve-var ns-str sym) deref)
+        (throw (delegate/addon-missing ns-str sym)))))
 
 (defn- build-agents-map
   "Build agents map from DataScript merged with message history."
   ([]
    (build-agents-map nil))
   ([project-id]
-   (let [ds-slaves (if project-id
-                     (proto/get-slaves-by-project registry/default-registry project-id)
-                     (proto/get-all-slaves registry/default-registry))
+   (let [reg (swarm-registry)
+         ds-slaves (if project-id
+                     (proto/get-slaves-by-project reg project-id)
+                     (proto/get-all-slaves reg))
          ;; Unwrap bounded-atom entries to get raw agent-id -> data map
          msg-history (reduce-kv (fn [acc k entry]
                                   (assoc acc k (:data entry)))
                                 {}
-                                @(:atom state/agent-registry))]
+                                @(:atom (hivemind-state 'agent-registry)))]
      (reduce
       (fn [acc slave]
         (let [slave-id (:slave/id slave)
@@ -59,6 +78,28 @@
                 (@get-fn))))
     (catch Throwable _ {})))
 
+;; Value schemas for the contracts below.
+
+(def AgentId [:string {:gen/elements ["ling-a" "ling-b"]}])
+
+(def AgentView
+  "One agent as get-status reports it."
+  [:map [:status :any] [:name :any] [:presets [:vector :any]] [:cwd :any]
+   [:project-id :any] [:current-task :any] [:messages [:sequential :any]] [:last-seen :any]])
+
+(def Status
+  "What get-status answers."
+  [:map
+   [:agents [:map-of :any AgentView]]
+   [:project-id [:maybe :string]]
+   [:pending-asks [:vector [:map [:ask-id :any] [:agent-id :any] [:question :any] [:options :any]]]]
+   [:pending-swarm-prompts [:vector [:map [:slave-id :any] [:prompt :any]]]]
+   [:channel-connected :boolean]
+   [:ws-connected :boolean]
+   [:ws-clients nat-int?]
+   [:delivery-channels [:map-of :any :boolean]]
+   [:delivery-up? :boolean]])
+
 (defn get-status
   "Get current hivemind status, optionally filtered by project-id.
 
@@ -80,7 +121,7 @@
                                     :question question
                                     :options options}
                                    (select-keys entry [:context :expects :cc])))
-                          @state/pending-asks)
+                          @(hivemind-state 'pending-asks))
       :pending-swarm-prompts (mapv (fn [[slave-id entry]]
                                      (let [{:keys [prompt timestamp session-id received-at]} (:data entry)]
                                        {:slave-id slave-id
@@ -88,37 +129,46 @@
                                         :timestamp timestamp
                                         :session-id session-id
                                         :received-at received-at}))
-                                   @(:atom state/pending-swarm-prompts))
+                                   @(:atom (hivemind-state 'pending-swarm-prompts)))
       :channel-connected (channel/server-connected?)
       :ws-connected (ws/connected?)
       :ws-clients (ws/client-count)
       :delivery-channels channels
       :delivery-up? (boolean (some true? (vals channels)))})))
 
+(m/=> get-status
+      [:function [:=> [:cat] Status] [:=> [:cat [:maybe :string]] Status]])
+
 (defn get-agent-messages
   "Get recent messages from a specific agent."
   [agent-id]
-  (let [msg-history-entry (bget state/agent-registry agent-id)
-        ds-slave (proto/get-slave registry/default-registry agent-id)]
+  (let [reg (swarm-registry)
+        msg-history-entry (bget (hivemind-state 'agent-registry) agent-id)
+        ds-slave (proto/get-slave reg agent-id)]
     (cond
       msg-history-entry (:messages msg-history-entry)
       ds-slave []
       :else nil)))
 
+;; The agent's messages, [] for a known slave with no history, nil otherwise.
+(m/=> get-agent-messages [:=> [:cat :any] [:maybe [:sequential :any]]])
+
 (defn register-agent!
   "Register an agent in the hivemind registry."
 
   [agent-id metadata]
-  (let [now (System/currentTimeMillis)]
-    (bput! state/agent-registry agent-id
+  (let [now (System/currentTimeMillis)
+        reg (swarm-registry)]
+    (bput! (hivemind-state 'agent-registry) agent-id
            {:messages []
             :last-seen now})
-    (when-not (proto/get-slave registry/default-registry agent-id)
+    (when-not (proto/get-slave reg agent-id)
       (let [cwd (:cwd metadata)
             project-id (when cwd (project-scope/get-current-project-id cwd))]
-        (proto/add-slave! registry/default-registry agent-id
+        (proto/add-slave! reg agent-id
                           {:name (or (:name metadata) agent-id)
                            :status :idle
+                           ;; No parent is known here: a self-registering agent is a ling at depth 1.
                            :depth 1
                            :presets (:presets metadata)
                            :cwd cwd
@@ -126,10 +176,19 @@
     (log/info "Agent registered in hivemind:" agent-id)
     true))
 
+(m/=> register-agent!
+      [:=> [:cat AgentId [:maybe [:map [:name {:optional true} [:maybe :string]]
+                                   [:cwd {:optional true} [:maybe :string]]
+                                   [:presets {:optional true} :any]]]]
+       [:= true]])
+
 (defn clear-agent!
   "Remove an agent from the registry and release all claims."
   [agent-id]
-  (bounded-swap! state/agent-registry dissoc agent-id)
-  (logic/release-claims-for-slave! agent-id)
-  (proto/remove-slave! registry/default-registry agent-id)
-  (log/info "Agent cleared from hivemind:" agent-id))
+  (let [reg (swarm-registry)]
+    (bounded-swap! (hivemind-state 'agent-registry) dissoc agent-id)
+    (logic/release-claims-for-slave! agent-id)
+    (proto/remove-slave! reg agent-id)
+    (log/info "Agent cleared from hivemind:" agent-id)))
+
+(m/=> clear-agent! [:=> [:cat :any] :nil])

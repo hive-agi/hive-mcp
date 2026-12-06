@@ -22,6 +22,45 @@
     (->> (m/children schema)
          (map first))))
 
+(def MapSchema
+  "What the emitters accept: any malli schema (form or compiled). Only a :map
+   schema emits; any other schema makes the emitter throw ex-info, so the
+   generator offers :map schemas, the path that produces elisp."
+  [:fn {:error/message "must be a malli schema"
+        :gen/elements [[:map [:id :string] [:type [:enum :note :snippet :decision]]
+                        [:content :string] [:tags [:vector :string]]]
+                       [:map [:enabled :boolean] [:port {:optional true} [:maybe :int]]]
+                       [:map [:x [:or :string :int]] [:ratio :double] [:kind :keyword]]
+                       [:map [:name :string]]]}
+   #(try (m/schema %) true (catch Exception _ false))])
+
+(m/=> map-schema? [:=> [:cat MapSchema] :boolean])
+
+(def StructName
+  "The elisp struct name an emitter is given under :name."
+  [:or [:string {:min 1}] :symbol])
+
+(def EmitOpts
+  "Emitter options. :name is required in effect (an emitter throws ex-info
+   without it) but is optional here, because the throw is part of the
+   documented behaviour. :constructor and :include feed cl-defstruct,
+   :defaults maps a field to its default slot value, :var names the
+   validator's argument."
+  [:map
+   [:name {:optional true} [:maybe StructName]]
+   [:constructor {:optional true} [:maybe [:string {:min 1}]]]
+   [:include {:optional true} [:maybe [:string {:min 1}]]]
+   [:defaults {:optional true} [:maybe [:map-of :keyword :any]]]
+   [:var {:optional true} [:maybe [:string {:min 1}]]]])
+
+(def SchemaOptsPairs
+  "[schema opts] pairs, for the batch emitters."
+  [:sequential [:tuple MapSchema EmitOpts]])
+
+(def ElispSource
+  "Generated elisp source text."
+  :string)
+
 ;; =============================================================================
 ;; Elisp Code Generation
 ;; =============================================================================
@@ -76,6 +115,8 @@
               (or include-clause "")
               fields-str))))
 
+(m/=> emit-struct [:=> [:cat MapSchema EmitOpts] [:string {:min 1}]])
+
 (defn emit-struct-with-defaults
   "Generate elisp cl-defstruct with default slot values."
   [schema opts]
@@ -97,11 +138,16 @@
                              (format "(%s %s)" field-name (elisp-value (get defaults field-kw)))
                              field-name)))
           fields-str (str/join " " (map format-field field-names))
-          struct-opts (format-struct-options struct-name opts)]
-      (format "(cl-defstruct (%s %s)\n  %s)"
+          struct-opts (format-struct-options struct-name opts)
+          include-clause (when-let [include (:include opts)]
+                           (format " (:include %s)" include))]
+      (format "(cl-defstruct (%s %s%s)\n  %s)"
               struct-name
               struct-opts
+              (or include-clause "")
               fields-str))))
+
+(m/=> emit-struct-with-defaults [:=> [:cat MapSchema EmitOpts] [:string {:min 1}]])
 
 ;; =============================================================================
 ;; Batch Generation
@@ -113,6 +159,8 @@
   (->> schema-opts-pairs
        (map (fn [[schema opts]] (emit-struct schema opts)))
        (str/join "\n\n")))
+
+(m/=> emit-structs [:=> [:cat SchemaOptsPairs] ElispSource])
 
 ;; =============================================================================
 ;; JSON-RPC Deserialization (plist → struct)
@@ -188,7 +236,9 @@
                        :schema schema})))
 
     (let [fn-name (str struct-name "-from-plist")
-          create-fn (str struct-name "-create")
+          ;; The struct's constructor: :constructor when given, as cl-defstruct
+          ;; is emitted with (see format-struct-options).
+          create-fn (or (:constructor opts) (str struct-name "-create"))
           entries (extract-field-entries schema)
           args-str (->> entries
                         (map field->plist-arg)
@@ -199,12 +249,16 @@
    %s))"
               fn-name struct-name create-fn args-str))))
 
+(m/=> emit-from-plist [:=> [:cat MapSchema EmitOpts] [:string {:min 1}]])
+
 (defn emit-from-plist-all
   "Generate -from-plist functions for multiple schemas."
   [schemas]
   (->> schemas
        (map (fn [[schema opts]] (emit-from-plist schema opts)))
        (str/join "\n\n")))
+
+(m/=> emit-from-plist-all [:=> [:cat SchemaOptsPairs] ElispSource])
 
 ;; =============================================================================
 ;; Validator Predicate Generation
@@ -315,12 +369,16 @@
               entry-var
               checks-str))))
 
+(m/=> emit-validator [:=> [:cat MapSchema EmitOpts] [:string {:min 1}]])
+
 (defn emit-validators
   "Generate -valid-p functions for multiple schemas."
   [schemas]
   (->> schemas
        (map (fn [[schema opts]] (emit-validator schema opts)))
        (str/join "\n\n")))
+
+(m/=> emit-validators [:=> [:cat SchemaOptsPairs] ElispSource])
 
 (comment
   ;; Example usage

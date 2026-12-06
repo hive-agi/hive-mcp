@@ -3,7 +3,7 @@
   (:require [hive-mcp.tools.cli :refer [make-cli-handler]]
             [hive-mcp.tools.session-complete :as session-handlers]
             [hive-mcp.tools.result-bridge :as rb]
-            [hive-mcp.tools.core :refer [mcp-error mcp-json]]
+            [hive-mcp.tools.core :as tc :refer [mcp-error mcp-json]]
             [hive-mcp.tools.crystal :as crystal]
             [hive-mcp.tools.catchup :as catchup]
             [hive-mcp.context.request :as ctx]
@@ -13,7 +13,16 @@
             [hive-mcp.tools.memory.scope :as scope]
             [taoensso.timbre :as log]
             [hive-mcp.tools.consolidated.session-config :as session-config]
-            [hive-mcp.embeddings.shared-gate :as embed-gate]))
+            [hive-mcp.embeddings.shared-gate :as embed-gate]
+            [malli.core :as m]
+            [hive-mcp.crystal.history :as history]
+            [hive-mcp.crystal.trajectory :as trajectory]
+            [hive-mcp.presence.hooks :as presence-hooks]))
+
+;; Loading the session tool makes the memory domain the `trajectory` catchup
+;; block's contributor (SYNTHESIS-HISTORY slice (d)); the kernel catchup only
+;; composes registered blocks and never names it.
+(trajectory/register!)
 
 (defn- evict-agent-context!
   "Evict context-store entries for a completing agent."
@@ -142,6 +151,8 @@
                :project-id project-id
                :cwd        effective-dir})))
 
+(m/=> handle-whoami [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
+
 (defn- wrap-async!
   "Execute wrap crystallization + eviction in background thread.
    Logs completion/failure. Notifies via hivemind shout (already in crystallize path).
@@ -173,52 +184,91 @@
   (let [directory (or directory (ctx/current-directory))
         agent-id  (crystal/resolve-agent params)]
     (log/info "session-wrap: START (async)" {:agent agent-id :directory directory})
+    (presence-hooks/remove-for-agent! agent-id)
     (wrap-async! agent-id directory)
     (mcp-json {:status "wrap-started"
                :agent-id agent-id
                :directory directory
                :message "Crystallization running in background. Completion notified via hivemind."})))
 
+(m/=> handle-wrap [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
+
+(defn- auto-arm-coordinator-inbox!
+  "Bind a coordinator caller to its encoded inbox (`coordinator-<pid>`) so no
+   explicit `inbox arm` is needed. Off the request thread (arming talks to the
+   broker) and never throws: a missing bus or a non-coordinator caller is a
+   no-op."
+  [params]
+  (try
+    (let [caller (or (some-> (:_caller_id params) str not-empty)
+                     (ctx/current-caller-id))]
+      (when caller
+        (future
+          (try
+            (when-let [arm! (requiring-resolve 'hive-mcp.tools.consolidated.inbox/auto-arm!)]
+              (let [r (arm! caller)]
+                (log/debug "session-catchup: coordinator inbox auto-arm" r)))
+            (catch Throwable t
+              (log/debug t "session-catchup: coordinator inbox auto-arm failed"))))))
+    (catch Throwable t
+      (log/debug t "session-catchup: coordinator inbox auto-arm skipped"))))
+
 (defn handle-catchup
   "Restore session context from Chroma memory.
-   Delegates to catchup/handle-native-catchup which already returns MCP response."
+   Delegates to catchup/handle-native-catchup which already returns MCP response.
+   A coordinator caller is also auto-armed on its encoded inbox."
   [{:keys [directory] :as params}]
   (log/info "session-catchup" {:directory directory})
+  (auto-arm-coordinator-inbox! params)
   (let [r (rb/try-result :session/catchup-failed
                          #(result/ok (catchup/handle-native-catchup params)))]
     (if (result/ok? r)
       (:ok r)
       (mcp-error (str "Catchup failed: " (or (:message r) (str (:error r))))))))
 
+(m/=> handle-catchup [:=> [:cat [:maybe :map]] tc/McpResponse])
+
 (defn handle-context-put
   "Store data in ephemeral context store, returns ctx-id for pass-by-reference."
   [params]
   (rb/result->mcp (rb/try-result :session/context-put-failed #(context-put* params))))
+
+(m/=> handle-context-put [:=> [:cat [:maybe :map]] tc/McpResponse])
 
 (defn handle-context-get
   "Retrieve entry from context store by ID."
   [params]
   (rb/result->mcp (rb/try-result :session/context-get-failed #(context-get* params))))
 
+(m/=> handle-context-get [:=> [:cat [:maybe :map]] tc/McpResponse])
+
 (defn handle-context-query
   "Query context store entries by tags."
   [params]
   (rb/result->mcp (rb/try-result :session/context-query-failed #(context-query* params))))
+
+(m/=> handle-context-query [:=> [:cat [:maybe :map]] tc/McpResponse])
 
 (defn handle-context-evict
   "Remove entry from context store by ID."
   [params]
   (rb/result->mcp (rb/try-result :session/context-evict-failed #(context-evict* params))))
 
+(m/=> handle-context-evict [:=> [:cat [:maybe :map]] tc/McpResponse])
+
 (defn handle-context-stats
   "Return context store statistics."
   [params]
   (rb/result->mcp (rb/try-result :session/context-stats-failed #(context-stats* params))))
 
+(m/=> handle-context-stats [:=> [:cat [:maybe :map]] tc/McpResponse])
+
 (defn handle-context-reconstruct
   "Reconstruct compressed context from context-store refs and KG traversal."
   [params]
   (rb/result->mcp (rb/try-result :session/context-reconstruct-failed #(context-reconstruct* params))))
+
+(m/=> handle-context-reconstruct [:=> [:cat [:maybe :map]] tc/McpResponse])
 
 (defn handle-complete
   "Complete a ling session with GC sweep and context eviction.
@@ -232,7 +282,37 @@
         eviction (evict-agent-context! effective-agent)]
     (when eviction
       (log/info "session-complete: context eviction" eviction))
+    (presence-hooks/remove-for-agent! effective-agent)
     result))
+
+(m/=> handle-complete [:=> [:cat [:maybe :map]] :map])
+
+(defn history*
+  "`session history` over PORT (a `crystal.history/ISummaryHistory`, nil when
+   no store or KG is up). The project is `project_id` when given, else the
+   project of `directory` (or the request's directory). Returns a Result whose
+   :ok is the History plus its compact :text render."
+  [port {:keys [directory project_id limit]}]
+  (let [project-id (or (some-> project_id str not-empty)
+                       (scope/get-current-project-id
+                        (or directory (ctx/current-directory))))]
+    (if (nil? port)
+      (result/err :session/history-unavailable
+                  {:message "session history needs a memory store and the KG; neither port is up"
+                   :project-id project-id})
+      (result/ok (history/report port project-id limit)))))
+
+(m/=> history* [:=> [:cat :any [:maybe :map]] :map])
+
+(defn handle-history
+  "Walk the :supersedes chain of wrap summaries of the current project,
+   newest first, bounded by `limit` (default 10, max 100) and a cycle guard.
+   Answers the data shape plus a compact text render under :text."
+  [params]
+  (rb/result->mcp (rb/try-result :session/history-failed
+                                 #(history* (history/store-history) params))))
+
+(m/=> handle-history [:=> [:cat [:maybe :map]] tc/McpResponse])
 
 (def handlers
   "The `session` verbs, stored as VARS so a reload of THIS namespace reaches the
@@ -246,6 +326,7 @@
    :wrap                 #'handle-wrap
    :whoami               #'handle-whoami
    :catchup              #'handle-catchup
+   :history              #'handle-history
    :context-put          #'handle-context-put
    :context-get          #'handle-context-get
    :context-query        #'handle-context-query
@@ -259,10 +340,10 @@
 (def tool-def
   {:name "session"
    :consolidated true
-   :description "Session lifecycle: complete (commit + kanban + wrap + shout), wrap (crystallize only without commit), whoami (get agent identity context), catchup (restore session context from memory). Context store: context-put (store data, get ID), context-get (retrieve by ID), context-query (search by tags), context-evict (remove by ID), context-stats (store metrics), context-reconstruct (compressed reconstruction from refs). Use command='help' to list all."
+   :description "Session lifecycle: complete (commit + kanban + wrap + shout), wrap (crystallize only without commit), whoami (get agent identity context), catchup (restore session context from memory), history (the project's wrap summaries newest-first along their :supersedes chain, with date + one-line digest; limit default 10, max 100). Context store: context-put (store data, get ID), context-get (retrieve by ID), context-query (search by tags), context-evict (remove by ID), context-stats (store metrics), context-reconstruct (compressed reconstruction from refs). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command" {:type "string"
-                                         :enum ["complete" "wrap" "whoami" "catchup"
+                                         :enum ["complete" "wrap" "whoami" "catchup" "history"
                                                 "context-put" "context-get" "context-query"
                                                 "context-evict" "context-stats"
                                                 "context-reconstruct" "help"]
@@ -275,7 +356,9 @@
                               "agent_id" {:type "string"
                                           :description "Ling's slave-id (CLAUDE_SWARM_SLAVE_ID)"}
                               "directory" {:type "string"
-                                           :description "Working directory for git/kanban scoping"}
+                                           :description "Working directory for git/kanban scoping; [history] the project whose chain is walked"}
+                              "project_id" {:type "string"
+                                            :description "[history] Project whose chain is walked (default: the project of directory)"}
                               "data" {:description "[context-put] Structured data to store (any JSON value)"}
                               "ctx_id" {:type "string"
                                         :description "[context-get/context-evict] Context entry ID"}
@@ -285,7 +368,7 @@
                               "ttl_ms" {:type "integer"
                                         :description "[context-put] Time-to-live in milliseconds (default: 300000 = 5 min)"}
                               "limit" {:type "integer"
-                                       :description "[context-query] Max entries to return (default: 100)"}
+                                       :description "[context-query] Max entries to return (default: 100) / [history] Max summaries walked (default 10, max 100)"}
                               "ctx_refs" {:type "object"
                                           :description "[context-reconstruct] Map of category->ctx-id for ref resolution"}
                               "kg_node_ids" {:type "array"

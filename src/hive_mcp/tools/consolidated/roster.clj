@@ -1,7 +1,7 @@
 (ns hive-mcp.tools.consolidated.roster
   "Pure-data roster of consolidated tool name → fully-qualified handler symbol.
 
-   Single source of truth for the 18 'leaf' consolidated tools. NOT loaded
+   Single source of truth for the 17 'leaf' consolidated tools. NOT loaded
    eagerly: callers (multi.core-seed, consolidated.multi) `requiring-resolve`
    each symbol at boot time, lazily triggering ns load on demand. This breaks
    the static-require chain that previously coupled consolidated.multi to
@@ -12,7 +12,8 @@
 
    Composite tools (analysis) live in `composite-tools` — they have no
    per-tool ns; their handler is built by
-   `hive-mcp.tools.composite/build-composite-handler` keyed on tool-name.")
+   `hive-mcp.tools.composite/build-composite-handler` keyed on tool-name."
+  (:require [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -24,13 +25,12 @@
   '[["agent"          hive-mcp.tools.consolidated.agent/handle-agent]
     ["addon"          hive-mcp.tools.consolidated.addon/handle-addon]
     ["memory"         hive-mcp.tools.consolidated.memory/handle-memory]
-    ["kg"             hive-mcp.tools.consolidated.kg/handle-kg]
+    ["kg"             hive-mcp.tools.kg/handle-kg]
     ["hivemind"       hive-mcp.tools.consolidated.hivemind/handle-hivemind]
     ["magit"          hive-mcp.tools.consolidated.magit/handle-magit]
     ["kanban"         hive-mcp.tools.consolidated.kanban/handle-kanban]
     ["preset"         hive-mcp.tools.consolidated.preset/handle-preset]
     ["olympus"        hive-mcp.tools.consolidated.olympus/handle-olympus]
-    ["agora"          hive-mcp.tools.consolidated.agora/handle-agora]
     ["project"        hive-mcp.tools.consolidated.project/handle-project]
     ["session"        hive-mcp.tools.consolidated.session/handle-session]
     ["migration"      hive-mcp.tools.consolidated.migration/handle-migration]
@@ -52,3 +52,5 @@
   []
   (vec (sort (concat (map first consolidated-tools)
                      composite-tools))))
+
+(m/=> tool-names [:=> [:cat] [:vector [:string {:min 1}]]])

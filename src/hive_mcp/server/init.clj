@@ -40,7 +40,8 @@
             [hive-mcp.extensions.soft :as soft]
             [hive-mcp.hot.core :as hot-core]
             [hive-mcp.hot.reseat :as reseat]
-            [hive-mcp.swarm.lifecycle.boot-reconcile :as boot-reconcile]))
+            [hive-mcp.swarm.lifecycle.boot-reconcile :as boot-reconcile]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -48,6 +49,20 @@
 ;; =============================================================================
 ;; Embedding Warm-Up
 ;; =============================================================================
+
+(def AtomRef
+  "An atom: the cell a boot step stores its state in."
+  [:fn {:error/message "must be an atom" :gen/schema :nil :gen/fmap (fn [_] (atom nil))}
+   #(instance? clojure.lang.IAtom %)])
+
+(def Background
+  "The handle of work started off the boot thread: a daemon Thread or a future."
+  [:fn {:gen/schema :nil :gen/fmap (fn [_] (future nil))}
+   #(or (instance? Thread %) (future? %))])
+
+(def SchedulerOutcome
+  "A scheduler stop answer, nil when the stop itself failed (rescued)."
+  [:maybe :map])
 
 (defn warmup-embedding!
   "Fire a background future to warm up the Ollama embedding model.
@@ -91,6 +106,8 @@
           (catch Exception e
             (log/warn "Embedding warmup failed (non-fatal):" (ex-message e))))))))
 
+(m/=> warmup-embedding! [:=> [:cat] Background])
+
 ;; =============================================================================
 ;; Embedding Provider Initialization
 ;; =============================================================================
@@ -104,6 +121,8 @@
    that arrived since the last call and leaves the rest alone."
   []
   (contrib/load-manifest! boot-manifest-resource))
+
+(m/=> load-boot-contributions! [:=> [:cat] [:map-of :keyword [:map [:contributed [:sequential :any]] [:absent [:sequential :any]]]]])
 
 (defn init-embedding-provider!
   "Run the :embeddings boot step: the Chroma connection, the EmbeddingService
@@ -125,6 +144,8 @@
     (when (empty? ran)
       (log/info "no embedding boot step contributed; semantic search is unconfigured"))
     (boolean (and (seq ran) (empty? failed)))))
+
+(m/=> init-embedding-provider! [:=> [:cat] :boolean])
 
 ;; =============================================================================
 ;; Hot-Reload Auto-Healing
@@ -170,6 +191,8 @@
   []
   (some-> (resolve server-context-var) deref))
 
+(m/=> server-context-atom [:=> [:cat] [:maybe AtomRef]])
+
 (defn on-hot-reload-event!
   "The :mcp-auto-heal listener body: on :reload-success, re-seat the live
    record instances of the loaded namespaces (hive-mcp.hot.reseat; a watcher
@@ -181,6 +204,15 @@
     (result/rescue-log "on-hot-reload-event! reseat" nil
                        (reseat/reseat! (mapv str (:loaded event))))
     (handle-hot-reload-success! (server-context-atom) event)))
+
+(def HotReloadEvent
+  "A hive-hot listener event. Only :reload-success is acted on."
+  [:map [:type :keyword]
+   [:loaded {:optional true} [:maybe [:sequential :any]]]
+   [:unloaded {:optional true} [:maybe [:sequential :any]]]
+   [:ms {:optional true} [:maybe number?]]])
+
+(m/=> on-hot-reload-event! [:=> [:cat [:maybe HotReloadEvent]] :nil])
 
 (def auto-heal-listener-id
   "The key the auto-heal listener is registered under in hive-hot."
@@ -201,6 +233,10 @@
    (log/info "Registered hot-reload listener for MCP auto-healing")
    auto-heal-listener-id))
 
+(m/=> register-hot-reload-listener! [:function
+                                     [:=> [:cat] [:= :mcp-auto-heal]]
+                                     [:=> [:cat [:=> [:cat :keyword :any] :any]] [:= :mcp-auto-heal]]])
+
 ;; =============================================================================
 ;; Event System Initialization
 ;; =============================================================================
@@ -214,6 +250,8 @@
                  (effects/register-effects!)
                  (ev-handlers/register-handlers!)
                  (log/info "hive-events system initialized")))
+
+(m/=> init-events! [:=> [:cat] :nil])
 
 ;; =============================================================================
 ;; Coordinator Registration
@@ -243,6 +281,8 @@
                                               :cwd cwd})
                    (reset! coordinator-id-atom project-id)
                    (log/info "Coordinator registered:" project-id "(also as slave for bb-mcp compat)"))))
+
+(m/=> register-coordinator! [:=> [:cat AtomRef] :nil])
 
 ;; =============================================================================
 ;; Memory Store Wiring
@@ -305,7 +345,7 @@
                                          {:backend backend-id :adapter (str adapter-sym)}))
                            (log/warn "Configured vector-collection adapter not on classpath"
                                      {:backend backend-id :adapter (str adapter-sym)}))
-                         (if-let [make (requiring-resolve 'hive-mcp.chroma.vector-store/chroma-vector-store)]
+                         (if-let [make (soft/resolve-soft 'hive-chroma.vector-store/chroma-vector-store)]
                            (do (vec-proto/set-store! (make))
                                (log/info "Chroma wired as the IVectorCollectionStore (legacy fallback)"
                                          {:backend backend-id}))
@@ -313,19 +353,25 @@
                                      {:backend backend-id}))))))
 
 (defn- create-chroma-store
-  "The legacy Chroma memory store, resolved BY SYMBOL.
+  "The Chroma memory store as the NO-ADDON fallback, resolved BY SYMBOL from
+   the hive-chroma addon jar (`hive-chroma.store/create-store`).
 
-   This is the composition root, the one place allowed to name a backend, but
-   naming is not requiring: `hive-mcp.memory.store.chroma` is a hive-memory
-   extraction target and the axiom 20260711221408-2ae3b6ae wants no backend
-   compiled into the kernel. The same file already resolves
-   `chroma.vector-store/chroma-vector-store` this way.
+   Chroma left this repo for the hive-chroma IAddon, which registers its own
+   store when mounted. This fallback only covers a deployment that has the
+   hive-chroma jar on the classpath but did not mount the addon: the store is
+   built from the :services :chroma endpoint (config.edn > CHROMA_HOST /
+   CHROMA_PORT > localhost:8000) and connected, the job embeddings.boot did
+   while Chroma lived here.
 
-   Returns nil when Chroma is not in this build, which leaves the store unset
-   for an addon to register."
+   Returns nil when hive-chroma is not in this build, which leaves the store
+   unset for an addon to register."
   []
-  (if-let [create (soft/resolve-soft 'hive-mcp.memory.store.chroma/create-store)]
-    (create)
+  (if-let [create (soft/resolve-soft 'hive-chroma.store/create-store)]
+    (let [cfg   {:host (global-config/get-service-value :chroma :host :env "CHROMA_HOST" :default "localhost")
+                 :port (global-config/get-service-value :chroma :port :env "CHROMA_PORT" :parse parse-long :default 8000)}
+          store (create cfg)]
+      (mem-proto/connect! store cfg)
+      store)
     (log/warn "no Chroma store in this build; leaving the memory store for an addon to register")))
 
 (defn- deferred-store-addon
@@ -349,6 +395,8 @@
                        (boot-health/record-memory! facts)
                        facts)))
 
+(m/=> verify-memory-store! [:=> [:cat] [:maybe [:map [:backend :string] [:deferred-to [:maybe :string]] [:store-set? :boolean]]]])
+
 (defn wire-memory-store!
   "Select and wire the memory backend.
 
@@ -361,12 +409,19 @@
    A post-extensions fallback in `ensure-memory-store!` guarantees a live
    store even when the selected addon fails to register.
 
+   First adds the storage-metering decorator to the hive-spi chain (a no-op
+   when hive-ttracking.metrics is absent), so every store registered from
+   here on, addon stores included, is metered.
+
    This is the COMPOSITION ROOT, and the one place allowed to name a concrete
    backend. It wires two INDEPENDENT seams: the memory-entry store
    (protocols.memory) and the named-collection store (protocols.vector) that
    plan.plans and presets.core drive."
   []
   (result/rescue-log "wire-memory-store!" nil
+                     (when-let [install! (requiring-resolve
+                                          'hive-mcp.protocols.store-metrics/install-memory-decorator!)]
+                       (install!))
                      (let [backend (resolve-memory-backend)]
                        (case backend
                          "milvus"
@@ -379,6 +434,8 @@
                            (wire-vector-store! backend)
                            (log/info "ChromaMemoryStore wired as active IMemoryStore backend"
                                      {:backend backend}))))))
+
+(m/=> wire-memory-store! [:=> [:cat] :nil])
 
 (defn ensure-memory-store!
   "Guarantee an active IMemoryStore after addon loading.
@@ -403,6 +460,49 @@
                                  "wiring fallback")
                        (wire-vector-store! (resolve-memory-backend)))))
 
+(defn- remount-store-addon!
+  "Restart addon ID so it re-reads its config: shut it down when active, then
+   initialize it with the config a manifest mount resolves (config.edn
+   :services and :addons layers, runtime ports). An addon that never
+   registered (it failed at boot) is mounted from its classpath manifest.
+   Answers the init result."
+  [id]
+  (let [registered? (requiring-resolve 'hive-mcp.addons.core/addon-registered?)
+        shutdown!   (requiring-resolve 'hive-mcp.addons.core/shutdown-addon!)
+        init!       (requiring-resolve 'hive-mcp.addons.core/init-addon!)
+        prepare     (requiring-resolve 'hive-mcp.addons.manifest/prepare-config)]
+    (if (registered? id)
+      (do (shutdown! id)
+          (init! id (prepare {:addon/id id})))
+      (let [scan     (requiring-resolve 'hive-mcp.addons.manifest/scan-classpath-manifests)
+            from!    (requiring-resolve 'hive-mcp.addons.manifest/init-from-manifest!)
+            register (requiring-resolve 'hive-mcp.addons.core/register-addon!)
+            manifest (first (filter #(= id (:addon/id %)) (:manifests (scan))))]
+        (if manifest
+          (from! manifest register init!)
+          {:success? false :errors [(str "no manifest for " id " on the classpath")]})))))
+
+(defn rewire-memory-store!
+  "Re-run memory-store wiring against the CURRENT config, for `config reload`.
+   A backend that defers to an addon gets that addon remounted (so it reads
+   its new config and registers itself as :default); any other backend is
+   wired as at boot. Then the post-extensions fallback runs. Idempotent.
+   Answers true when a :default store is installed afterwards."
+  []
+  (let [backend (resolve-memory-backend)]
+    (if-let [addon-id (deferred-store-addon backend)]
+      (let [res (remount-store-addon! addon-id)]
+        (when-not (:success? res)
+          (log/error "rewire-memory-store!: store addon did not remount"
+                     {:backend backend :addon addon-id :errors (:errors res)})))
+      (wire-memory-store!))
+    (ensure-memory-store!)
+    (boolean (mem-proto/store-set?))))
+
+(m/=> rewire-memory-store! [:=> [:cat] :boolean])
+
+(m/=> ensure-memory-store! [:=> [:cat] :nil])
+
 ;; =============================================================================
 ;; Channel Bridge + Sync
 ;; =============================================================================
@@ -414,6 +514,8 @@
   (result/rescue-log "init-channel-bridge!" nil
                  (channel-bridge/init!)
                  (log/info "Channel bridge initialized - channel events will dispatch to hive-events")))
+
+(m/=> init-channel-bridge! [:=> [:cat] :nil])
 
 (defn- build-swarm-bootstrap
   "Construct the configured ISwarmBootstrap.
@@ -480,6 +582,13 @@
                                     " (NATS backbone not connected)")))))
                   (log/info "Swarm sync started - logic database will track swarm state"))))
 
+(m/=> start-swarm-sync! [:function
+                         [:=> [:cat] :nil]
+                         [:=> [:cat [:map [:source {:optional true} [:maybe :keyword]]
+                                     [:event-backbone {:optional true} [:maybe :keyword]]
+                                     [:db-path {:optional true} [:maybe :string]]
+                                     [:timeout-ms {:optional true} [:maybe :int]]]] :nil]])
+
 ;; =============================================================================
 ;; Hot-Reload Watcher
 ;; =============================================================================
@@ -504,6 +613,16 @@
                           base            (.getPath (java.io.File. ^java.io.File base (str d)))
                           :else           (.getAbsolutePath f))))]
     (mapv resolve (or (seq configured) (seq roots) ["src"]))))
+
+(def DirName
+  "A directory as config names it: a string, or a File / Path from the
+   classpath roots."
+  [:or [:string {:min 1}]
+   [:fn {:gen/schema [:string {:min 1}] :gen/fmap #(java.io.File. ^String %)}
+    #(or (instance? java.io.File %) (instance? java.nio.file.Path %))]])
+
+(m/=> watch-dirs [:=> [:cat [:maybe [:sequential DirName]] [:maybe [:sequential DirName]]]
+                  [:vector [:string {:min 1}]]])
 
 (defn init-hot-reload-watcher!
   "Initialize hot-reload watcher with claim-aware coordination.
@@ -549,6 +668,10 @@
                        (register-hot-reload-listener!)))
       (log/info "Hot-reload disabled via .hive-project.edn"))))
 
+(m/=> init-hot-reload-watcher! [:=> [:cat [:maybe [:map [:hot-reload {:optional true} :any]
+                                                   [:watch-dirs {:optional true} :any]]]]
+                                [:maybe [:= :mcp-auto-heal]]])
+
 ;; =============================================================================
 ;; Registry Sync
 ;; =============================================================================
@@ -560,6 +683,8 @@
   (result/rescue-log "start-registry-sync!" nil
                  (swarm/start-registry-sync!)
                  (log/info "Lings registry sync started - lings_available will track elisp lings")))
+
+(m/=> start-registry-sync! [:=> [:cat] :nil])
 
 ;; =============================================================================
 ;; Decay Scheduler
@@ -585,6 +710,8 @@
                          (log/info "Decay scheduler started:" result)
                          (log/info "Decay scheduler not started:" (:reason result))))))))
 
+(m/=> start-decay-scheduler! [:=> [:cat] :nil])
+
 (defn run-recall-canary!
   "Run the golden recall canary once, at boot, before agents ask anything.
 
@@ -608,6 +735,8 @@
                         "trusted until this clears:" (:faults verdict)))
            verdict))))))
 
+(m/=> run-recall-canary! [:=> [:cat] [:maybe [:map [:ok? :boolean]]]])
+
 (defn run-recall-canary-async!
   "Run the boot canary on a daemon thread.
 
@@ -620,6 +749,8 @@
     (.setDaemon true)
     (.start)))
 
+(m/=> run-recall-canary-async! [:=> [:cat] Background])
+
 (defn stop-decay-scheduler!
   "Stop the periodic decay scheduler. Called during shutdown."
   []
@@ -627,6 +758,8 @@
                  (require 'hive-mcp.scheduler.decay)
                  (when-let [stop-fn (resolve 'hive-mcp.scheduler.decay/stop!)]
                    (stop-fn))))
+
+(m/=> stop-decay-scheduler! [:=> [:cat] SchedulerOutcome])
 
 ;; =============================================================================
 ;; Housekeeping Scheduler (gc-fix-5)
@@ -658,6 +791,8 @@
                  (when-let [reaper-start! (resolve 'hive-mcp.channel.context-store/start-reaper!)]
                    (reaper-start!))))
 
+(m/=> start-housekeeping-scheduler! [:=> [:cat] :any])
+
 (defn stop-housekeeping-scheduler!
   "Stop the periodic housekeeping scheduler and the context-store TTL reaper.
    Called during shutdown."
@@ -670,6 +805,8 @@
                  (require 'hive-mcp.channel.context-store)
                  (when-let [reaper-stop! (resolve 'hive-mcp.channel.context-store/stop-reaper!)]
                    (reaper-stop!))))
+
+(m/=> stop-housekeeping-scheduler! [:=> [:cat] :any])
 
 ;; =============================================================================
 ;; NATS Initialization
@@ -688,9 +825,14 @@
     (catch Exception e
       (log/warn "[init] Failed to register delivery channels (non-fatal):" (ex-message e)))))
 
+(m/=> init-delivery-channels! [:=> [:cat] [:maybe [:vector :keyword]]])
+
 (defn init-nats!
-  "Initialize NATS client + bridge + backbone. Opt-in via config: services.nats.enabled = true.
-   Non-fatal: system degrades to NoopBackbone + polling if NATS unavailable.
+  "Initialize the event bus. Opt-in via config: services.nats.enabled = true.
+   Never blocks on the broker: hive-mcp.nats.bus/connect! starts an async
+   client that retries forever. The bridge subscriptions run from an
+   on-connect hook, once per connection, so a boot with the broker down
+   reaches the same state as a boot with it up. Status: `event bus status`.
 
    Delivery channels are registered separately via init-delivery-channels!
    so headless hosts still get a working delivery surface even when NATS
@@ -699,17 +841,24 @@
   (result/rescue-log "init-nats!" nil
                  (let [nats-config (global-config/get-service-config :nats)]
                    (when (:enabled nats-config)
-                     (let [start! (requiring-resolve 'hive-mcp.nats.client/start!)
-                           bridge! (requiring-resolve 'hive-mcp.nats.bridge/start-subscriptions!)
-                           create-bb (requiring-resolve 'hive-mcp.nats.backbone/create-backbone)
-                           set-bb! (requiring-resolve 'hive-mcp.protocols.event-backbone/set-backbone!)]
-                       (start! nats-config)
-                       (let [bb (create-bb)]
-                         (set-bb! bb)
-                         (log/info "[init] NatsBackbone set as active IEventBackbone"))
-                       (bridge!)
+                     (let [connect!  (requiring-resolve 'hive-mcp.nats.bus/connect!)
+                           once      (requiring-resolve 'hive-mcp.nats.bus/once-per-connection)
+                           bridge!   (requiring-resolve 'hive-mcp.nats.bridge/start-subscriptions!)
+                           senses!   (requiring-resolve 'hive-mcp.nats.sense-adapters/start!)
+                           mailbox!  (requiring-resolve 'hive-mcp.nats.session-mailbox/install!)]
+                       ;; push delivery: every coordinator session is bound to
+                       ;; its own inbox listener on its first call (spi.session
+                       ;; observer), and its mail rides ---INBOX--- / wakes ss wait
+                       (mailbox!)
+                       ;; sense republish is idempotent, so every (re)connect
+                       ;; also picks up a hive-agent that mounted late
+                       (connect! nats-config
+                                 {::bridge-subscriptions (once (fn [_conn] (bridge!)))
+                                  ::sense-republish      (fn [_conn] (senses!))})
                        (when-let [cb-start (requiring-resolve 'hive-mcp.swarm.callback/start-listener!)]
                          (cb-start)))))))
+
+(m/=> init-nats! [:=> [:cat] :any])
 
 ;; =============================================================================
 ;; Forge Belt Defaults
@@ -727,6 +876,8 @@
       (log/warn "register-forge-belt-defaults! failed -- forge-belt extension points will return noop:"
                 (.getMessage e)))))
 
+(m/=> register-forge-belt-defaults! [:=> [:cat] :nil])
+
 ;; =============================================================================
 ;; Extension Loading
 ;; =============================================================================
@@ -736,7 +887,10 @@
    Uses classpath manifest scanning + addon self-registration.
    Non-fatal: system works without extensions (noop defaults).
 
-   Must run AFTER embedding/memory services (extensions may use Chroma)."
+   Must run AFTER embedding/memory services (extensions may use Chroma).
+
+   Ends with the multi-dispatch coherence check over the served surface
+   (claims applied), WARN-only."
   []
   (result/rescue-log "load-extensions!" nil
                  (require 'hive-mcp.extensions.loader)
@@ -746,12 +900,11 @@
                        (log/info "Extension loading complete:" result)))))
   ;; The memory deferral is a promise; check it was kept.
   (verify-memory-store!)
-  ;; Post-init multi-dispatch coherence check (WARN-only)
   (result/rescue-log "load-extensions!" nil
-                 (let [get-adv (requiring-resolve 'hive-mcp.tools.registry/get-advertised-tools)
-                       check!  (requiring-resolve 'hive-mcp.multi.registry/check-dispatch-coherence!)]
-                   (when (and get-adv check!)
-                     (check! (filter :consolidated (get-adv)))))))
+                 (when-let [check! (requiring-resolve 'hive-mcp.multi.registry/check-dispatch-coherence!)]
+                   (check!))))
+
+(m/=> load-extensions! [:=> [:cat] [:maybe [:sequential :any]]])
 
 ;; =============================================================================
 ;; Workflow Engine Initialization
@@ -776,6 +929,8 @@
                    (registry-init!)
                    (set-engine! (create-engine))
                    (log/info "FSM workflow engine initialized and wired as active IWorkflowEngine"))))
+
+(m/=> init-workflow-engine! [:=> [:cat] :nil])
 
 ;; =============================================================================
 ;; nREPL-mode initialization (for dev/bb-mcp without full -main)
@@ -803,6 +958,13 @@
       (log/info "server-context populated:" (:count out) "tools (middleware-wrapped)")
       out)))
 
+(def RefreshReport
+  "routes/refresh-surfaces!' answer."
+  [:map [:count [:int {:min 0}]] [:changed [:vector :string]]
+   [:surfaces [:vector :any]] [:failed [:vector :any]]])
+
+(m/=> populate-server-context! [:=> [:cat] RefreshReport])
+
 (defn nrepl-init!
   "Initialize essential services for nREPL-mode operation (dev REPL, bb-mcp).
    Runs the subset of -main phases needed for tools to work via nREPL:
@@ -823,3 +985,5 @@
 
   (populate-server-context!)
   (log/info "nrepl-init! complete"))
+
+(m/=> nrepl-init! [:=> [:cat] :nil])

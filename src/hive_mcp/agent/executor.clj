@@ -10,7 +10,10 @@
             [taoensso.timbre :as log]
             [hive-mcp.channel.task-signal :as task-signal]
             [hive-mcp.agent.grant :as grant]
-            [hive-mcp.channel.activation :as activation]))
+            [hive-mcp.channel.activation :as activation]
+            [malli.core :as m]
+            [hive-addon.registry.commands :as acmds]
+            [clojure.string :as str]))
 
 #_{:clj-kondo/ignore [:deprecated-var]}
 (def ^:dynamic ^:deprecated *current-agent-id* ctx/*current-agent-id*)
@@ -49,22 +52,119 @@
       (grant/call-refusal (grant/domain) grant/registry-get-slave caller tool-name
                           (or (get arguments :command) (get arguments "command"))))))
 
+(defn- enum-subdomains
+  "The first words of TOOL's multi-word `command` enum entries
+   (\"docs describe-function\" -> \"docs\"). Pure."
+  [tool]
+  (into #{}
+        (keep (fn [c] (when (and (string? c) (str/includes? c " "))
+                        (first (str/split c #" ")))))
+        (get-in tool [:inputSchema :properties "command" :enum])))
+
+(defn- registry-subdomain-owners
+  "Registered tools that route TOOL-NAME as a subcommand, sorted. Read from
+   the tool registry and the addon command registry, never a hardcoded list:
+   an addon contribution (`code carto`) or a multi-word command enum entry
+   (`emacs docs <verb>`) names the owner. Only tools the delegation registry
+   can call are answered."
+  [tool-name]
+  (let [registered (set (registry/list-tools))
+        contributed (filter #(contains? (acmds/get-commands %) tool-name)
+                            (acmds/contributed-tool-names))
+        enumerated (filter #(contains? (enum-subdomains (registry/get-tool %)) tool-name)
+                           registered)]
+    (->> (concat contributed enumerated)
+         (filter registered)
+         (remove #{tool-name})
+         distinct
+         sort
+         vec)))
+
+(def ^:dynamic *subdomain-owners*
+  "Port: tool-name -> the registered tools that route it as a subcommand.
+   Tests bind a stub rather than mutating the registries."
+  registry-subdomain-owners)
+
+(defn unknown-tool-message
+  "The error for a call to TOOL-NAME, which no registered tool answers. When
+   OWNERS (tools routing TOOL-NAME as a subcommand) is non-empty, the message
+   names the route that still works. Pure."
+  [tool-name owners]
+  (let [base (str "Unknown tool: " tool-name)]
+    (if (seq owners)
+      (str base ". " tool-name " is a subcommand of the "
+           (str/join " or " (map #(str % " tool") owners)) ": call "
+           (str/join " or " (map #(str % " with command=\"" tool-name " <verb>\"") owners)))
+      base)))
+
+(defn- bound-caller-context
+  "The request context a delegated call runs under when the runner names its
+   CALLER explicitly, else nil (bind nothing).
+
+   CALLER is the trusted identity the runner holds for the ling it is running
+   (the agent loop's ToolContext :agent-id), handed over in-process. It is never a
+   tool argument, so a model-written `agent_id` cannot move it.
+
+   An ambient `*request-ctx*` is MERGED UNDER, not replaced: project-id,
+   directory and any verified credential the outer boundary established
+   survive, while the caller identity is the explicit one. That override is the
+   point: ambient context on a pooled thread can belong to a different session
+   entirely (a `future` conveys bindings, so a coordinator's context leaks into
+   work spawned from its request), which is how a nested spawn came to record
+   its grandparent — or nothing — as its parent."
+  [caller]
+  (let [caller (some-> caller str not-empty)]
+    (when caller
+      (merge (ctx/request-ctx)
+             {:agent-id caller
+              :caller-id caller
+              :identity {:caller-id caller
+                         :claimant :server-loop
+                         :verified? true}}))))
+
 (defn execute-tool
   "Execute a tool by name with arguments. A call the caller's grant does not
-   permit is refused before the handler runs."
-  [tool-name arguments]
-  (if-let [tool (registry/get-tool tool-name)]
-    (if-let [no (grant-refusal tool-name arguments)]
-      (do (log/warn "grant: refused a delegated tool call" {:tool tool-name})
-          {:success false :error no})
-      (let [result (r/try-effect* :agent/tool-execution-failed
-                                  (let [handler (:handler tool)]
-                                    (handler arguments)))]
-        (if (r/ok? result)
-          {:success true :result (:ok result)}
-          (do (log/error "Tool execution failed:" tool-name {:error (:message result)})
-              {:success false :error (:message result)}))))
-    {:success false :error (str "Unknown tool: " tool-name)}))
+   permit is refused before the handler runs. An unknown tool that another
+   tool routes as a subcommand is answered with that route.
+
+   Identity: when the runner names CALLER — the trusted id of the ling whose
+   loop is calling, taken by the agent loop from its own ToolContext — the handler
+   runs under a request context naming it as the caller, so a nested
+   `agent spawn` is parented to the ling that launched it instead of to
+   whatever session happened to be ambient on the thread.
+
+   
+   Why explicit and not ambient: a `future` conveys thread bindings, so a
+   coordinator request's `*request-ctx*` follows work into the pool. Reading it
+   would attribute a ling's child to the grandparent (observed as
+   `parent coordinator:1904350` on a lead's child) or, where nothing was bound,
+   to nobody (`parent nil`). CALLER cannot be spoofed by a payload: it is never
+   read from ARGUMENTS.
+
+   With no CALLER nothing is bound, so an external client, a test and a REPL
+   call behave exactly as before."
+  ([tool-name arguments] (execute-tool tool-name arguments nil))
+  ([tool-name arguments caller]
+   (if-let [tool (registry/get-tool tool-name)]
+     (if-let [no (grant-refusal tool-name arguments)]
+       (do (log/warn "grant: refused a delegated tool call" {:tool tool-name})
+           {:success false :error no})
+       (let [run (fn []
+                   (let [result (r/try-effect* :agent/tool-execution-failed
+                                               (let [handler (:handler tool)]
+                                                 (handler arguments)))]
+                     (if (r/ok? result)
+                       {:success true :result (:ok result)}
+                       (do (log/error "Tool execution failed:" tool-name {:error (:message result)})
+                           {:success false :error (:message result)}))))
+             ctx-map (bound-caller-context caller)]
+         (if ctx-map
+           (ctx/with-request-context ctx-map (run))
+           (run))))
+     {:success false
+      :error (unknown-tool-message
+              tool-name
+              (r/guard Exception [] (*subdomain-owners* (str tool-name))))})))
 
 (defn format-tool-result
   "Format tool result as assistant message for conversation history."
@@ -140,3 +240,52 @@
            ;; Drain piggyback channels — bridges hivemind shouts to agentic loop
            piggyback-text ((drain-fn-for opts) agent-id project-id drain-ctx)]
        (append-piggyback-to-results all-results piggyback-text)))))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(m/=> current-agent-id [:=> [:cat] :any])
+
+;; ---------------------------------------------------------------------------
+;; Contract schemas. They live in this namespace because hive-mcp.agent.* is a
+;; frozen extraction prefix (hive-mcp.kernel.census): no new namespace may be
+;; added under it. Every schema generates.
+;; ---------------------------------------------------------------------------
+
+(def ToolResult
+  "What `executor/execute-tool` answers."
+  [:map
+   [:success :boolean]
+   [:result {:optional true} :any]
+   [:error {:optional true} :any]])
+
+(def ToolMessage
+  "A role:tool message for conversation history."
+  [:map
+   [:role [:= "tool"]]
+   [:tool_call_id :any]
+   [:name :any]
+   [:content :string]])
+
+(def Permissions
+  "Permission flags a tool call runs with (a coll, `(set perms)` is taken)."
+  [:maybe [:or [:sequential :any] [:set :any]]])
+
+(m/=> unknown-tool-message [:=> [:cat :any [:maybe [:sequential :string]]] :string])
+
+;; `and` answers false/nil/true, so the result is a maybe-boolean.
+(m/=> requires-approval? [:=> [:cat :any Permissions] [:maybe :boolean]])
+
+(m/=> request-approval! [:=> [:cat :any :any :any] :boolean])
+
+(m/=> execute-tool [:=> [:cat :any :any] ToolResult])
+
+;; `result` is only read with keyword lookups, so any map (or nil) is fine.
+(m/=> format-tool-result [:=> [:cat :any :any [:maybe :map]] ToolMessage])
+
+(m/=> execute-tool-calls
+      [:function
+       [:=> [:cat :any [:sequential :map] Permissions] [:sequential ToolMessage]]
+       [:=> [:cat :any [:sequential :map] Permissions [:maybe :map]]
+        [:sequential ToolMessage]]])

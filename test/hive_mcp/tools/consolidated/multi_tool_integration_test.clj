@@ -22,7 +22,7 @@
             ;; All consolidated tools
             [hive-mcp.tools.consolidated.memory :as memory]
             [hive-mcp.tools.consolidated.addon :as addon]
-            [hive-mcp.tools.consolidated.kg :as kg]
+            [hive-mcp.tools.kg :as kg]
             [hive-mcp.tools.consolidated.hivemind :as hivemind]
             [hive-mcp.tools.consolidated.kanban :as kanban]
             [hive-mcp.tools.consolidated.preset :as preset]
@@ -40,11 +40,14 @@
             ;; Multi meta-facade
             [hive-mcp.tools.consolidated.multi :as multi]
             [hive-mcp.dispatch.handler :as dispatch]
-            [hive-mcp.dispatch.verbs :as verbs]))
+            [hive-mcp.dispatch.verbs :as verbs]
+            [hive-mcp.test.stub.isolated-registry :as iso]))
 
 ;; =============================================================================
 ;; Helpers
 ;; =============================================================================
+
+(use-fixtures :each iso/with-fresh-registries)
 
 (defn parse-response
   "Parse JSON response from handler."
@@ -356,7 +359,6 @@
     (doseq [[tool-key {:keys [tools-var]}]
             {:memory    {:tools-var #'memory/tools}
              :addon     {:tools-var #'addon/tools}
-             :kg        {:tools-var #'kg/tools}
              :hivemind  {:tools-var #'hivemind/tools}
              :kanban    {:tools-var #'kanban/tools}
              :preset    {:tools-var #'preset/tools}
@@ -670,8 +672,13 @@
       (is (contains? props "directory")))))
 
 (deftest test-kanban-status-enum
-  (testing "kanban status enum is correct"
-    (let [enum (get-in kanban/tool-def [:inputSchema :properties "status" :enum])]
+  (testing "kanban status enum is the four statuses plus list-only all"
+    (let [prop (get-in kanban/tool-def [:inputSchema :properties "status"])]
+      (is (= #{"todo" "inprogress" "inreview" "done" "all"} (set (:enum prop))))
+      (is (re-find #"\[list\]" (:description prop)))
+      (is (re-find #"not all" (:description prop)) "documented as invalid for create")))
+  (testing "new_status, the update target, never offers all"
+    (let [enum (get-in kanban/tool-def [:inputSchema :properties "new_status" :enum])]
       (is (= #{"todo" "inprogress" "inreview" "done"} (set enum))))))
 
 ;; =============================================================================
@@ -1145,7 +1152,7 @@
       (is (not (contains? enum "wave")))
       (is (contains? enum "magit"))
       (is (contains? enum "analysis"))
-      (is (contains? enum "agora"))
+      (is (not (contains? enum "agora")) "agora is reached through swarm agora, not as a multi leaf")
       (is (contains? enum "olympus"))
       (is (contains? enum "project"))
       (is (contains? enum "session"))

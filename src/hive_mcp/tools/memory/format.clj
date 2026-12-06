@@ -1,6 +1,9 @@
 (ns hive-mcp.tools.memory.format
   "JSON formatting utilities for memory entries."
-  (:require [clojure.data.json :as json]))
+  (:require [clojure.data.json :as json]
+            [malli.core :as m]
+            [hive-mcp.tools.memory.schema :as ms]
+            [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -22,12 +25,10 @@
     content
 
     (and (string? content) (seq content) (= \{ (first content)))
-    (try
-      (let [parsed (json/read-str content :key-fn keyword)
+    (swallow/attempt-ex (let [parsed (json/read-str content :key-fn keyword)
             tt    (or (:task-type parsed) (get parsed "task-type"))]
         (when (= "kanban" (some-> tt name))
-          parsed))
-      (catch Exception _ nil))
+          parsed)))
 
     :else nil))
 
@@ -63,6 +64,37 @@
       (cond-> (dissoc base :kg-outgoing :kg-incoming)
         (seq kg-outgoing) (assoc :kg_outgoing_ids kg-outgoing)
         (seq kg-incoming) (assoc :kg_incoming_ids kg-incoming)))))
+
+(def ^:private receipt-preview-len 60)
+
+(defn- content-text
+  "Content as the text whose length a receipt reports."
+  [content]
+  (cond
+    (nil? content)    ""
+    (string? content) content
+    (map? content)    (json/write-str content)
+    :else             (str content)))
+
+(defn entry->receipt
+  "Write receipt for a stored entry: identity, status and the metadata the
+   write produced, with a short preview and the content length in place of
+   the content itself. Returns nil when entry is nil."
+  [entry]
+  (when entry
+    (let [text (content-text (:content entry))]
+      (cond-> {:id      (:id entry)
+               :status  "ok"
+               :type    (:type entry)
+               :tags    (or (:tags entry) [])
+               :chars   (count text)
+               :preview (if (> (count text) receipt-preview-len)
+                          (str (subs text 0 receipt-preview-len) "…")
+                          text)}
+        (:content-hash entry) (assoc :content-hash (:content-hash entry))
+        (:duration entry)     (assoc :duration (:duration entry))
+        (:expires entry)      (assoc :expires (:expires entry))
+        (:project-id entry)   (assoc :project-id (:project-id entry))))))
 
 (defn- truncate-string
   "Truncate string to max-len, adding ellipsis if truncated."
@@ -108,3 +140,19 @@
   "Convert collection of entries to metadata-only JSON string."
   [entries]
   (json/write-str (mapv entry->metadata entries)))
+
+(m/=> entry->receipt [:=> [:cat ms/MaybeEntry] [:maybe ms/EntryReceipt]])
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(m/=> entry->json-alist [:=> [:cat ms/MaybeEntry] [:maybe [:map [:tags any?]]]])
+
+(m/=> entry->metadata
+      [:function
+       [:=> [:cat [:maybe ms/Entry]] ms/EntryMetadata]
+       [:=> [:cat [:maybe ms/Entry] ms/PreviewLen] ms/EntryMetadata]])
+
+(m/=> entries->json [:=> [:cat [:maybe [:sequential ms/MaybeEntry]]] :string])
+(m/=> entries->metadata-json [:=> [:cat [:maybe [:sequential ms/MaybeEntry]]] :string])

@@ -29,7 +29,11 @@
             [clojure.string :as str]
             [hive-system.crypto.ed25519-der :as ed]
             [hive-dsl.result :as r]
-            [taoensso.timbre :as log])
+            [taoensso.timbre :as log]
+            [hive-mcp.agent.grant :as grant]
+            [malli.core :as m]
+            [hive-mcp.extensions.soft :as ext-soft]
+            [hive-mcp.resilience.swallow :as swallow])
   (:import [java.nio.file Files LinkOption StandardCopyOption]
            [java.nio.file.attribute FileAttribute PosixFilePermissions]))
 
@@ -63,7 +67,9 @@
 ;; =============================================================================
 
 (defn- soft [sym]
-  (try (requiring-resolve sym) (catch Throwable _ nil)))
+  (ext-soft/resolve-cached sym))
+
+(m/=> soft [:=> [:cat :qualified-symbol] [:maybe ifn?]])
 
 (defn domain
   "The credential domain fns, or nil when the hive-agent addon is absent."
@@ -97,16 +103,14 @@
   []
   (parse-mode
    (when-let [get-in-config (soft 'hive-mcp.config.core/get-in-config)]
-     (try (get-in-config [:services :agent :identity :mode])
-          (catch Throwable _ nil)))))
+     (swallow/attempt (get-in-config [:services :agent :identity :mode])))))
 
 (def ^:dynamic *mode* configured-mode)
 
 (defn configured-ttl-ms []
   (or (when-let [get-in-config (soft 'hive-mcp.config.core/get-in-config)]
-        (try (let [v (get-in-config [:services :agent :identity :ttl-ms])]
-               (when (and (integer? v) (pos? v)) v))
-             (catch Throwable _ nil)))
+        (swallow/attempt (let [v (get-in-config [:services :agent :identity :ttl-ms])]
+               (when (and (integer? v) (pos? v)) v))))
       default-ttl-ms))
 
 (defn default-key-file
@@ -130,6 +134,8 @@
   [^bytes public]
   (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") public)]
     (subs (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d)) 0 16)))
+
+(m/=> key-id [:=> [:cat bytes?] [:string {:min 16 :max 16}]])
 
 (defn- write-key-file!
   "Write `content` to `f` atomically, created 0600 in a 0700 directory."
@@ -219,7 +225,7 @@
    depth and grant its registry row records (the row is written before any
    backend starts the child). nil when there is no row or no domain."
   [get-slave slave-id]
-  (when-let [row (try (get-slave slave-id) (catch Throwable _ nil))]
+  (when-let [row (swallow/attempt (get-slave slave-id))]
     (let [p (:slave/parent row)
           p (if (map? p) (:slave/id p) p)]
       (mint-for-child {:agent-id  slave-id
@@ -324,3 +330,90 @@
                              args)]
     (note-anomaly! (:decision res) tool-name (get-in res [:identity :caller-id]))
     res))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+;; ---------------------------------------------------------------------------
+;; Contract schemas. They live in this namespace because hive-mcp.agent.* is a
+;; frozen extraction prefix (hive-mcp.kernel.census): no new namespace may be
+;; added under it. Every schema generates.
+;; ---------------------------------------------------------------------------
+
+(def SigningKey
+  "{:kid :private :public} as `identity/load-or-create-key!` returns it."
+  [:map
+   [:kid :string]
+   [:private bytes?]
+   [:public bytes?]])
+
+(def Signer
+  "The signer port: a kid and sign/verify fns."
+  [:map
+   [:kid :string]
+   [:sign ifn?]
+   [:verify ifn?]])
+
+(def Claimant
+  "What the registry says a caller is."
+  [:enum :coordinator :spawned :unknown])
+
+(def Mode
+  "Identity policy mode."
+  [:enum :observe :enforce])
+
+(def File
+  "A java.io.File."
+  [:fn {:gen/elements [(io/file "hive-mcp-agent-schema-file")]}
+   (fn [x] (instance? java.io.File x))])
+
+(def ResolveResult
+  "What `identity/resolve-request` answers."
+  [:map
+   [:args :map]
+   [:identity [:map
+               [:caller-id :any]
+               [:claimant Claimant]
+               [:verified? :boolean]
+               [:claims {:optional true} :any]]]
+   [:decision :map]])
+
+(m/=> domain [:=> [:cat] grant/Domain])
+
+;; Unknown values (nil, numbers, junk strings) read as :observe.
+(m/=> parse-mode [:=> [:cat :any] Mode])
+
+(m/=> configured-mode [:=> [:cat] Mode])
+
+(m/=> configured-ttl-ms [:=> [:cat] [:and :int [:> 0]]])
+
+(m/=> default-key-file [:=> [:cat] File])
+
+(m/=> load-or-create-key! [:=> [:cat File] SigningKey])
+
+(m/=> ->signer [:=> [:cat SigningKey] Signer])
+
+(m/=> signer [:=> [:cat] Signer])
+
+;; Every key is read with destructuring, so any map (or nil) is accepted; the
+;; token is nil when the domain is absent or minting fails.
+(m/=> mint-for-child [:=> [:cat [:maybe :map]] [:maybe :any]])
+
+(m/=> mint-for-slave [:=> [:cat grant/GetSlave :any] [:maybe :any]])
+
+;; Keys of env-extra may be keywords or strings; names and values come out as
+;; strings.
+(m/=> child-env [:=> [:cat [:maybe :map] :any :any] [:map-of :string :string]])
+
+(m/=> claimant [:=> [:cat grant/GetSlave :any] Claimant])
+
+(m/=> anomaly-counts [:=> [:cat] :map])
+
+(m/=> resolve-request [:=> [:cat :map [:maybe :map]] ResolveResult])
+
+(m/=> refusal-text [:=> [:cat [:maybe :map] :any] :string])
+
+(m/=> note-anomaly! [:=> [:cat [:maybe :map] :any :any] :nil])
+
+(m/=> verify-request! [:=> [:cat [:maybe :map] :any grant/GetSlave] ResolveResult])

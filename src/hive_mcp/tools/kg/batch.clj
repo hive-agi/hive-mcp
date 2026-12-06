@@ -3,7 +3,7 @@
 
    Same shape as `hive-mcp.tools.memory.batch`: wraps
    `hive-mcp.batch/make-default-runner` with a kg-specific
-   `:resolve-handler` over `hive-mcp.tools.consolidated.kg/handlers`.
+   `:resolve-handler` over `hive-mcp.tools.kg/handlers`.
 
    The consolidated kg ns is resolved lazily via `requiring-resolve` so
    this batch ns loads even when deeper kg deps (datahike / datalevin
@@ -15,19 +15,19 @@
             [hive-mcp.batch.protocol :as proto]
             [hive-mcp.dns.result :refer [rescue]]
             [hive-mcp.tools.cli :as cli]
-            [hive-mcp.dispatch.handler :as dispatch]))
+            [hive-mcp.dispatch.handler :as dispatch]
+            [malli.core :as m]
+            [hive-mcp.dispatch.lazy :as lazy]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (defn- lazy-canonical-handlers
+  "`hive-mcp.tools.kg/handlers` through the shared `lazy/resolve-lazily`: a
+   failed load answers its cause and retries, never a frozen `{}`."
   []
-  (or (rescue nil
-              (when-let [v (requiring-resolve
-                            'hive-mcp.tools.consolidated.kg/handlers)]
-                @v))
-      {}))
+  (lazy/resolve-lazily 'hive-mcp.tools.kg/handlers deref))
 
 (defn- resolve-kg-handler
   [handlers tool-name]
@@ -52,6 +52,19 @@
   (batch-schema [_this]
     (proto/batch-schema delegate)))
 
+(def KGRunner
+  "A `KGBatchRunner` (satisfies `Batchable`)."
+  [:fn {:gen/elements [(->KGBatchRunner {} nil)]
+        :error/message "must be a hive-mcp.tools.kg.batch.KGBatchRunner"}
+   #(instance? KGBatchRunner %)])
+
+(def RunnerOpts
+  "`make-kg-runner` opts: a handler tree and an fx emitter, both optional."
+  [:maybe
+   [:map
+    [:handlers {:optional true} [:maybe [:map-of {:gen/max 0} :any :any]]]
+    [:emit-fx {:optional true} [:maybe [:fn {:gen/elements [(fn [_ _] nil)]} ifn?]]]]])
+
 (defn make-kg-runner
   "Factory — build a `KGBatchRunner` satisfying `Batchable`."
   ([] (make-kg-runner {}))
@@ -62,6 +75,8 @@
                    {:resolve-handler resolver
                     :emit-fx         (or emit-fx default-emit-fx)})]
      (->KGBatchRunner hs delegate))))
+
+(m/=> make-kg-runner [:function [:=> [:cat] KGRunner] [:=> [:cat RunnerOpts] KGRunner]])
 
 ;; =============================================================================
 ;; Public convenience shim — mirrors `hive-mcp.tools.multi/run-multi`
@@ -80,3 +95,9 @@
   ([ops] (run-batch ops {}))
   ([ops opts]
    (proto/batch-execute @default-runner ops opts)))
+
+(m/=> run-batch
+  [:function
+   [:=> [:cat [:sequential batch/RawOp]] batch/RunResult]
+   [:=> [:cat [:sequential batch/RawOp] [:maybe [:map [:dry-run? {:optional true} [:maybe :boolean]]]]]
+    batch/RunResult]])

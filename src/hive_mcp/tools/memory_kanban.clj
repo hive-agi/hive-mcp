@@ -18,7 +18,8 @@
             [hive-mcp.memory.temporal :as temporal]
             [hive-mcp.project.tree :as tree]
             [hive-mcp.swarm.datascript :as ds]
-            [hive-mcp.tools.core :refer [mcp-json mcp-error]]
+            [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
+            [hive-mcp.tools.kanban.claim :as claim]
             [hive-mcp.tools.kanban.events :as kanban-events]
             [hive-mcp.tools.kanban.predicates :as kp]
             [hive-mcp.tools.kanban.transitions :as kt]
@@ -33,7 +34,13 @@
             [hive-mcp.tools.kanban.filters :as kf]
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
             [hive-mcp.tools.memory-kanban.query :as query]
-            [hive-mcp.session.current :as session]))
+            [hive-mcp.session.current :as session]
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.update :as kanban-update]
+            [hive-mcp.tools.kanban.children :as children]
+            [hive-mcp.tools.kanban.create-scope :as create-scope]
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presence.hooks :as presence-hooks]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -51,6 +58,8 @@
          (log/error e (str (name category) " failed"))
          (mcp-error (.getMessage e)))))
 
+(m/=> safe-call [:=> [:cat :keyword ifn?] core/McpResponse])
+
 ;; ============================================================
 ;; Movement tracking — used by create + delete paths
 ;; (move uses the event-driven path which handles tracking itself)
@@ -65,8 +74,7 @@
   (try
     (ds/register-kanban-movement!
      {:task-id task-id :title title :from from :to to :project-id project-id
-      :session-id (try (session/session-id {:project-id project-id})
-                       (catch Throwable _ nil))})
+      :session-id (swallow/attempt (session/session-id {:project-id project-id}))})
     (catch Exception e
       (log/debug "track-movement! failed (non-fatal):" (.getMessage e)))))
 
@@ -140,134 +148,253 @@
   (or description
       (when (and (string? content) (not (str/blank? content))) content)))
 
-(defn- create* [{:keys [title priority context agent_id tags description status]
-                 :as params}]
+(defn validate-create-params!
+  "Stage 1 of kanban create: reject a blank title or an unknown status by
+   throwing a :validation-error ex-info. Returns nil when the params are valid."
+  [{:keys [title status]}]
   (when (or (nil? title) (and (string? title) (str/blank? title)))
     (throw (ex-info "Kanban task requires a non-empty title" {:type :validation-error})))
   (when (and status (not (kp/valid-status? (kp/normalize-status status))))
     (throw (ex-info (str "Invalid kanban status: " (pr-str status)
                          ". Must be one of " kp/valid-statuses
                          " (aliases: " (keys kp/status-enum->tag) ")")
-                    {:type :validation-error})))
-  ;; HCR: explicit :directory > :_caller_cwd (bb-mcp session pwd) >
-  ;; request-ctx > server user.dir. Keeps default scope on the caller's
-  ;; pwd project instead of the server's own (hive-mcp).
-  (let [eff-dir   (ctx/resolve-caller-directory params)
-        eff-agent (or agent_id (ctx/current-agent-id) (System/getenv "CLAUDE_SWARM_SLAVE_ID"))
-        ;; Priority precedence: explicit :priority param > a priority-{high,medium,low}
-        ;; tag in :tags (the priority-* tag convention audit cards already use) > medium.
-        priority  (or priority
-                      (some (fn [t]
-                              (when (and (string? t) (str/starts-with? t "priority-"))
-                                (let [p (subs t 9)]
-                                  (when (#{"high" "medium" "low"} p) p))))
-                            tags)
-                      "medium")
-        status    (or (kp/normalize-status status) "todo")
-        project-id (scope/get-current-project-id eff-dir)
-        idem-key   (normalize-idempotency-key params)
-        ;; Idempotency check: if an entry tagged `idempotency:<key>`
-        ;; already exists in this project scope, return its id without
-        ;; writing again. Makes `b+` safe to re-run as part of a
-        ;; partially-failed wrap-ceremony batch.
-        existing-id (find-by-idempotency-key idem-key project-id)]
+                    {:type :validation-error}))))
+
+(m/=> validate-create-params! [:=> [:cat :map] :nil])
+
+(defn resolve-create-priority
+  "Priority precedence: explicit :priority param > a priority-{high,medium,low}
+   tag in :tags (the priority-* tag convention audit cards already use) > medium."
+  [priority tags]
+  (or priority
+      (some (fn [t]
+              (when (and (string? t) (str/starts-with? t "priority-"))
+                (let [p (subs t 9)]
+                  (when (#{"high" "medium" "low"} p) p))))
+            tags)
+      "medium"))
+
+(m/=> resolve-create-priority [:=> [:cat [:maybe :string] [:maybe [:sequential :any]]] :string])
+
+(defn create-extra-tags
+  "Caller-supplied tags (e.g. wave:N from plan-to-kanban, epic:foo) to merge with
+   the standard kanban tag set. priority-* and scope:project:* are stripped: the
+   former is canonicalized via :priority and re-emitted by build-kanban-tags, the
+   latter is owned by the resolved project scope. Non-sequential tags yield [].
+   Audit kanban 20260429203429: :tags used to be silently dropped."
+  [tags]
+  (if (sequential? tags)
+    (into [] (comp (filter string?)
+                   (remove #(or (str/starts-with? % "priority-")
+                                (str/starts-with? % "scope:project:"))))
+          tags)
+    []))
+
+(m/=> create-extra-tags [:=> [:cat :any] [:vector :string]])
+
+(defn create-card-content
+  "The kanban card payload map (serialized to JSON as the entry content).
+   `now` is the creation timestamp, injected so the stage stays pure."
+  [{:keys [title status priority context description now]}]
+  (cond-> {:task-type "kanban" :title title :status status
+           :priority priority :created now
+           :started nil :context context}
+    description (assoc :description description)))
+
+(m/=> create-card-content [:=> [:cat :map] :map])
+
+(defn create-card-tags
+  "Full tag vector of a new card: standard kanban tags, caller extras, and the
+   idempotency tag when a key was supplied. Distinct, order-preserving."
+  [status priority project-id extra-tags idem-tag]
+  (vec (distinct (concat (kt/build-kanban-tags status priority project-id)
+                         extra-tags
+                         (when idem-tag [idem-tag])))))
+
+(m/=> create-card-tags [:=> [:cat :any :any :any [:maybe [:sequential :string]] [:maybe :string]] [:vector :any]])
+
+(defn- resolve-create-context
+  "Collect stage: every ambient read a create needs (caller directory, agent,
+   project scope, idempotency lookup), resolved once into a plain map."
+  [{:keys [agent_id tags status priority] :as params}]
+  (let [eff-dir    (ctx/resolve-caller-directory params)
+        project-id (or (create-scope/explicit-project-id params)
+                       (scope/get-current-project-id eff-dir))
+        idem-key   (normalize-idempotency-key params)]
+    {:eff-dir     eff-dir
+     ;; HCR: explicit :directory > :_caller_cwd (bb-mcp session pwd) >
+     ;; request-ctx > server user.dir.
+     :eff-agent   (or agent_id (ctx/current-agent-id) (System/getenv "CLAUDE_SWARM_SLAVE_ID"))
+     :priority    (resolve-create-priority priority tags)
+     :status      (or (kp/normalize-status status) "todo")
+     :project-id  project-id
+     :idem-key    idem-key
+     ;; A tagged entry already in this project scope short-circuits the write,
+     ;; making `b+` safe to re-run in a partially-failed wrap-ceremony batch.
+     :existing-id (find-by-idempotency-key idem-key project-id)}))
+
+(defn- persist-card!
+  "Boundary stage: write the card through the generic memory-add pipeline
+   (embedding + duplicate detection + KG edges stay on `mem-crud/handle-add`;
+   only the IMemoryStore slot changes — :default in legacy mode, :kanban after
+   the cutover flag flips), then record the movement for wrap harvest."
+  [{:keys [title] :as params}
+   {:keys [eff-dir eff-agent priority status project-id idem-key]}]
+  (let [content     (create-card-content
+                     {:title title :status status :priority priority
+                      :context (:context params)
+                      :description (create-description params)
+                      :now (kt/kanban-timestamp)})
+        tags        (create-card-tags status priority project-id
+                                      (create-extra-tags (:tags params))
+                                      (idempotency-tag idem-key))
+        crud-result (mem-crud/handle-add {:type "note"
+                                          :content (json/write-str content)
+                                          :tags tags :directory eff-dir
+                                          :agent_id eff-agent :duration "permanent"
+                                          :knowledge_gaps []
+                                          :store-key (kanban-facade/active-key)})]
+    (log/info "kanban-create result:" crud-result)
+    (if (:isError crud-result)
+      crud-result
+      (do (track-movement! {:task-id (or (:text crud-result) "unknown")
+                            :title title :from nil :to status
+                            :project-id project-id})
+          {:type "text" :text (:text crud-result)}))))
+
+(defn- create*
+  "Create a kanban card: validate -> collect context -> (idempotency hit |
+   persist). Each stage is a small named fn; this is the pipeline."
+  [params]
+  (validate-create-params! params)
+  (let [{:keys [existing-id idem-key] :as cctx} (resolve-create-context params)]
     (if existing-id
       (do
         (log/info "kanban-create idempotency hit — returning existing id"
                   {:idempotency-key idem-key :id existing-id})
         {:type "text" :text existing-id})
-      (let [content (cond-> {:task-type "kanban" :title title :status status
-                             :priority priority :created (kt/kanban-timestamp)
-                             :started nil :context context}
-                      (create-description params) (assoc :description (create-description params)))
-            ;; Merge caller-supplied tags (e.g. wave:N from plan-to-kanban,
-            ;; epic:foo from grouping) with the standard kanban tag set.
-            ;; Audit kanban 20260429203429: previously :tags was silently dropped.
-            ;; priority-* is stripped here — it is canonicalized via :priority above
-            ;; and re-emitted by build-kanban-tags, so keeping it would duplicate.
-            extra-tags (when (sequential? tags)
-                         (into [] (comp (filter string?)
-                                        (remove #(str/starts-with? % "priority-")))
-                               tags))
-            ;; Thread the idempotency tag through if a key was supplied
-            ;; — future creates with the same key will hit
-            ;; `find-by-idempotency-key` above and short-circuit.
-            idem-tag (idempotency-tag idem-key)
-            tags (vec (distinct (concat (kt/build-kanban-tags status priority project-id)
-                                        (or extra-tags [])
-                                        (when idem-tag [idem-tag]))))
-            ;; Thread the kanban-store toggle's active key into the generic
-            ;; memory-add pipeline. Embedding + duplicate detection + KG
-            ;; edges all stay on `mem-crud/handle-add`; only the IMemoryStore
-            ;; slot routing changes. :default in legacy mode, :kanban after
-            ;; the cutover flag flips.
-            crud-result (mem-crud/handle-add {:type "note"
-                                              :content (json/write-str content)
-                                              :tags tags :directory eff-dir
-                                              :agent_id eff-agent :duration "permanent"
-                                              :knowledge_gaps []
-                                              :store-key (kanban-facade/active-key)})]
-        (log/info "kanban-create result:" crud-result)
-        (when-not (:isError crud-result)
-          (track-movement! {:task-id (or (:text crud-result) "unknown")
-                            :title title :from nil :to status
-                            :project-id project-id}))
-        (if (:isError crud-result)
-          crud-result
-          {:type "text" :text (:text crud-result)})))))
+      (persist-card! params cctx))))
+
+(defn- live-child-deps
+  "Production reads for `children/open-children`: the KG edge queries and a
+   kanban-store-first entry lookup."
+  []
+  {:edges-from kg-edges/get-edges-from
+   :edges-to   kg-edges/get-edges-to
+   :get-entry  (fn [id]
+                 (or (swallow/attempt (kanban-facade/get-entry-by-id id))
+                     (swallow/attempt (proto/get-entry (proto/get-store) id))))})
+
+(defn with-open-children
+  "When `new-status` is done, attach the card's open KG children to the slim
+   view as :open_children plus a :hint, so the caller can close or re-parent
+   them. Advisory only: callers attach it AFTER the move committed, so the
+   hint says the card moved; it never claims nothing changed (tool-friction
+   20261103111352-281e0c13). Read-only and non-fatal: a failed lookup returns
+   `slim` unchanged. `deps` defaults to the live KG + store reads."
+  ([slim task-id new-status]
+   (with-open-children slim task-id new-status (live-child-deps)))
+  ([slim task-id new-status deps]
+   (if-not (and (string? new-status) (kp/done? new-status))
+     slim
+     (let [children (try (children/open-children task-id deps)
+                         (catch Throwable t
+                           (log/debug "open-children lookup failed (non-fatal):" (ex-message t))
+                           nil))]
+       (cond-> slim
+         (seq children)
+         (assoc :open_children children
+                :hint (str "The card moved to done. " (count children)
+                           " linked card(s) are still open: close or re-parent them,"
+                           " or move this card back (new_status=inreview).")))))))
+
+(m/=> with-open-children [:function
+                          [:=> [:cat :map [:maybe :string] [:maybe :string]] :map]
+                          [:=> [:cat :map [:maybe :string] [:maybe :string] :map] :map]])
+
+(defn claim-params
+  "The claim half of a kanban update payload: {:owner :steal-claim?}. The
+   owner is the request's session agent id (a coordinator speaks as
+   `coordinator:<session>`); `steal_claim` true takes a card a live foreign
+   owner holds. See hive-mcp.tools.kanban.claim."
+  [params]
+  {:owner        (swallow/attempt (ctx/current-session-agent-id params))
+   :steal-claim? (contains? #{true "true"} (:steal_claim params))})
+
+(m/=> claim-params [:=> [:cat [:maybe :map]] [:map [:owner [:maybe :string]] [:steal-claim? :boolean]]])
 
 (defn- move*
   "Soft-transition a kanban task to a new status via the event bus.
    On success, return a slim view derived from the committed effect
    payload instead of doing an immediate backend read. Some vector
    backends are read-after-write eventual here, so reading the entry
-   back can echo the old status even though the write succeeded."
-  [{:keys [task_id new_status status id directory]}]
+   back can echo the old status even though the write succeeded.
+   A move to done also lists the card's open KG children."
+  [{:keys [task_id new_status status id directory] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
-        result     (kanban-events/dispatch-move!
-                    {:task-id task-id :new-status new-status :directory directory})]
+        result (kanban-events/dispatch-move!
+                (merge {:task-id task-id :new-status new-status :directory directory}
+                       (claim-params params)))]
     (if (r/ok? result)
-      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])]
-        (mcp-json (kt/task->slim {:id task-id :content content :tags tags})))
-      (mcp-error (or (:message result)
-                     (str "Move failed: " (:error result)))))))
+      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
+            claim (:claim content)]
+        (when (:owner claim)
+          (presence-hooks/claim-title! (:owner claim) (:title content)))
+        (mcp-json (with-open-children (kt/task->slim {:id task-id :content content :tags tags})
+                    task-id new-status)))
+      (mcp-error (or (:message result) (str "Move failed: " (:error result)))))))
 
 (defn- edit*
-  "Edit a kanban task's title/description/priority via the event bus.
+  "Edit a kanban task's title/description/priority via the event bus, and
+   with a status given move it in the SAME commit (`dispatch-update!`): the
+   store takes the whole update or none of it (kanban 20261020212530-132e3ea7).
    Like `move*`, the slim view is derived from the committed effect payload
-   rather than a read-back, because some vector backends are eventual here."
-  [{:keys [task_id id title description append_description priority directory]}]
-  (let [task-id (or task_id id)
-        result  (kanban-events/dispatch-edit!
-                 {:task-id            task-id
-                  :title              title
-                  :description        description
-                  :append-description append_description
-                  :priority           priority
-                  :directory          directory})]
+   rather than a read-back, because some vector backends are eventual here.
+   A move to done also lists the card's open KG children."
+  [{:keys [task_id id new_status status title description append_description priority directory agent_id
+           add_tags remove_tags] :as params}]
+  (let [task-id    (or task_id id)
+        new-status (or new_status status)
+        tag-deltas? (or (seq add_tags) (seq remove_tags))
+        payload {:task-id task-id :title title :description description
+                 :append-description append_description :priority priority
+                 ;; passed as given: dispatch coerces a tag string to [tag]
+                 ;; and refuses a bad shape or a reserved tag
+                 :add-tags add_tags :remove-tags remove_tags
+                 :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
+                 :directory directory}
+        result (if new-status
+                 (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status)
+                                                        (claim-params params)))
+                 (kanban-events/dispatch-edit! payload))]
     (if (r/ok? result)
-      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])]
-        (mcp-json (kt/task->slim {:id task-id :content content :tags tags})))
-      (mcp-error (or (:message result)
-                     (str "Edit failed: " (:error result)))))))
+      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
+            claim (:claim content)]
+        (when (:owner claim)
+          (presence-hooks/claim-title! (:owner claim) (:title content)))
+        (mcp-json (with-open-children (cond-> (kt/task->slim {:id task-id :content content :tags tags})
+                                        tag-deltas? (assoc :tags tags))
+                    task-id new-status)))
+      (mcp-error (or (:message result) (str "Edit failed: " (:error result)))))))
 
 (defn- update*
   "Route a `kanban update` call to a status move, a content edit, or both.
 
    `new_status`/`status` moves; `title`/`description`/`priority` edit. When
-   both are given the move commits first, so the edit's coeffect reads the
-   already-moved entry and the returned slim view carries both changes.
-   `append_description` extends the existing description without replacing it."
-  [{:keys [new_status status title description append_description priority] :as params}]
+   both are given `edit*` sends them as ONE commit, so the returned slim view
+   carries both changes or the call fails with nothing applied.
+   `append_description` extends the existing description without replacing it.
+   `add_tags`/`remove_tags` ride the same commit as the move and the edit, so
+   closing a card with a verdict tag is one call (RUN-LEDGER-3)."
+  [{:keys [new_status status title description append_description priority add_tags remove_tags] :as params}]
   (let [given? (fn [v] (and (string? v) (not (str/blank? v))))
         move?  (some given? [new_status status])
-        edit?  (some given? [title description append_description priority])]
+        edit?  (or (some given? [title description append_description priority])
+                   (seq add_tags) (seq remove_tags))]
     (cond
-      (and move? edit?) (let [moved (move* params)]
-                          (if (:isError moved) moved (edit* params)))
-      edit?             (edit* params)
-      :else             (move* params))))
+      edit?  (edit* (cond-> params (not move?) (dissoc :new_status :status)))
+      :else  (move* params))))
 
 (defn- retag*
   "Retag a kanban entry: scope-move (project_id) + optional ±tags.
@@ -339,7 +466,7 @@
   "Best-effort store read; nil on any failure (unregistered slot, transport
    blip, missing entry). Keeps the cross-store probe non-throwing."
   [thunk]
-  (try (thunk) (catch Throwable _ nil)))
+  (swallow/attempt (thunk)))
 
 (defn- fetch-entry-any-store
   "Resolve a single entry by id across the kanban store and the default
@@ -378,12 +505,62 @@
    data. Non-fatal — nil on any failure or blank query."
   [q directory]
   (when (and (string? q) (not (str/blank? q)))
-    (try
-      (let [res (mem-search/handle-search-semantic
+    (swallow/attempt (let [res (mem-search/handle-search-semantic
                  {:query q :limit 5 :directory directory})
             txt (:text res)]
-        (when txt (json/read-str txt :key-fn keyword)))
-      (catch Throwable _ nil))))
+        (when txt (json/read-str txt :key-fn keyword))))))
+
+(def compact-verbosity
+  "The `verbosity` value that asks `kanban get` for one copy of each field."
+  "compact")
+
+(defn compact-view
+  "Pure: kanban `entry` (id `task-id`) as `kanban get verbosity=compact`
+   answers it: one copy of each field. {:id :title :status :priority :tags
+   :description :claim :project} plus :kg_outgoing [{:to :relation}] and
+   :kg_incoming [{:from :relation}] from `kg` (the `kg-summary` map), and
+   :description_revisions when the card keeps earlier descriptions. It keeps
+   the card's :context (a plan step card's step context) when the card has
+   one, and :created (the card's, else the entry's) and :updated (the
+   entry's) when known, as strings. The default `kanban get` shape repeats
+   title, status, priority and description at the top level and inside
+   :content; this drops :content and the store envelope (content-hash,
+   access counts, expiry)."
+  [task-id entry kg]
+  (let [content (kt/entry-content entry)
+        claim   (claim/claim-of content)
+        context (kt/content-val content :context nil)
+        created (or (kt/content-val content :created nil) (:created entry))
+        updated (:updated entry)
+        revs    (count (kt/description-history content))
+        out     (mapv #(select-keys % [:to :relation]) (:kg_outgoing kg))
+        in      (mapv #(select-keys % [:from :relation]) (:kg_incoming kg))]
+    (cond-> {:id          task-id
+             :title       (kt/content-val content :title nil)
+             :status      (kt/content-val content :status nil)
+             :priority    (kt/content-val content :priority nil)
+             :tags        (vec (or (:tags entry) []))
+             :description (kt/content-val content :description nil)}
+      (some? created)                               (assoc :created (str created))
+      (some? updated)                               (assoc :updated (str updated))
+      (some? context)                               (assoc :context context)
+      claim                                         (assoc :claim claim)
+      (kt/extract-project-id-from-tags entry)       (assoc :project (kt/extract-project-id-from-tags entry))
+      (seq out)                                     (assoc :kg_outgoing out)
+      (seq in)                                      (assoc :kg_incoming in)
+      (pos? revs)                                   (assoc :description_revisions revs))))
+
+(m/=> compact-view [:=> [:cat :any [:maybe :map] [:maybe :map]] :map])
+
+(defn compact?
+  "True iff a `kanban get` asks for the compact view (`verbosity` compact,
+   any case, as a string or keyword). Any other value, including one that is
+   neither a string nor a keyword (true, 1), is false: the full shape."
+  [{:keys [verbosity]}]
+  (boolean (and (or (string? verbosity) (keyword? verbosity))
+                (= compact-verbosity (str/lower-case (str/trim (name verbosity)))))))
+
+(m/=> compact? [:=> [:cat [:maybe :map]] :boolean])
 
 (defn- get*
   "Unified get-by-id across the kanban store and the default memory store.
@@ -400,17 +577,101 @@
     (if (or (nil? target) (and (string? target) (str/blank? target)))
       (mcp-error "kanban get requires :task_id (or :id)")
       (let [[entry store-label] (fetch-entry-any-store target)]
-        (if entry
-          (mcp-json (-> (fmt/entry->json-alist entry)
-                        (assoc :store store-label
-                               :is_kanban (kp/kanban-entry? entry))
-                        (merge (kg-summary target))))
+        (cond
+          (and entry (compact? params) (kp/kanban-entry? entry))
+          (mcp-json (compact-view target entry (kg-summary target)))
+
+          entry
+          (let [revs (count (kt/description-history (kt/entry-content entry)))]
+            (mcp-json (cond-> (-> (fmt/entry->json-alist entry)
+                                  (assoc :store store-label
+                                         :is_kanban (kp/kanban-entry? entry))
+                                  (merge (kg-summary target)))
+                        (pos? revs) (assoc :description_revisions revs
+                                           :description_history_hint
+                                           (str revs " earlier description(s) kept; kanban history task_id="
+                                                target " lists them, kanban restore task_id=" target
+                                                " rev=<n> brings one back.")))))
+
+          :else
           (let [suggestions (search-suggestions (or query target) eff-dir)]
             (mcp-json (cond-> {:error          "Entry not found by id"
                                :id             target
                                :searched_stores ["kanban" "default"]
                                :hint           "id missed in both the kanban store and the default memory store (separate backends); semantic-search candidates below"}
                         (seq suggestions) (assoc :suggestions suggestions)))))))))
+
+;; ============================================================
+;; Description history — read and restore
+;;
+;; `kanban update description=` used to replace the text with no copy kept
+;; (tool-friction 20261109131421-47d2a184: 24 cards overwritten, 5 lost).
+;; edit-transition now keeps each replaced text under :description-history;
+;; these two verbs read it back and restore a revision.
+;; ============================================================
+
+(defn history-view
+  "Pure: the description history of kanban `entry` as
+   {:id :title :description :revisions [{:rev n :description :replaced-at :agent}]}.
+   Revisions are numbered from 1, oldest first."
+  [task-id entry]
+  (let [content (kt/entry-content entry)]
+    {:id          task-id
+     :title       (kt/content-val content :title nil)
+     :description (kt/content-val content :description nil)
+     :revisions   (vec (map-indexed (fn [i rev] (assoc rev :rev (inc i)))
+                                    (kt/description-history content)))}))
+
+(defn revision-description
+  "Pure: the description text of revision `rev` (1-based, as `history-view`
+   numbers it, given as an integer or a numeric string) of kanban `entry`.
+   Returns {:ok text} or {:error message}."
+  [entry rev]
+  (let [n    (cond (integer? rev) rev
+                   (string? rev)  (parse-long (str/trim rev))
+                   :else          nil)
+        revs (kt/description-history (kt/entry-content entry))]
+    (cond
+      (nil? n)
+      {:error "kanban restore requires rev: the revision number from kanban history"}
+
+      (not (<= 1 n (count revs)))
+      {:error (str "No revision " rev "; this card has " (count revs) " (rev 1.." (count revs) ")")}
+
+      :else
+      {:ok (:description (nth revs (dec n)))})))
+
+(defn- fetch-kanban-entry
+  "The kanban entry for `task-id`, or an mcp-error response as {:error resp}."
+  [task-id]
+  (if (or (nil? task-id) (and (string? task-id) (str/blank? task-id)))
+    {:error (mcp-error "requires :task_id (or :id)")}
+    (let [[entry _] (fetch-entry-any-store task-id)]
+      (cond
+        (nil? entry)                      {:error (mcp-error (str "Task not found: " task-id))}
+        (not (kp/kanban-entry? entry))    {:error (mcp-error (str "Entry is not a kanban task: " task-id))}
+        :else                             {:entry entry}))))
+
+(defn- history*
+  [{:keys [task_id id]}]
+  (let [task-id (or task_id id)
+        {:keys [entry error]} (fetch-kanban-entry task-id)]
+    (or error (mcp-json (history-view task-id entry)))))
+
+(defn- restore*
+  "Put revision `rev` back as the description. Goes through the normal edit
+   path, so the description being replaced is itself pushed onto the history
+   and a restore can be undone."
+  [{:keys [task_id id rev] :as params}]
+  (let [task-id (or task_id id)
+        {:keys [entry error]} (fetch-kanban-entry task-id)]
+    (or error
+        (let [{text :ok msg :error} (revision-description entry rev)]
+          (if msg
+            (mcp-error msg)
+            (edit* (-> params
+                       (select-keys [:directory :agent_id])
+                       (assoc :task_id task-id :description text))))))))
 
 ;; ============================================================
 ;; Public Handlers
@@ -450,6 +711,13 @@
 (defn handle-mem-kanban-stats [params]
   (safe-call :kanban/stats-failed #(with-store (stats* params))))
 
+(defn handle-mem-kanban-diff
+  "Read-only verdict diff of two runs: tags_a vs tags_b, every status, keyed
+   by scenario:<x> + persona:<p>, each key classed flipped | same | only-a |
+   only-b | unverdicted (RUN-LEDGER-5)."
+  [params]
+  (safe-call :kanban/diff-failed #(with-store (query/diff* params))))
+
 (defn handle-mem-kanban-get
   "Get a single task/entry by id, unified across the kanban store and the
    default memory store (separate backends). Surfaces full kanban fields +
@@ -457,9 +725,57 @@
   [params]
   (safe-call :kanban/get-failed #(with-store (get* params))))
 
+(defn handle-mem-kanban-history
+  "List a task's earlier descriptions (each replaced by `update description=`),
+   numbered from 1, oldest first, with when and by whom each was replaced."
+  [params]
+  (safe-call :kanban/history-failed #(with-store (history* params))))
+
+(defn handle-mem-kanban-restore
+  "Restore revision `rev` from `kanban history` as the task's description.
+   The replaced text joins the history, so a restore can itself be undone."
+  [params]
+  (safe-call :kanban/restore-failed #(with-store (restore* params))))
+
 (defn handle-mem-kanban-quick
   [{:keys [title directory agent_id]}]
   (handle-mem-kanban-create {:title title :directory directory :agent_id agent_id}))
+
+;; ============================================================
+;; Contracts
+;; ============================================================
+
+;; Permissive in: :description is passed through as given (any value wins
+;; over :content); only a non-blank string :content is read as a body.
+(m/=> create-description [:=> [:cat [:maybe :map]] :any])
+
+;; Every handler is a safe-call boundary: params in, one MCP text response
+;; out (mcp-json payload or mcp-error), never a throw.
+(m/=> handle-mem-kanban-create [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-list-slim [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-move [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-retag [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-delete [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-stats [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-diff [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-get [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-quick [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-history [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-restore [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> history-view [:=> [:cat :any [:maybe :map]] :map])
+
+(m/=> revision-description [:=> [:cat [:maybe :map] :any] [:or [:map [:ok :any]] [:map [:error :string]]]])
 
 (def tools
   "REMOVED: Flat mem-kanban tools no longer exposed. Use consolidated `kanban` tool."

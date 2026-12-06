@@ -3,14 +3,17 @@
 
    Supports n-depth nested handler trees via parse-command + resolve-handler.
    Single-word commands remain backward compatible."
-  (:require [hive-mcp.tools.core :refer [mcp-error]]
+  (:require [hive-mcp.tools.core :as core :refer [mcp-error]]
             [clojure.data.json :as json]
             [clojure.string :as str]
             [taoensso.timbre :as log]
             [hive-mcp.dispatch.handler :as dispatch]
             [hive-mcp.addons.boot-health :as boot-health]
             [hive-mcp.tools.op-outcome :as op-outcome]
-            [hive-mcp.dispatch.verbs :as verbs]))
+            [hive-mcp.dispatch.verbs :as verbs]
+            [malli.core :as m]
+            [hive-mcp.dispatch.lazy :as lazy]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; =============================================================================
 ;; Command Normalization
@@ -67,6 +70,262 @@
     (str "Available commands:\n"
          (str/join "\n" (map #(str "  - " (str/join " " (map name %)))
                              sorted)))))
+
+;; =============================================================================
+;; Documented Help (the ::command-docs port)
+;;
+;; A tree may carry, in its metadata, ::command-docs: a 0-arity fn answering
+;; {"<command>" CommandDoc}. hive-mcp.tools.composite fills it from the SAME
+;; data the advertised schema is built from (a core tool's inputSchema and
+;; each addon contribution's :summary/:description/:params), so help never
+;; keeps a second hand-written copy. A tree without the port answers the
+;; bare `format-help` listing, exactly as before.
+;; =============================================================================
+
+(def ConditionalBound
+  "A bound on :param that holds only while every param of :when has the
+   given value: any JSON-schema bound key (:minimum, :maximum, :maxLength,
+   :maxItems, ...) or :enum, plus an optional :note."
+  [:map
+   [:param :string]
+   [:when [:map-of :string :any]]
+   [:note {:optional true} [:maybe :string]]])
+
+(def CommandDoc
+  "What help knows about one command. :params are JSON-schema properties
+   (name -> spec), :required the param names a call needs, :example a literal
+   call that replaces the synthesized one, :source who answers it (\"core\" or
+   an addon id), :replaces the source it overrides, :leaf? true when
+   `<command> help` is answered here rather than routed to the command (an
+   opaque subdomain answers its own help).
+
+   Constraints one param spec cannot state, as data:
+     :exclusive    groups of params a call must not send together,
+                   e.g. [[\"allowed_domains\" \"blocked_domains\"]]
+     :conditional  bounds that hold only while other params have a value,
+                   e.g. [{:param \"max_results\" :when {\"scrape_results\" true}
+                          :maximum 3}] (any JSON-schema bound key, or :enum)
+     :examples     more than one literal call; wins over :example."
+  [:map
+   [:summary {:optional true} [:maybe :string]]
+   [:params {:optional true} [:maybe :map]]
+   [:required {:optional true} [:maybe [:sequential :any]]]
+   [:example {:optional true} [:maybe :string]]
+   [:examples {:optional true} [:maybe [:sequential :string]]]
+   [:exclusive {:optional true} [:maybe [:sequential [:sequential :string]]]]
+   [:conditional {:optional true} [:maybe [:sequential ConditionalBound]]]
+   [:source {:optional true} :any]
+   [:replaces {:optional true} :any]
+   [:leaf? {:optional true} [:maybe :boolean]]])
+
+(def ^:private full-help-max-commands
+  "Root help prints every param of every command up to this many commands;
+   past it, one line per command and `<command> help` for the params, so a
+   40-verb root does not answer pages."
+  12)
+
+(def ^:private bound-keys
+  [[:minimum "min "] [:maximum "max "] [:minLength "min length "]
+   [:maxLength "max length "] [:minItems "min items "] [:maxItems "max items "]
+   [:pattern "pattern "]])
+
+(defn- prop-get
+  "K of a JSON-schema SPEC whose keys may be keywords or strings."
+  [spec k]
+  (if (contains? spec k) (get spec k) (get spec (name k))))
+
+(defn- type-name [t]
+  (cond (or (string? t) (keyword? t)) (name t)
+        (sequential? t)              (str/join "|" (map name t))
+        :else                        nil))
+
+(defn- type-label
+  "SPEC's JSON-schema type as one short label: `string`, `array of string`,
+   `integer|string` for an anyOf."
+  [spec]
+  (let [any-of (prop-get spec :anyOf)
+        t      (type-name (prop-get spec :type))]
+    (cond
+      (seq any-of)  (str/join "|" (distinct (map type-label any-of)))
+      (= "array" t) (str "array of " (or (some-> (prop-get spec :items) type-label) "any"))
+      t             t
+      :else         "any")))
+
+(defn- has-default? [spec]
+  (or (contains? spec :default) (contains? spec "default")))
+
+(defn- bound-facts
+  "Every bound SPEC declares, each as `<label><value>` with PREFIX before it."
+  [spec prefix]
+  (for [[k label] bound-keys
+        :let [v (prop-get spec k)]
+        :when (some? v)]
+    (str prefix label v)))
+
+(defn- enum-fact [prefix enum]
+  (when (seq enum) [(str prefix "one of " (str/join ", " (map str enum)))]))
+
+(defn- item-facts
+  "The bounds and enum of an array SPEC's :items, as `item max length 253`
+   and `items one of a, b`; nothing when the items declare neither."
+  [spec]
+  (let [items (prop-get spec :items)]
+    (when (map? items)
+      (concat (bound-facts items "item ")
+              (enum-fact "items " (prop-get items :enum))))))
+
+(defn param-line
+  "One help line for param PNAME with JSON-schema SPEC: its type, every bound
+   the spec declares (min/max, lengths, items, pattern), the bounds and enum
+   of its array items, its enum, its default, whether it is REQUIRED?, then
+   its description."
+  [pname spec required?]
+  (let [enum  (prop-get spec :enum)
+        facts (concat [(type-label spec)]
+                      (bound-facts spec "")
+                      (item-facts spec)
+                      (enum-fact "" enum)
+                      (when (has-default? spec) [(str "default " (pr-str (prop-get spec :default)))])
+                      (when required? ["required"]))
+        desc  (some-> (prop-get spec :description) str str/trim not-empty)]
+    (str "      " (name pname) " (" (str/join "; " facts) ")"
+         (when desc (str ": " desc)))))
+
+(defn- placeholder
+  "A value for PNAME in a synthesized example call: its default, its first
+   enum value, else a typed placeholder."
+  [pname spec]
+  (let [t    (type-name (prop-get spec :type))
+        enum (prop-get spec :enum)]
+    (cond
+      (has-default? spec)       (prop-get spec :default)
+      (seq enum)                (first enum)
+      (#{"integer" "number"} t) (or (prop-get spec :minimum) 1)
+      (= "boolean" t)           true
+      (= "array" t)             [(str "<" (name pname) ">")]
+      :else                     (str "<" (name pname) ">"))))
+
+(defn example-call
+  "One example call of CMD on TOOL-NAME: the doc's own :example when it has
+   one, else `<tool> {\"command\": CMD, ...}` carrying the :required params,
+   or the first declared param when none is marked required."
+  [tool-name cmd {:keys [params required example]}]
+  (or (not-empty example)
+      (let [ks   (or (seq (map name required))
+                     (some-> params keys first name vector))
+            spec (fn [k] (or (get params k) (get params (keyword k)) {}))
+            args (reduce (fn [m k] (assoc m k (placeholder k (spec k))))
+                         (array-map "command" cmd)
+                         ks)]
+        (str (or tool-name "<tool>") " " (json/write-str args)))))
+
+(defn- source-label [source]
+  (if (keyword? source) (subs (str source) 1) (str source)))
+
+(defn- command-heading
+  [cmd {:keys [summary source replaces]}]
+  (str "  - " cmd
+       (when-let [s (not-empty summary)] (str ": " s))
+       (when (and (some? source) (not= "core" (source-label source)))
+         (str " [addon " (source-label source)
+              (when replaces (str "; replaces the " (source-label replaces) " " cmd))
+              "]"))))
+
+(defn- when-clause
+  "`scrape_results=true` for a :when map, its params alphabetical."
+  [when-map]
+  (str/join ", " (for [[k v] (sort-by (comp name key) when-map)]
+                   (str (name k) "=" (if (string? v) v (json/write-str v))))))
+
+(defn- conditional-line
+  "One help line for a ConditionalBound: `max_results: max 3 when
+   scrape_results=true`, its note appended."
+  [{:keys [param note] :as bound}]
+  (let [facts (concat (bound-facts bound "") (enum-fact "" (:enum bound)))]
+    (str "      " param ": " (str/join "; " facts)
+         " when " (when-clause (:when bound))
+         (when-let [n (not-empty note)] (str " (" n ")")))))
+
+(defn- constraint-lines
+  "The help lines for DOC's :exclusive groups and :conditional bounds."
+  [{:keys [exclusive conditional]}]
+  (concat
+   (for [group exclusive :when (seq group)]
+     (str "      not together: " (str/join ", " group)))
+   (map conditional-line conditional)))
+
+(defn- example-lines
+  "`e.g.` lines: every one of DOC's :examples, else its one `example-call`."
+  [tool-name cmd {:keys [examples] :as doc}]
+  (for [e (or (seq (remove str/blank? examples)) [(example-call tool-name cmd doc)])]
+    (str "      e.g. " e)))
+
+(defn format-command-help
+  "Help for ONE command CMD of TOOL-NAME from its DOC: the heading, a line per
+   param (`param-line`, required ones first), a line per constraint the
+   params cannot state alone (:exclusive groups, :conditional bounds) and
+   its example calls (:examples, else one `example-call`)."
+  [tool-name cmd {:keys [params required] :as doc}]
+  (let [req   (set (map name required))
+        order (sort-by (fn [[k _]] (if (contains? req (name k)) 0 1)) (seq params))]
+    (str/join "\n"
+              (concat [(command-heading cmd doc)]
+                      (if (seq order)
+                        (for [[k spec] order] (param-line k spec (contains? req (name k))))
+                        ["      (no params)"])
+                      (constraint-lines doc)
+                      (example-lines tool-name cmd doc)))))
+
+(defn format-documented-help
+  "Root help for HANDLERS with per-command DOCS ({\"cmd\" CommandDoc}): every
+   command the tree routes, each with its one-line purpose and, up to
+   `full-help-max-commands` commands, every param and an example call (past
+   that, the param names and a pointer to `<command> help`). A command DOCS
+   says nothing about is listed bare, as `format-help` lists it."
+  [handlers docs tool-name]
+  (let [names (sort (map #(str/join " " (map name %)) (collect-command-paths handlers [])))
+        full? (<= (count names) full-help-max-commands)]
+    (str "Available commands:\n"
+         (str/join "\n"
+                   (for [cmd names
+                         :let [doc (get docs cmd)]]
+                     (cond
+                       (nil? doc) (str "  - " cmd)
+                       full?      (format-command-help tool-name cmd doc)
+                       :else      (str (command-heading cmd doc)
+                                       (when (seq (:params doc))
+                                         (str " (params: "
+                                              (str/join ", " (map name (keys (:params doc))))
+                                              ")"))))))
+         "\n\n"
+         (if full?
+           "One command alone: command=\"<command> help\"."
+           "Params, bounds and an example for one command: command=\"<command> help\"."))))
+
+(defn- command-docs
+  "The {\"cmd\" CommandDoc} map HANDLERS' ::command-docs port answers, or nil
+   when the tree has no port or the port throws."
+  [handlers]
+  (let [port (::command-docs (meta handlers))]
+    (when (ifn? port)
+      (not-empty (swallow/attempt (port))))))
+
+(defn- documented-root-help
+  "Root `help` for HANDLERS: `format-documented-help` when the tree documents
+   its commands, else the bare `format-help` listing."
+  [handlers]
+  (if-let [docs (command-docs handlers)]
+    (format-documented-help handlers docs (::tool-name (meta handlers)))
+    (format-help handlers)))
+
+(defn- leaf-command-help
+  "`format-command-help` for command CMD as a help response when the tree
+   documents CMD as a leaf (:leaf?); nil otherwise, so an opaque subdomain
+   keeps answering its own `<subdomain> help`."
+  [handlers cmd]
+  (when-let [doc (get (command-docs handlers) cmd)]
+    (when (:leaf? doc)
+      {:type "text" :text (format-command-help (::tool-name (meta handlers)) cmd doc)})))
 
 ;; =============================================================================
 ;; Command Parsing
@@ -167,9 +426,11 @@
   "V, a collection of verb names or a 0-arity fn returning one, as a set of
    lower-cased strings; nil when V is absent, empty, or throws."
   [v]
-  (let [v (if (fn? v) (try (v) (catch Throwable _ nil)) v)]
+  (let [v (if (fn? v) (swallow/attempt (v)) v)]
     (when (and (coll? v) (seq v))
       (into #{} (map #(str/lower-case (if (keyword? %) (name %) (str %)))) v))))
+
+(m/=> verb-set [:=> [:cat :any] [:maybe [:set :string]]])
 
 (defn declared-verbs
   "The verbs opaque root K of HANDLERS says it routes, as a set of lower-cased
@@ -188,7 +449,7 @@
     (or (verb-set (::verbs (meta node)))
         (verb-set (::verbs (meta cur)))
         (when (map? cur) (verb-set (::verbs (meta (:_handler cur)))))
-        (when (ifn? oracle) (verb-set (try (oracle k) (catch Throwable _ nil)))))))
+        (when (ifn? oracle) (verb-set (swallow/attempt (oracle k)))))))
 
 (defn- qualification-hints
   "Root keys that can own CMD, offered as `<root> CMD`.
@@ -278,22 +539,72 @@
            (take 3)
            (mapv first)))))
 
+(defn root-route-hint
+  "One line routing CMD to the root tool its first word names, or nil.
+
+   ROOTS is {:names #{tool-name ...} :hidden #{tool-name ...}}: every
+   registered root tool, and the ones the visibility gate hides from
+   tools/list. TOOL-NAME is the tool CMD was sent to (nil when unknown).
+
+   `memory command=\"cloak help\"` reads as a memory verb, but `cloak` is a root
+   of its own; on an install whose [:tool-roots :visible] leaves it out the
+   agent cannot even see it listed, so it loops on `memory cloak ...`. The line
+   names the route, and the config knob when the root is hidden. The tool CMD
+   was sent to is never routed to itself. Pure."
+  [cmd tool-name {:keys [names hidden]}]
+  (let [words (map name (parse-command cmd))
+        head  (some-> (first words) str/lower-case)
+        rest-cmd (str/join " " (rest words))]
+    (when (and head (contains? (set names) head)
+               (not= head (some-> tool-name str/lower-case)))
+      (str "`" head "` is a tool of its own, not "
+           (if tool-name (str "a `" tool-name "` command") "a command of this tool")
+           ": call the `" head "` tool with command=\""
+           (if (str/blank? rest-cmd) "help" rest-cmd) "\""
+           (when (contains? (set hidden) head)
+             (str " (hidden from tools/list on this install; add \"" head
+                  "\" to [:tool-roots :visible] in config.edn to list it)"))
+           "."))))
+
+(defn- root-route-line
+  "`root-route-hint` for CMD from the tree's ::root-oracle port, a 0-arity fn
+   answering {:names #{..} :hidden #{..}}, and its ::tool-name. nil when the
+   tree carries no port, the port throws, or nothing routes. The port is
+   injected (hive-mcp.tools.composite binds it to the live registry), so this
+   namespace never requires the registry."
+  [cmd handlers]
+  (let [{oracle ::root-oracle tool-name ::tool-name} (meta handlers)]
+    (when (and cmd (ifn? oracle))
+      (swallow/attempt (root-route-hint cmd tool-name (oracle))))))
+
 (defn- unknown-command-error
-  "Loud error for a command this tree cannot resolve. Leads with the roots
-   that own the token (`Did you mean: carto multi?`), then the nearest known
-   commands by edit distance, then the valid roots. A root that neither
-   enumerates nor declares the token is never offered."
+  "Loud error for a command this tree cannot resolve. When the first word
+   names a subdomain whose namespace failed to load (it carries
+   hive-mcp.dispatch.lazy/load-error), says that, with the cause, instead of
+   `Unknown command`: listing the subdomain as valid while calling its verb
+   unknown contradicts itself. Otherwise leads with the root tool the first
+   word names when it is not this tool's command at all (`root-route-line`),
+   then the roots that own the token (`Did you mean: carto multi?`), then the
+   nearest known commands by edit distance, then the valid roots. A root that
+   neither enumerates nor declares the token is never offered."
   [command handlers]
   (let [raw       (normalize-command command)
         cmd       (when (and raw (not (str/blank? raw))) (str/trim raw))
-        roots     (when cmd (:roots (qualification-hints cmd handlers)))
-        qualified (map #(str (name %) " " cmd) roots)
-        near      (when cmd (nearest-commands cmd handlers))
-        suggest   (distinct (concat qualified near))]
-    (mcp-error (str "Unknown command: " command "."
-                    (when (seq suggest)
-                      (str " Did you mean: " (str/join ", " suggest) "?"))
-                    " Valid: " (str/join ", " (sort (map name (keys handlers))))))))
+        head      (first (parse-command cmd))
+        load-err  (when head (lazy/load-error (get handlers head)))]
+    (if load-err
+      (mcp-error (str "Subdomain '" (name head) "' failed to load: " load-err
+                      ". Fix the cause; a later call retries the load (no reload needed)."))
+      (let [route     (root-route-line cmd handlers)
+            roots     (when cmd (:roots (qualification-hints cmd handlers)))
+            qualified (map #(str (name %) " " cmd) roots)
+            near      (when cmd (nearest-commands cmd handlers))
+            suggest   (distinct (concat qualified near))]
+        (mcp-error (str (when route (str route " "))
+                        "Unknown command: " command "."
+                        (when (seq suggest)
+                          (str " Did you mean: " (str/join ", " suggest) "?"))
+                        " Valid: " (str/join ", " (sort (map name (keys handlers))))))))))
 
 (defn- subtree-at
   "The node PATH names in HANDLERS, every level resolved through
@@ -313,6 +624,48 @@
     (when (dispatch/handler? own)
       (fn [params]
         (own (assoc params :command (str (str/join " " (map name path)) " help")))))))
+
+(defn- deprecated-leaf?
+  "Is V a deprecated alias: a var whose metadata says :deprecated, or whose
+   docstring starts with DEPRECATED? Such a leaf keeps routing but is left out
+   of a help listing."
+  [v]
+  (let [m (when (var? v) (meta v))]
+    (boolean (or (:deprecated m)
+                 (re-find #"^(?i)\s*deprecated" (str (:doc m)))))))
+
+(defn- subtree-listing-help
+  "The generic `<subdomain> help` answer: the commands the enumerable subtree
+   at PATH routes, spelled with their full path, as a help response; nil when
+   PATH is not a subtree or routes nothing enumerable. The fallback for a
+   subdomain that registers no `help` leaf of its own, so `help` on any
+   subdomain of any consolidated tool answers its verbs rather than Unknown
+   command.
+
+   Deprecated aliases (`deprecated-leaf?`) are not listed. When the subtree
+   has a `:_handler`, a last line says what bare `<subdomain>` runs: the
+   sibling verb that handler is, when it is one."
+  [handlers path]
+  (let [node  (when (seq path) (dispatch/current (subtree-at handlers path)))
+        paths (when (map? node)
+                (remove #(deprecated-leaf? (get-in node %)) (collect-command-paths node [])))
+        sub   (str/join " " (map name path))
+        dflt  (when (map? node) (:_handler node))
+        dverb (when dflt
+                (some (fn [[k v]]
+                        (when (and (not= k :_handler)
+                                   (identical? (dispatch/current v) (dispatch/current dflt)))
+                          k))
+                      (sort-by (comp str key) node)))]
+    (when (seq paths)
+      {:type "text"
+       :text (str "'" sub "' commands:\n"
+                  (str/join "\n" (map #(str "  - " sub " " (str/join " " (map name %)))
+                                      (sort-by #(str/join " " (map name %)) paths)))
+                  (when dflt
+                    (str "\nBare '" sub "' runs "
+                         (if dverb (str "'" sub " " (name dverb) "'") "its default handler")
+                         ".")))})))
 
 (defn- with-subtree-listing
   "ERR with the commands the subtree at PATH routes appended, when PATH names
@@ -334,6 +687,94 @@
   (if (and (map? response) (string? (:text response)))
     (update response :text boot-health/with-notice)
     response))
+
+(defn- tag-tokens
+  "The lower-cased words of the leading `[...]` tag of DESC, or nil when DESC
+   carries no tag."
+  [desc]
+  (when-let [[_ tag] (re-find #"^\s*\[([^\]]*)\]" (str desc))]
+    (set (remove str/blank? (str/split (str/lower-case tag) #"[\s/|,]+")))))
+
+(defn- params-for-verb
+  "{:own {param spec} :shared [param ...]} over the tool PROPS for VERB: :own
+   the params whose leading tag names VERB, :shared the untagged ones."
+  [props verb]
+  (let [verb (str/lower-case (str verb))]
+    (reduce-kv (fn [acc k spec]
+                 (let [tokens (when (map? spec) (tag-tokens (prop-get spec :description)))]
+                   (cond
+                     (nil? tokens)           (update acc :shared conj (name k))
+                     (contains? tokens verb) (assoc-in acc [:own k] spec)
+                     :else                   acc)))
+               {:own {} :shared []}
+               (if (map? props) props {}))))
+
+(defn- doc-summary
+  "The first paragraph of HANDLER's :doc metadata on one line, or nil."
+  [handler]
+  (some-> (:doc (meta handler)) str str/trim not-empty
+          (str/split #"\n\s*\n") first (str/replace #"\s+" " ")))
+
+(defn- command-help-response
+  "Help for the command at PATH, whose handler is HANDLER, without calling it:
+   its CommandDoc from the ::command-docs port when the tree documents it,
+   else its doc and the params of the ::tool-props port tagged with its verb."
+  [handlers path handler]
+  (let [cmd       (str/join " " (map name path))
+        tool-name (::tool-name (meta handlers))
+        doc       (get (command-docs handlers) cmd)]
+    {:type "text"
+     :text (if doc
+             (format-command-help tool-name cmd doc)
+             (let [port  (::tool-props (meta handlers))
+                   props (when (ifn? port) (swallow/attempt (port)))
+                   {:keys [own shared]} (params-for-verb props (name (peek (vec path))))]
+               (str (format-command-help tool-name cmd {:summary (doc-summary handler) :params own})
+                    (when (seq shared)
+                      (str "\n    Shared params: " (str/join ", " (sort shared)))))))}))
+
+(defn- delegates-rest?
+  "Does the handler RESOLUTION reached route the rest of the command itself: a
+   `:_handler` of a subtree that enumerates no verbs, or an opaque root leaf?"
+  [handlers {:keys [handler path-used]}]
+  (let [node (subtree-at handlers path-used)]
+    (boolean
+     (and handler
+          (if (map? node)
+            (empty? (remove #{:_handler :help} (keys node)))
+            (and (= 1 (count path-used))
+                 (contains? (set (delegating-subdomains handlers)) (first path-used))))))))
+
+(defn- trailing-help
+  "The answer to PATH ending in `help` below the root, or nil when the normal
+   dispatch answers it: a `help` leaf of the tree, or a handler that routes the
+   rest of the command itself. A command PATH names answers its help without
+   being called; a PATH whose words before `help` name no command answers an
+   error naming the nearest commands."
+  [handlers path cmd-str {:keys [handler path-used remaining] :as resolution}]
+  (let [prefix     (pop path)
+        prefix-str (str/join " " (map name prefix))
+        leaf-at?   (fn [{:keys [handler path-used remaining]} p]
+                     (and handler (= p path-used) (= [:help] remaining)
+                          (not (map? (subtree-at handlers path-used)))))]
+    (cond
+      (and handler (= :help (peek path-used)) (empty? remaining)) nil
+      (and (= prefix path-used) (map? (subtree-at handlers path-used))) nil
+      (delegates-rest? handlers resolution) nil
+      (leaf-at? resolution prefix) (command-help-response handlers prefix handler)
+      :else
+      (let [whole (auto-qualified-command (str/trim cmd-str) handlers)
+            whole-r (when whole (resolve-handler handlers (parse-command whole)))
+            q     (auto-qualified-command prefix-str handlers)
+            q-path (when q (conj (parse-command q) :help))
+            q-r   (when q (resolve-handler handlers q-path))]
+        (cond
+          (and whole-r (delegates-rest? handlers whole-r)) nil
+          (and q-r (leaf-at? q-r (pop q-path)))
+          (command-help-response handlers (pop q-path) (:handler q-r))
+          :else
+          (with-subtree-listing (unknown-command-error cmd-str handlers)
+            handlers (vec (take (count prefix) path-used))))))))
 
 (defn make-cli-handler
   "Create a CLI-style handler that dispatches on :command param.
@@ -359,8 +800,10 @@
 
    A bare subdomain (`ss`) or `<subdomain> help` its subtree does not route
    itself answers the subtree's own `help` leaf when it registers one
-   (`subdomain-help-handler`); without one the error lists what the subtree
-   routes (`with-subtree-listing`).
+   (`subdomain-help-handler`), else the commands the subtree routes
+   (`subtree-listing-help`). `<subdomain> help` reaches that listing even when
+   the subtree has a `:_handler` default router, as long as the subtree
+   enumerates verbs: the router would only answer Unknown command for `help`.
 
    Optional coerce-schema: map of {field-key [type-spec]} for MCP boundary coercion.
    When provided, string params are coerced to declared types before dispatch.
@@ -397,17 +840,35 @@
 
            ;; Help at root level
            (= [:help] path)
-           (with-degraded-notice {:type "text" :text (format-help handlers)})
+           (with-degraded-notice {:type "text" :text (documented-root-help handlers)})
+
+           ;; `help <command>` on a tree that routes no `help` of its own
+           (and (= 2 (count path)) (= :help (first path)) (not (contains? handlers :help))
+                (leaf-command-help handlers (name (second path))))
+           (leaf-command-help handlers (name (second path)))
+
+           ;; `<command> help` below the root
+           (and (< 1 (count path)) (= :help (peek path))
+                (trailing-help handlers path cmd-str (resolve-handler handlers path)))
+           (with-degraded-notice
+             (trailing-help handlers path cmd-str (resolve-handler handlers path)))
 
            ;; Normal dispatch via n-depth resolve-handler
            :else
            (let [{:keys [handler tree path-used remaining]} (resolve-handler handlers path)
-                 sub-help (when (and (not handler) (seq path-used)
-                                     (or tree (= [:help] remaining)))
-                            (subdomain-help-handler handlers path-used))]
+                 help?    (and (seq path-used) (= [:help] remaining))
+                 sub-help (when (and (seq path-used) (or (and (not handler) tree) help?))
+                            (subdomain-help-handler handlers path-used))
+                 listing  (when (and (not sub-help) (seq path-used)
+                                     (or (and (not handler) tree) help?))
+                            (subtree-listing-help handlers path-used))
+                 cmd-help (when (and help? handler (= 1 (count path-used)))
+                            (leaf-command-help handlers (name (first path-used))))]
              (cond
-               handler  (run handler params)
                sub-help (run sub-help params)
+               listing  (with-degraded-notice listing)
+               cmd-help cmd-help
+               handler  (run handler params)
                :else
                (let [qualified (auto-qualified-command (str/trim cmd-str) handlers)
                      owner     (when qualified
@@ -496,3 +957,55 @@
                  :summary {:total   (count operations)
                            :success (count (filter :success results))
                            :failed  (count (remove :success results))}})}))))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def HandlerTree
+  "A handler tree: a map of command -> handler or subtree, or the VAR holding
+   one (the reload-transparent spelling make-cli-handler prefers)."
+  [:fn {:gen/elements [{} {:status (fn [_] {:type "text" :text "ok"})}
+                       {:a {:_handler (fn [_] {:type "text" :text "a"})}}]
+        :error/message "must be a handler map or a var holding one"}
+   #(or (map? %) (var? %))])
+
+(def Resolution
+  "resolve-handler's verdict: a handler with the path it consumed, the
+   subtree an exhausted path stopped at, or :not-found."
+  [:or
+   [:map [:handler some?] [:path-used vector?] [:remaining vector?]]
+   [:map [:tree :any] [:path-used vector?]]
+   [:map [:error [:= :not-found]] [:path-used vector?] [:remaining vector?]]])
+
+(m/=> format-help [:=> [:cat HandlerTree] :string])
+
+(m/=> parse-command [:=> [:cat [:maybe :string]] [:maybe [:vector :keyword]]])
+
+(m/=> param-line [:=> [:cat [:or :string :keyword] :map :boolean] :string])
+
+(m/=> example-call [:=> [:cat [:maybe :string] :string CommandDoc] :string])
+
+(m/=> format-command-help [:=> [:cat [:maybe :string] :string CommandDoc] :string])
+
+(m/=> format-documented-help
+      [:=> [:cat HandlerTree [:map-of :string CommandDoc] [:maybe :string]] :string])
+
+(m/=> resolve-handler [:=> [:cat HandlerTree [:sequential :any]] Resolution])
+
+(m/=> declared-verbs [:=> [:cat [:maybe :map] :any] [:maybe [:set :string]]])
+
+(def RootNames
+  "What the ::root-oracle port answers: every registered root tool name, and
+   the ones the visibility gate hides from tools/list."
+  [:map [:names [:set :string]] [:hidden [:set :string]]])
+
+(m/=> root-route-hint [:=> [:cat [:maybe :string] [:maybe :string] RootNames]
+                       [:maybe :string]])
+
+(m/=> make-cli-handler [:function
+                        [:=> [:cat HandlerTree] core/ToolHandler]
+                        [:=> [:cat HandlerTree [:maybe :map]] core/ToolHandler]])
+
+;; make-batch-handler reads (keys handlers), so a var is not accepted here.
+(m/=> make-batch-handler [:=> [:cat :map] core/ToolHandler])
