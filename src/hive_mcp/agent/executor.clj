@@ -102,7 +102,7 @@
    CALLER explicitly, else nil (bind nothing).
 
    CALLER is the trusted identity the runner holds for the ling it is running
-   (hive-agent's ToolContext :agent-id), handed over in-process. It is never a
+   (the agent loop's ToolContext :agent-id), handed over in-process. It is never a
    tool argument, so a model-written `agent_id` cannot move it.
 
    An ambient `*request-ctx*` is MERGED UNDER, not replaced: project-id,
@@ -128,7 +128,7 @@
    tool routes as a subcommand is answered with that route.
 
    Identity: when the runner names CALLER — the trusted id of the ling whose
-   loop is calling, taken by hive-agent from its own ToolContext — the handler
+   loop is calling, taken by the agent loop from its own ToolContext — the handler
    runs under a request context naming it as the caller, so a nested
    `agent spawn` is parented to the ling that launched it instead of to
    whatever session happened to be ambient on the thread.

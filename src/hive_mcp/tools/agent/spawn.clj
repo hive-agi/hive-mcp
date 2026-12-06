@@ -685,6 +685,8 @@
 ;; :slave/spawned-by existed.
 (m/=> spawner [:=> [:cat SpawnParams] :string])
 
+(m/=> request-caller [:=> [:cat SpawnParams] [:maybe :string]])
+
 (m/=> sandbox-decision [:=> [:cat :any] [:maybe [:or :boolean [:= :refused]]]])
 
 (m/=> normalize-sandbox [:=> [:cat :any] [:maybe :boolean]])
