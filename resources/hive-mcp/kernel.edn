@@ -21,6 +21,7 @@
   "channel"
   "delivery"
   "nats"
+  "presence"
   "await"
   "messaging"
   "events"
@@ -40,6 +41,7 @@
   "analysis"
   "kernel"
   "hot"
+  "launch"
   "scripts.aot-boot"
   "scheduler.housekeeping"
   "scheduler.gc-gate"
@@ -245,7 +247,6 @@
    hive-mcp.swarm.adapters.messaging
    hive-mcp.swarm.adapters.store-hooks
    hive-mcp.swarm.bootstrap.datahike
-   hive-mcp.swarm.bootstrap.datahike-driver
    hive-mcp.swarm.bootstrap.factory
    hive-mcp.swarm.bootstrap.noop
    hive-mcp.swarm.bootstrap.protocol
@@ -255,9 +256,6 @@
    hive-mcp.swarm.claim.registry
    hive-mcp.swarm.claim.span
    hive-mcp.swarm.coordinator
-   hive-mcp.swarm.datalevin.connection
-   hive-mcp.swarm.datalevin.driver
-   hive-mcp.swarm.datalevin.schema
    hive-mcp.swarm.datascript
    hive-mcp.swarm.datascript.connection
    hive-mcp.swarm.datascript.coordination
@@ -273,12 +271,9 @@
    hive-mcp.swarm.delegate
    hive-mcp.swarm.digest
    hive-mcp.swarm.event-bridge
-   hive-mcp.swarm.ledger.default
    hive-mcp.swarm.lifecycle.boot-reconcile
-   hive-mcp.swarm.lifecycle.sweep
    hive-mcp.swarm.lifecycle.terminal-sweep
    hive-mcp.swarm.logic
-   hive-mcp.swarm.logic.predicates
    hive-mcp.swarm.protocol
    hive-mcp.swarm.registry
    hive-mcp.swarm.sync
@@ -301,12 +296,6 @@
    hive-mcp.tools.swarm.collect
    hive-mcp.tools.swarm.core
    hive-mcp.tools.swarm.dispatch
-   hive-mcp.tools.swarm.jvm
-   hive-mcp.tools.swarm.jvm.classifier
-   hive-mcp.tools.swarm.jvm.memory
-   hive-mcp.tools.swarm.jvm.orphan
-   hive-mcp.tools.swarm.jvm.parser
-   hive-mcp.tools.swarm.jvm.summary
    hive-mcp.tools.swarm.lifecycle
    hive-mcp.tools.swarm.prompt
    hive-mcp.tools.swarm.registry
@@ -343,4 +332,127 @@
   {:from hive-mcp.transport.a2a, :to hive-mcp.swarm.datascript.queries, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}
   {:from hive-mcp.transport.a2a.handlers, :to hive-mcp.agent.ling, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}
   {:from hive-mcp.transport.a2a.handlers, :to hive-mcp.agent.protocol, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}
-  {:from hive-mcp.transport.a2a.handlers, :to hive-mcp.swarm.datascript.queries, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}]}
+  {:from hive-mcp.transport.a2a.handlers, :to hive-mcp.swarm.datascript.queries, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}]
+
+ ;; HAD-0 hive-agent census (hive-mcp.kernel.hive-agent-census-test). Every src form is
+ ;; read with the reader; per-file counts of hive-agent mentions in two tiers
+ ;; (hive-mcp.kernel.census/mention-tier). Baseline taken 2026-12-06 from origin/staging 33e8400c.
+ ;; Waivers ONLY SHRINK: a file not listed may not mention hive-agent, a count may not
+ ;; grow, a count that fell must be lowered here (or the row deleted). Each
+ ;; devinculation step deletes its rows; the last step asserts :hive-agent/waivers is empty.
+ ;; The frozen baseline is test/golden/hive-mcp/kernel/hive-agent-census-baseline.edn.
+ :hive-agent/waivers-since "2026-12-06"
+
+ ;; code tier: hive-agent.* symbols and namespace strings, :hive-agent* keywords, "hive-agent"
+ :hive-agent/waivers
+ {"src/hive_mcp/agent/cider.clj" 2
+  "src/hive_mcp/agent/grant.clj" 4
+  "src/hive_mcp/agent/identity.clj" 4
+  "src/hive_mcp/agent/ling/spawn.clj" 3
+  "src/hive_mcp/agent/transcript_source.clj" 8
+  "src/hive_mcp/agora/consensus.clj" 1
+  "src/hive_mcp/agora/schema.clj" 2
+  "src/hive_mcp/agora/signal.clj" 1
+  "src/hive_mcp/await/ports.clj" 1
+  "src/hive_mcp/await/resumers/hive_agent_run.clj" 3
+  "src/hive_mcp/config/merge.clj" 1
+  "src/hive_mcp/hivemind/conversation.clj" 1
+  "src/hive_mcp/hivemind/event_registry.clj" 2
+  "src/hive_mcp/hivemind/messaging.clj" 1
+  "src/hive_mcp/hivemind/state.clj" 1
+  "src/hive_mcp/hivemind/status.clj" 1
+  "src/hive_mcp/kernel/census.clj" 3
+  "src/hive_mcp/nats/ling_inbox.clj" 1
+  "src/hive_mcp/nats/sense_adapters.clj" 3
+  "src/hive_mcp/scheduler/task_dispatch.clj" 3
+  "src/hive_mcp/swarm/adapters/store_hooks.clj" 2
+  "src/hive_mcp/swarm/bootstrap/datahike.clj" 1
+  "src/hive_mcp/swarm/bootstrap/noop.clj" 1
+  "src/hive_mcp/swarm/claim/graph.clj" 1
+  "src/hive_mcp/swarm/claim/negotiate.clj" 4
+  "src/hive_mcp/swarm/claim/span.clj" 3
+  "src/hive_mcp/swarm/digest.clj" 1
+  "src/hive_mcp/swarm/logic.clj" 1
+  "src/hive_mcp/tools/agent/dag.clj" 1
+  "src/hive_mcp/tools/agent/spawn.clj" 1
+  "src/hive_mcp/tools/consolidated/transcript.clj" 3
+  "src/hive_mcp/tools/events/commands.clj" 6
+  "src/hive_mcp/transport/a2a/handlers.clj" 3
+  "src/hive_mcp/transport/delivery.clj" 3}
+
+ ;; prose tier: docstrings, other strings, (comment ...) forms
+ :hive-agent/prose-waivers
+ {"src/hive_mcp/agent/cider.clj" 8
+  "src/hive_mcp/agent/grant.clj" 5
+  "src/hive_mcp/agent/identity.clj" 2
+  "src/hive_mcp/agent/ling/lifecycle.clj" 1
+  "src/hive_mcp/agent/ling/spawn.clj" 3
+  "src/hive_mcp/agent/ling/strategy.clj" 1
+  "src/hive_mcp/agent/openrouter.clj" 1
+  "src/hive_mcp/agent/provider/model.clj" 3
+  "src/hive_mcp/agent/spawn_mode.clj" 3
+  "src/hive_mcp/agent/spawn_mode_registry.clj" 1
+  "src/hive_mcp/agent/transcript_insight.clj" 3
+  "src/hive_mcp/agent/transcript_source.clj" 12
+  "src/hive_mcp/agora/consensus.clj" 1
+  "src/hive_mcp/agora/schema.clj" 4
+  "src/hive_mcp/agora/signal.clj" 1
+  "src/hive_mcp/await/domain.clj" 2
+  "src/hive_mcp/await/ling_events.clj" 1
+  "src/hive_mcp/await/ports.clj" 1
+  "src/hive_mcp/await/registry.clj" 4
+  "src/hive_mcp/await/resumers/hive_agent_run.clj" 5
+  "src/hive_mcp/await/resumers/session.clj" 1
+  "src/hive_mcp/config/headless_defaults.clj" 1
+  "src/hive_mcp/extensions/soft.clj" 1
+  "src/hive_mcp/hivemind/conversation.clj" 1
+  "src/hive_mcp/hivemind/event_registry.clj" 2
+  "src/hive_mcp/hivemind/messaging.clj" 4
+  "src/hive_mcp/hivemind/state.clj" 3
+  "src/hive_mcp/hivemind/status.clj" 1
+  "src/hive_mcp/nats/inbox_consumer.clj" 2
+  "src/hive_mcp/nats/ling_inbox.clj" 1
+  "src/hive_mcp/nats/sense_adapters.clj" 6
+  "src/hive_mcp/nats/sense_replay.clj" 2
+  "src/hive_mcp/nats/sense_republish.clj" 2
+  "src/hive_mcp/nats/session_mailbox.clj" 1
+  "src/hive_mcp/project/tree.clj" 2
+  "src/hive_mcp/scheduler/dag_waves.clj" 1
+  "src/hive_mcp/scheduler/task_dispatch.clj" 1
+  "src/hive_mcp/server/guards.clj" 1
+  "src/hive_mcp/swarm/adapters/agent_context.clj" 1
+  "src/hive_mcp/swarm/adapters/boot.clj" 1
+  "src/hive_mcp/swarm/adapters/store_hooks.clj" 1
+  "src/hive_mcp/swarm/bootstrap/datahike.clj" 1
+  "src/hive_mcp/swarm/bootstrap/noop.clj" 1
+  "src/hive_mcp/swarm/claim/graph.clj" 1
+  "src/hive_mcp/swarm/claim/negotiate.clj" 6
+  "src/hive_mcp/swarm/claim/registry.clj" 2
+  "src/hive_mcp/swarm/claim/span.clj" 4
+  "src/hive_mcp/swarm/datascript/connection.clj" 1
+  "src/hive_mcp/swarm/datascript/coordination/config.clj" 1
+  "src/hive_mcp/swarm/datascript/coordination/wrap_queue.clj" 1
+  "src/hive_mcp/swarm/datascript/lings.clj" 1
+  "src/hive_mcp/swarm/datascript/queries.clj" 1
+  "src/hive_mcp/swarm/datascript/schema.clj" 1
+  "src/hive_mcp/swarm/delegate.clj" 3
+  "src/hive_mcp/swarm/digest.clj" 1
+  "src/hive_mcp/swarm/logic.clj" 1
+  "src/hive_mcp/swarm/sync.clj" 1
+  "src/hive_mcp/system/sweepers/orphan_channel.clj" 1
+  "src/hive_mcp/tools/agent/dag.clj" 2
+  "src/hive_mcp/tools/agent/spawn.clj" 6
+  "src/hive_mcp/tools/agent/status.clj" 1
+  "src/hive_mcp/tools/consolidated/agent.clj" 7
+  "src/hive_mcp/tools/consolidated/await.clj" 7
+  "src/hive_mcp/tools/consolidated/hivemind.clj" 1
+  "src/hive_mcp/tools/consolidated/kanban.clj" 1
+  "src/hive_mcp/tools/consolidated/swarm.clj" 1
+  "src/hive_mcp/tools/consolidated/transcript.clj" 6
+  "src/hive_mcp/tools/events/commands.clj" 3
+  "src/hive_mcp/tools/events/core.clj" 2
+  "src/hive_mcp/tools/kanban/list/plan.clj" 1
+  "src/hive_mcp/tools/registry.clj" 1
+  "src/hive_mcp/transport/a2a/handlers.clj" 2
+  "src/hive_mcp/transport/delivery.clj" 4
+  "src/hive_mcp/vectordb/facade.clj" 1}}

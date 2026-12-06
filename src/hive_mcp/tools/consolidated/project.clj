@@ -197,12 +197,12 @@
                               "new_project_id" {:type "string"
                                                 :description "[kanban retag] Target project scope (preserves entry id + KG edges)"}
                               "add_tags" {:type "array" :items {:type "string"}
-                                          :description "[kanban retag] Extra tags to add"}
+                                          :description "[kanban retag|update] Extra tags to add. On update they are written in the SAME commit as new_status, so a verdict close is one call: update new_status=done add_tags=[verdict:pass]"}
                               "remove_tags" {:type "array" :items {:type "string"}
-                                             :description "[kanban retag] Tags to remove"}
+                                             :description "[kanban retag|update] Tags to remove (applied after add; on update, in the same commit as new_status)"}
                               "status" {:type "string"
-                                        :enum ["todo" "inprogress" "inreview" "done"]
-                                        :description "[kanban create] Initial status (default: todo) / [kanban list] Filter by status. Aliases inprogress→doing, inreview→review are normalized."}
+                                        :enum ["todo" "inprogress" "inreview" "done" "all"]
+                                        :description "[kanban create] Initial status (default: todo) / [kanban list] Filter by status; status=\"all\" returns EVERY status, done included (with tags, one call is a run's result table). Without status (with hive-knowledge mounted) the default board hides done cards. Aliases inprogress→doing, inreview→review are normalized."}
                               "include_descendants" {:type "boolean"
                                                      :description "[kanban] Include DESCENDANT (child) project tasks (HCR). Default true. Ancestor (parent) tasks are ALWAYS included regardless of this flag ('child sees parent')."}
                               "scope" {:type "string"
@@ -218,6 +218,10 @@
                               "tag_match" {:type "string"
                                            :enum ["any" "all"]
                                            :description "[kanban list] Tag match semantics for `tags` (default 'all')"}
+                              "tags_a" {:type "array" :items {:type "string"}
+                                        :description "[kanban diff] Run A tags, e.g. [\"run:AGT-1125R3\"]; read across every status"}
+                              "tags_b" {:type "array" :items {:type "string"}
+                                        :description "[kanban diff] Run B tags, e.g. [\"run:AGT-1125R4\"]; cards matched on scenario:<x> + persona:<p>"}
                               "priority" {:type "string"
                                           :enum ["high" "medium" "low"]
                                           :description "[kanban list] Filter by exact priority / [kanban create|update] Set the task priority. An update rewrites the `priority-*` tag together with the content field, so `list` and `get` cannot disagree."}
@@ -257,6 +261,9 @@
                               "role" {:type "string" :description "[transcript find] assistant|tool|user"}
                               "tool" {:type "string" :description "[transcript find] Tool name the hit must come from"}
                               "runs" {:type "integer" :description "[transcript find] Newest runs scanned (default 50)"}
+                              "card" {:type "string" :description "[transcript list|find] Kanban card id: select exactly the card's exchanges (agents and runs named by its ling:/chat-run:/agent-session:coordinator: tags and claim, plus chat-point runs spawned on it; coordinator entries clipped to claim.since .. the move to review/done). find's query becomes optional"}
+                              "full" {:type "boolean" :description "[transcript find card|query|tail|since] Return each entry's whole literal content instead of a 120-char preview"}
+                              "max_chars" {:type "integer" :description "[transcript find card|query|tail|since] Return up to N chars of each entry's literal content"}
                               ;; Shared
                               "operations" {:type "array" :items {:type "object"}
                                             :description "Array of operations for batch commands"}

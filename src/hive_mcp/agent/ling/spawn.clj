@@ -23,7 +23,8 @@
             [malli.core :as m]
             [hive-mcp.context.request :as request-ctx]
             [hive-mcp.channel.audience :as audience]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presets.resolve :as preset-resolve]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -193,33 +194,31 @@
      :grant (:grant opts)
      :task (:task opts)}))
 
+(def ^:dynamic *preset-report*
+  "nil, or an atom a caller binds around a spawn to receive that spawn's
+   preset report: `hive-mcp.presets.resolve/spawn-report` (the names that
+   resolved to nothing and the places searched), or nil when every name
+   resolved. The tool boundary binds it to put the report in the spawn
+   answer (hive-mcp.tools.consolidated.agent/handle-gated-spawn).")
+
 (defn- load-presets-content
-  "Load preset content from preset .md files for headless backends.
-   Claude CLI lings load presets from .claude/agents/ automatically;
-   headless backends need explicit injection. The presets ship under
-   resources/presets; `presets.dir` in config or HIVE_MCP_PRESETS_DIR
-   overrides that default.
-   Returns concatenated preset markdown string, or nil."
-  [preset-names]
-  (r/rescue nil
-    (when (seq preset-names)
-      (when-let [get-from-file (requiring-resolve 'hive-mcp.presets.core/get-preset-from-file)]
-        (let [preset-dir (or (r/rescue nil
-                               (when-let [cfg-fn (requiring-resolve 'hive-mcp.config.core/get-service-value)]
-                                 (cfg-fn :presets :dir :env "HIVE_MCP_PRESETS_DIR")))
-                             (str (System/getProperty "user.dir") "/resources/presets"))
-              contents (->> preset-names
-                            (keep (fn [pname]
-                                    (when-let [p (get-from-file preset-dir (name pname))]
-                                      (:content p))))
-                            vec)]
-          (when (seq contents)
-            (let [joined (str/join "\n\n---\n\n" contents)]
-              (log/info "Loaded preset content for headless ling"
-                        {:presets (vec preset-names)
-                         :loaded-count (count contents)
-                         :total-chars (count joined)})
-              joined)))))))
+  "Load preset content for a headless backend. Claude CLI lings load presets
+   from .claude/agents/ themselves; a headless backend needs the text
+   injected. Each name is resolved on its own by
+   hive-mcp.presets.resolve: a `<name>.headless.md` variant first (the
+   configured directory, then the bundled resources/presets), then
+   `<name>.md` (configured, then bundled). A name found nowhere is logged
+   once at warn with the places searched and reported through
+   `*preset-report*`. Returns the joined preset markdown, or nil."
+  ([preset-names] (load-presets-content preset-names nil))
+  ([preset-names ling-id]
+   (r/rescue nil
+     (when (seq preset-names)
+       (let [configured (preset-resolve/configured-dir)
+             {:keys [missing content]} (preset-resolve/load-content preset-names configured ling-id)]
+         (when-let [report *preset-report*]
+           (reset! report (preset-resolve/spawn-report missing configured)))
+         content)))))
 
 (defn- dispatch-after-ready!
   "Wait for terminal readiness, then dispatch task. Runs in a future so
@@ -278,11 +277,11 @@
         task))))
 
 (defn- resolve-headless-inputs
-  [{:keys [mode ctx presets]}]
+  [{:keys [mode ctx presets ling-id]}]
   (let [headless? (contains? (headless-reg/registered-headless) mode)]
     {:headless? headless?
      :preset-content (when (and headless? (seq presets))
-                       (load-presets-content presets))
+                       (load-presets-content presets ling-id))
      :api-key (when headless?
                 (lifecycle/resolve-api-key-for-provider
                  (or (:provider ctx) :openrouter)))}))
@@ -572,6 +571,77 @@
 ;; go straight to spawn!; LING is only read for :cwd, :project-id and :id.
 (m/=> route-spawn-opts [:=> [:cat :map :any] :map])
 
+;;; -----------------------------------------------------------------------------
+;;; Card run stamp: a spawn on a kanban card names its run on the card
+;;; -----------------------------------------------------------------------------
+
+(defn new-chat-run-id
+  "A fresh chat-point run id, the shape the agent addon's chat-point/new-run-id
+   mints (a random UUID string)."
+  []
+  (str (random-uuid)))
+
+(m/=> new-chat-run-id [:=> [:cat] :string])
+
+(defn card-chat-run-id
+  "Pure: the chat-point run id a spawn on a card runs under. The caller's
+   EXISTING id when given; else, when KANBAN-TASK-ID is set and CAPABILITIES
+   (the resolved backend's) include :chat-points, a fresh one from MINT;
+   else nil (no card, or a backend that records no chat points)."
+  [kanban-task-id existing capabilities mint]
+  (cond
+    (not (str/blank? (str existing))) existing
+    (and (not (str/blank? (str kanban-task-id)))
+         (contains? (set capabilities) :chat-points)) (mint)
+    :else nil))
+
+(m/=> card-chat-run-id [:=> [:cat :any :any [:maybe [:set :keyword]] ifn?] :any])
+
+(defn card-stamp-tags
+  "Pure: the tags a successful spawn of LING-ID on a card adds to it:
+   `ling:<agent-id>`, and `chat-run:<uuid>` when the run records chat points.
+   Never `run:<id>`, which names a test run."
+  [ling-id chat-run-id]
+  (cond-> [(str "ling:" ling-id)]
+    (not (str/blank? (str chat-run-id))) (conj (str "chat-run:" chat-run-id))))
+
+(m/=> card-stamp-tags [:=> [:cat :any :any] [:vector :string]])
+
+(def ^:dynamic *card-retag!*
+  "1-arg port: add tags to a kanban card, {:task-id :add-tags} -> a hive-dsl
+   Result. Default: hive-mcp.tools.kanban.events/dispatch-retag!, resolved at
+   call time. Rebound by tests with a recorder."
+  (fn [payload]
+    (if-let [f (soft/resolve-soft 'hive-mcp.tools.kanban.events/dispatch-retag!)]
+      (f payload)
+      (r/err :kanban/unavailable {:message "kanban events not loaded"}))))
+
+(defn- stamp-card!
+  "Add `card-stamp-tags` to the spawn's card. A failed stamp is logged and
+   never fails the spawn. Returns the tags written, or nil."
+  [{:keys [kanban-task-id ctx]} slave-id]
+  (when-not (str/blank? (str kanban-task-id))
+    (let [tags (card-stamp-tags slave-id (:chat-run-id ctx))
+          res  (try (*card-retag!* {:task-id kanban-task-id :add-tags tags})
+                    (catch Throwable t (r/err :kanban/stamp-failed {:message (ex-message t)})))]
+      (if (r/ok? res)
+        (do (log/info "[spawn] card stamped" {:card kanban-task-id :tags tags})
+            tags)
+        (do (log/warn "[spawn] card stamp failed; the spawn stands"
+                      {:card kanban-task-id :tags tags :error (or (:message res) (:error res))})
+            nil)))))
+
+(defn- with-card-run-id
+  "PLAN with a chat-point run id minted into its ctx when the spawn is on a
+   card, the backend records chat points and no id was given (the dag and
+   create-ling! paths reach here without the tool handler's mint)."
+  [{:keys [mode kanban-task-id ctx] :as plan}]
+  (if-let [id (card-chat-run-id kanban-task-id (:chat-run-id ctx)
+                                (headless-reg/headless-capabilities mode)
+                                new-chat-run-id)]
+    (assoc-in plan [:ctx :chat-run-id] id)
+    plan))
+
 (defn- execute-spawn-plan!
   "Execute spawn effects: catchup enrichment, store pre-registration, strategy
    spawn, store reconciliation, budget registration, and readiness-based dispatch.
@@ -583,10 +653,17 @@
 
    The child's spawn credential is minted after registration, from the same
    parent, depth and grant the row records, and before the backend starts
-   the child, so its first tool call can already present it."
+   the child, so its first tool call can already present it.
+
+   A spawn on a kanban card runs under a chat-point run id (minted here when
+   the backend records chat points and none was given) and, once the backend
+   answered, stamps `ling:<id>` and `chat-run:<uuid>` on the card
+   (`stamp-card!`); a failed stamp never fails the spawn. Every path stamps
+   here: the tool handler, dag-waves and any create-ling!."
   [plan opts]
   (start-preflight/ensure-startable! (:mode plan) (:cwd plan))
-  (let [{:keys [strat ctx]} plan
+  (let [plan (with-card-run-id plan)
+        {:keys [strat ctx]} plan
         enriched-task (enrich-task plan)
         headless-inputs (resolve-headless-inputs plan)
         headless? (:headless? headless-inputs)
@@ -613,6 +690,7 @@
       (publish-agent-spawn! plan slave-id headless?)
       (publish-slave-spawned! plan slave-id)
       (register-budget! plan slave-id)
+      (stamp-card! plan slave-id)
       (dispatch-when-ready! plan slave-id enriched-task headless?)
       slave-id)))
 

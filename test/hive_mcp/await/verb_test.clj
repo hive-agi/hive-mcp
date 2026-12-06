@@ -19,6 +19,18 @@
   [_owner]
   (fn [req] (swap! woken conj (get-in req [:awaiter :id])) :resumed))
 
+(def ^:private gate
+  "Released by the test: the :verb-gated stub blocks on it, holding the
+   resume inside the window between the wake starting and :woken."
+  (atom (promise)))
+
+(defmethod ports/open-resumer :verb-gated
+  [_owner]
+  (fn [req]
+    (deref @gate 30000 :gate-timeout)
+    (swap! woken conj (get-in req [:awaiter :id]))
+    :resumed))
+
 (defn- body [resp] (json/read-str (:text resp) :key-fn keyword))
 
 (defn- with-temp-registry [f]
@@ -30,11 +42,16 @@
     (try (with-redefs [await-tool/current-registry (constantly reg)] (f reg))
          (finally (registry/shutdown! reg)))))
 
-(defn- wait-until [ms pred]
-  (let [end (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (let [v (pred)]
-        (if (or v (> (System/currentTimeMillis) end)) v (do (Thread/sleep 10) (recur)))))))
+(defn- drain-resumes!
+  "Block until every resume already queued on `reg`'s resume executor has
+   finished. That executor is single-threaded and FIFO, so a no-op submitted
+   after the wake runs only once resume! (stub call, :woken swap, persist!)
+   has returned. Deterministic: no sleep and no polling. The 30 s bound only
+   turns a hung resume into a failure instead of a hung run."
+  [reg]
+  (.get (.submit ^java.util.concurrent.ExecutorService (:resume-executor reg)
+                 ^Callable (fn [] :drained))
+        30 java.util.concurrent.TimeUnit/SECONDS))
 
 (deftest create-request-parse
   (testing "flat owner params and string keys become the registry request"
@@ -70,7 +87,7 @@
 
 (deftest verbs-create-arm-list-fire-cancel
   (with-temp-registry
-    (fn [_reg]
+    (fn [reg]
       (let [c (await-tool/handle-create {:id "v1" :owner {"kind" "verb-stub"}
                                          :filter {"ci" "green"} :prompt "next"})]
         (is (not (:isError c)))
@@ -89,9 +106,13 @@
           (is (true? (:fired? a)))
           (is (= "armed" (get-in a [:awaiter :status])))
           (is (= "run-v1" (get-in a [:awaiter :owner :run-id]))))
-        (is (wait-until 2000 #(= ["v1"] @woken)))
+        ;; The wake runs on the resume executor (launch-wake!), and the stub
+        ;; is called BEFORE resume! marks the row :woken. Drain the executor,
+        ;; then read: the stub call and the :woken status are both settled.
+        (is (= :drained (drain-resumes! reg)))
+        (is (= ["v1"] @woken))
         (is (= "woken" (:status (get-in (body (await-tool/handle-list {:status "woken"}))
-                                        [:awaiters 0])))))
+                                         [:awaiters 0])))))
       (testing "cancel stops v2 for good"
         (is (= "cancelled" (get-in (body (await-tool/handle-cancel {:id "v2"})) [:awaiter :status])))
         (await-tool/handle-fire {:data {}})
@@ -101,3 +122,26 @@
         (is (:isError (await-tool/handle-arm {:id "nope"})))
         (is (:isError (await-tool/handle-arm {})))
         (is (:isError (await-tool/handle-create {:owner_kind "no-such-kind"})))))))
+
+(deftest arm-answers-before-the-wake-is-woken
+  ;; CI flake 2026-11-25 (verb_test.clj:93): arm! hands the wake to the
+  ;; resume executor and returns, so a list read right after arm can see the
+  ;; row :waking. The gated stub holds the resume open to pin that window,
+  ;; then drain-resumes! closes it with no sleep.
+  (reset! gate (promise))
+  (with-temp-registry
+    (fn [reg]
+      (await-tool/handle-create {:id "g1" :owner_kind "verb-gated" :filter {"ci" "green"}})
+      (await-tool/handle-fire {:id "g1" :data {"ci" "green"}})
+      (try
+        (is (true? (:fired? (body (await-tool/handle-arm {:id "g1" :run_id "run-g1"})))))
+        (testing "while the resume runs the row is :waking, not :woken"
+          (is (= 0 (:count (body (await-tool/handle-list {:status "woken"})))))
+          (is (= "waking" (get-in (body (await-tool/handle-list {:status "waking"}))
+                                  [:awaiters 0 :status]))))
+        (finally (deliver @gate :go)))
+      (testing "after the drain the wake is delivered and recorded :woken"
+        (is (= :drained (drain-resumes! reg)))
+        (is (= ["g1"] @woken))
+        (is (= "woken" (get-in (body (await-tool/handle-list {:status "woken"}))
+                               [:awaiters 0 :status])))))))

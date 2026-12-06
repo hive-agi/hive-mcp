@@ -38,8 +38,15 @@
     ;; 144 = 139 + memory-kanban create* stages (validate-create-params!,
     ;; resolve-create-priority, create-extra-tags, create-card-content,
     ;; create-card-tags)
-    (is (= 144 (count (:universe report))) "every public defn of the batch")
-    (is (= 144 (count (:covered report))))))
+    ;; 145 = 144 + memory-kanban/handle-mem-kanban-diff (kanban diff, #766)
+    ;; 154 = 145 + cli documented help (param-line, example-call,
+    ;; format-command-help, format-documented-help) + composite command docs
+    ;; and fallback (specs->input-schema, command-docs, response-text,
+    ;; response-error?, fallback-answer) (#780)
+    ;; 156 = 154 + memory-kanban compact-view, compact? (RS2-K1 kanban get
+    ;; verbosity=compact)
+    (is (= 156 (count (:universe report))) "every public defn of the batch")
+    (is (= 156 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss

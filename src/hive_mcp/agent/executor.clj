@@ -97,26 +97,74 @@
            (str/join " or " (map #(str % " with command=\"" tool-name " <verb>\"") owners)))
       base)))
 
+(defn- bound-caller-context
+  "The request context a delegated call runs under when the runner names its
+   CALLER explicitly, else nil (bind nothing).
+
+   CALLER is the trusted identity the runner holds for the ling it is running
+   (the agent loop's ToolContext :agent-id), handed over in-process. It is never a
+   tool argument, so a model-written `agent_id` cannot move it.
+
+   An ambient `*request-ctx*` is MERGED UNDER, not replaced: project-id,
+   directory and any verified credential the outer boundary established
+   survive, while the caller identity is the explicit one. That override is the
+   point: ambient context on a pooled thread can belong to a different session
+   entirely (a `future` conveys bindings, so a coordinator's context leaks into
+   work spawned from its request), which is how a nested spawn came to record
+   its grandparent — or nothing — as its parent."
+  [caller]
+  (let [caller (some-> caller str not-empty)]
+    (when caller
+      (merge (ctx/request-ctx)
+             {:agent-id caller
+              :caller-id caller
+              :identity {:caller-id caller
+                         :claimant :server-loop
+                         :verified? true}}))))
+
 (defn execute-tool
   "Execute a tool by name with arguments. A call the caller's grant does not
    permit is refused before the handler runs. An unknown tool that another
-   tool routes as a subcommand is answered with that route."
-  [tool-name arguments]
-  (if-let [tool (registry/get-tool tool-name)]
-    (if-let [no (grant-refusal tool-name arguments)]
-      (do (log/warn "grant: refused a delegated tool call" {:tool tool-name})
-          {:success false :error no})
-      (let [result (r/try-effect* :agent/tool-execution-failed
-                                  (let [handler (:handler tool)]
-                                    (handler arguments)))]
-        (if (r/ok? result)
-          {:success true :result (:ok result)}
-          (do (log/error "Tool execution failed:" tool-name {:error (:message result)})
-              {:success false :error (:message result)}))))
-    {:success false
-     :error (unknown-tool-message
-             tool-name
-             (r/guard Exception [] (*subdomain-owners* (str tool-name))))}))
+   tool routes as a subcommand is answered with that route.
+
+   Identity: when the runner names CALLER — the trusted id of the ling whose
+   loop is calling, taken by the agent loop from its own ToolContext — the handler
+   runs under a request context naming it as the caller, so a nested
+   `agent spawn` is parented to the ling that launched it instead of to
+   whatever session happened to be ambient on the thread.
+
+   
+   Why explicit and not ambient: a `future` conveys thread bindings, so a
+   coordinator request's `*request-ctx*` follows work into the pool. Reading it
+   would attribute a ling's child to the grandparent (observed as
+   `parent coordinator:1904350` on a lead's child) or, where nothing was bound,
+   to nobody (`parent nil`). CALLER cannot be spoofed by a payload: it is never
+   read from ARGUMENTS.
+
+   With no CALLER nothing is bound, so an external client, a test and a REPL
+   call behave exactly as before."
+  ([tool-name arguments] (execute-tool tool-name arguments nil))
+  ([tool-name arguments caller]
+   (if-let [tool (registry/get-tool tool-name)]
+     (if-let [no (grant-refusal tool-name arguments)]
+       (do (log/warn "grant: refused a delegated tool call" {:tool tool-name})
+           {:success false :error no})
+       (let [run (fn []
+                   (let [result (r/try-effect* :agent/tool-execution-failed
+                                               (let [handler (:handler tool)]
+                                                 (handler arguments)))]
+                     (if (r/ok? result)
+                       {:success true :result (:ok result)}
+                       (do (log/error "Tool execution failed:" tool-name {:error (:message result)})
+                           {:success false :error (:message result)}))))
+             ctx-map (bound-caller-context caller)]
+         (if ctx-map
+           (ctx/with-request-context ctx-map (run))
+           (run))))
+     {:success false
+      :error (unknown-tool-message
+              tool-name
+              (r/guard Exception [] (*subdomain-owners* (str tool-name))))})))
 
 (defn format-tool-result
   "Format tool result as assistant message for conversation history."

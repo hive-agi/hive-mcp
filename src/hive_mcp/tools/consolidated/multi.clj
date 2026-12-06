@@ -461,7 +461,7 @@
                      "kg: start_node, node_id, from, to, relation, direction, max_depth, from_node, to_node, confidence; "
                      "session: commit_msg, task_ids, ctx_id, data, ttl_ms, scope; "
                      "magit: target, count, all, set_upstream, remote; "
-                     "transcript: agent_id, n, turn, full (whole entry content), max_chars; command report = a ling's final text in full; list/find/digest filter by agent (prefix or glob), project, parent, since (2h or ISO), limit; find takes query (substring or /re/), role, tool; "
+                     "transcript: agent_id, n, turn, full (whole entry content), max_chars; command report = a ling's final text in full; list/find/digest filter by agent (prefix or glob), project, parent, since (2h or ISO), limit; find takes query (substring or /re/), role, tool; list/find card=<kanban id> select exactly that card's exchanges (query optional, full/max_chars give literal text); "
                      "emacs: code, buffer, file, line, text, level, function_name, variable_name, pattern. DSL aliases: c=content, t=type, #=tags, d=directory, q=query, n=name, id=id, p=prompt, f=files.")
    :inputSchema {:type "object"
                  :properties {"tool"    {:type "string"
@@ -548,10 +548,16 @@
                                           :description "[session/workflow] Kanban task IDs"}
                               "add_tags" {:type "array"
                                           :items {:type "string"}
-                                          :description "[kanban retag] Extra tags to add"}
+                                          :description "[kanban retag|update] Extra tags to add; on update, in the same commit as new_status"}
                               "remove_tags" {:type "array"
                                              :items {:type "string"}
-                                             :description "[kanban retag] Tags to remove"}
+                                             :description "[kanban retag|update] Tags to remove; on update, in the same commit as new_status"}
+                              "tags_a" {:type "array"
+                                        :items {:type "string"}
+                                        :description "[kanban diff] Run A tags, e.g. [\"run:AGT-1125R3\"]; read across every status"}
+                              "tags_b" {:type "array"
+                                        :items {:type "string"}
+                                        :description "[kanban diff] Run B tags, e.g. [\"run:AGT-1125R4\"]; cards matched on scenario:<x> + persona:<p>"}
                               "exclude_tags" {:type "array"
                                               :items {:type "string"}
                                               :description "[memory query/search] Tags to exclude from results"}

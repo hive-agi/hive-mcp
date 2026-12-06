@@ -224,6 +224,10 @@
       (sync/set-hooks-registry! registry)
       ;; Register crystal hooks (includes auto-wrap on session-end)
       (crystal-hooks/register-session-hooks! registry)
+      ;; Session-end releases what session observers hold (the inbox
+      ;; listener bound per coordinator session, hive-mcp.nats.session-mailbox)
+      (hooks/register-hook registry :session-end
+                           (fn [ctx] (crystal-hooks/end-all-sessions! (or (:reason ctx) "session-end"))))
       ;; Register JVM shutdown hook to trigger session-end
       (register-shutdown-hook! shutdown-hook-registered? coordinator-id-atom hooks-registry-atom)
       {:registry registry

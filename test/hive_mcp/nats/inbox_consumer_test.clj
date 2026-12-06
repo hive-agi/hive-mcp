@@ -56,7 +56,23 @@
   (is (= :ack (ic/verdict nil)))
   (is (= :ack (ic/verdict {:x 1})))
   (is (= :nak (ic/verdict :nak)))
-  (is (= :stop (ic/verdict :stop))))
+  (is (= :stop (ic/verdict :stop)))
+  (is (= :hold (ic/verdict :hold))))
+
+(deftest a-held-message-stays-unacked-until-the-handler-acks-it
+  (let [b (broker) kept (atom [])]
+    ((:send! b) 1 {:n 1})
+    ((:send! b) 2 {:n 2})
+    (let [stop! (ic/consume! "coordinator-h" (fn [msg] (swap! kept conj msg) :hold) (opts b))]
+      (is (wait-until #(= 2 (count @kept)) 2000))
+      (is (empty? @(:acked* b)) "held, not acked by the consumer")
+      (is (= 0 @(:naks* b)) "nor given back: the next message is still handed over")
+      (is (= 2 (:held (first (ic/consumers)))))
+      (testing "the handler acks through the handle the message carries"
+        (is (true? ((:ack! (meta (first @kept))))))
+        (is (= [1] @(:acked* b)))
+        (is (= [2] (keys @(:q* b))) "the other one is still the broker's"))
+      (stop!))))
 
 (deftest a-live-run-takes-each-message-in-order-and-it-is-acked
   (let [b (broker) inbox (run-inbox)]

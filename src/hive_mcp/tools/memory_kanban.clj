@@ -19,6 +19,7 @@
             [hive-mcp.project.tree :as tree]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
+            [hive-mcp.tools.kanban.claim :as claim]
             [hive-mcp.tools.kanban.events :as kanban-events]
             [hive-mcp.tools.kanban.predicates :as kp]
             [hive-mcp.tools.kanban.transitions :as kt]
@@ -38,7 +39,8 @@
             [hive-mcp.tools.kanban.update :as kanban-update]
             [hive-mcp.tools.kanban.children :as children]
             [hive-mcp.tools.kanban.create-scope :as create-scope]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presence.hooks :as presence-hooks]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -331,15 +333,17 @@
   [{:keys [task_id new_status status id directory] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
-        result     (kanban-events/dispatch-move!
-                    (merge {:task-id task-id :new-status new-status :directory directory}
-                           (claim-params params)))]
+        result (kanban-events/dispatch-move!
+                (merge {:task-id task-id :new-status new-status :directory directory}
+                       (claim-params params)))]
     (if (r/ok? result)
-      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])]
+      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
+            claim (:claim content)]
+        (when (:owner claim)
+          (presence-hooks/claim-title! (:owner claim) (:title content)))
         (mcp-json (with-open-children (kt/task->slim {:id task-id :content content :tags tags})
                     task-id new-status)))
-      (mcp-error (or (:message result)
-                     (str "Move failed: " (:error result)))))))
+      (mcp-error (or (:message result) (str "Move failed: " (:error result)))))))
 
 (defn- edit*
   "Edit a kanban task's title/description/priority via the event bus, and
@@ -348,26 +352,31 @@
    Like `move*`, the slim view is derived from the committed effect payload
    rather than a read-back, because some vector backends are eventual here.
    A move to done also lists the card's open KG children."
-  [{:keys [task_id id new_status status title description append_description priority directory agent_id] :as params}]
+  [{:keys [task_id id new_status status title description append_description priority directory agent_id
+           add_tags remove_tags] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
-        payload    {:task-id            task-id
-                    :title              title
-                    :description        description
-                    :append-description append_description
-                    :priority           priority
-                    :agent-id           (or agent_id (swallow/attempt (ctx/current-agent-id)))
-                    :directory          directory}
-        result     (if new-status
-                     (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status)
-                                                            (claim-params params)))
-                     (kanban-events/dispatch-edit! payload))]
+        tag-deltas? (or (seq add_tags) (seq remove_tags))
+        payload {:task-id task-id :title title :description description
+                 :append-description append_description :priority priority
+                 ;; passed as given: dispatch coerces a tag string to [tag]
+                 ;; and refuses a bad shape or a reserved tag
+                 :add-tags add_tags :remove-tags remove_tags
+                 :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
+                 :directory directory}
+        result (if new-status
+                 (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status)
+                                                        (claim-params params)))
+                 (kanban-events/dispatch-edit! payload))]
     (if (r/ok? result)
-      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])]
-        (mcp-json (with-open-children (kt/task->slim {:id task-id :content content :tags tags})
+      (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
+            claim (:claim content)]
+        (when (:owner claim)
+          (presence-hooks/claim-title! (:owner claim) (:title content)))
+        (mcp-json (with-open-children (cond-> (kt/task->slim {:id task-id :content content :tags tags})
+                                        tag-deltas? (assoc :tags tags))
                     task-id new-status)))
-      (mcp-error (or (:message result)
-                     (str "Edit failed: " (:error result)))))))
+      (mcp-error (or (:message result) (str "Edit failed: " (:error result)))))))
 
 (defn- update*
   "Route a `kanban update` call to a status move, a content edit, or both.
@@ -375,11 +384,14 @@
    `new_status`/`status` moves; `title`/`description`/`priority` edit. When
    both are given `edit*` sends them as ONE commit, so the returned slim view
    carries both changes or the call fails with nothing applied.
-   `append_description` extends the existing description without replacing it."
-  [{:keys [new_status status title description append_description priority] :as params}]
+   `append_description` extends the existing description without replacing it.
+   `add_tags`/`remove_tags` ride the same commit as the move and the edit, so
+   closing a card with a verdict tag is one call (RUN-LEDGER-3)."
+  [{:keys [new_status status title description append_description priority add_tags remove_tags] :as params}]
   (let [given? (fn [v] (and (string? v) (not (str/blank? v))))
         move?  (some given? [new_status status])
-        edit?  (some given? [title description append_description priority])]
+        edit?  (or (some given? [title description append_description priority])
+                   (seq add_tags) (seq remove_tags))]
     (cond
       edit?  (edit* (cond-> params (not move?) (dissoc :new_status :status)))
       :else  (move* params))))
@@ -498,6 +510,58 @@
             txt (:text res)]
         (when txt (json/read-str txt :key-fn keyword))))))
 
+(def compact-verbosity
+  "The `verbosity` value that asks `kanban get` for one copy of each field."
+  "compact")
+
+(defn compact-view
+  "Pure: kanban `entry` (id `task-id`) as `kanban get verbosity=compact`
+   answers it: one copy of each field. {:id :title :status :priority :tags
+   :description :claim :project} plus :kg_outgoing [{:to :relation}] and
+   :kg_incoming [{:from :relation}] from `kg` (the `kg-summary` map), and
+   :description_revisions when the card keeps earlier descriptions. It keeps
+   the card's :context (a plan step card's step context) when the card has
+   one, and :created (the card's, else the entry's) and :updated (the
+   entry's) when known, as strings. The default `kanban get` shape repeats
+   title, status, priority and description at the top level and inside
+   :content; this drops :content and the store envelope (content-hash,
+   access counts, expiry)."
+  [task-id entry kg]
+  (let [content (kt/entry-content entry)
+        claim   (claim/claim-of content)
+        context (kt/content-val content :context nil)
+        created (or (kt/content-val content :created nil) (:created entry))
+        updated (:updated entry)
+        revs    (count (kt/description-history content))
+        out     (mapv #(select-keys % [:to :relation]) (:kg_outgoing kg))
+        in      (mapv #(select-keys % [:from :relation]) (:kg_incoming kg))]
+    (cond-> {:id          task-id
+             :title       (kt/content-val content :title nil)
+             :status      (kt/content-val content :status nil)
+             :priority    (kt/content-val content :priority nil)
+             :tags        (vec (or (:tags entry) []))
+             :description (kt/content-val content :description nil)}
+      (some? created)                               (assoc :created (str created))
+      (some? updated)                               (assoc :updated (str updated))
+      (some? context)                               (assoc :context context)
+      claim                                         (assoc :claim claim)
+      (kt/extract-project-id-from-tags entry)       (assoc :project (kt/extract-project-id-from-tags entry))
+      (seq out)                                     (assoc :kg_outgoing out)
+      (seq in)                                      (assoc :kg_incoming in)
+      (pos? revs)                                   (assoc :description_revisions revs))))
+
+(m/=> compact-view [:=> [:cat :any [:maybe :map] [:maybe :map]] :map])
+
+(defn compact?
+  "True iff a `kanban get` asks for the compact view (`verbosity` compact,
+   any case, as a string or keyword). Any other value, including one that is
+   neither a string nor a keyword (true, 1), is false: the full shape."
+  [{:keys [verbosity]}]
+  (boolean (and (or (string? verbosity) (keyword? verbosity))
+                (= compact-verbosity (str/lower-case (str/trim (name verbosity)))))))
+
+(m/=> compact? [:=> [:cat [:maybe :map]] :boolean])
+
 (defn- get*
   "Unified get-by-id across the kanban store and the default memory store.
    Accepts :task_id (or :id). Returns the full entry envelope with kanban
@@ -513,7 +577,11 @@
     (if (or (nil? target) (and (string? target) (str/blank? target)))
       (mcp-error "kanban get requires :task_id (or :id)")
       (let [[entry store-label] (fetch-entry-any-store target)]
-        (if entry
+        (cond
+          (and entry (compact? params) (kp/kanban-entry? entry))
+          (mcp-json (compact-view target entry (kg-summary target)))
+
+          entry
           (let [revs (count (kt/description-history (kt/entry-content entry)))]
             (mcp-json (cond-> (-> (fmt/entry->json-alist entry)
                                   (assoc :store store-label
@@ -524,6 +592,8 @@
                                            (str revs " earlier description(s) kept; kanban history task_id="
                                                 target " lists them, kanban restore task_id=" target
                                                 " rev=<n> brings one back.")))))
+
+          :else
           (let [suggestions (search-suggestions (or query target) eff-dir)]
             (mcp-json (cond-> {:error          "Entry not found by id"
                                :id             target
@@ -641,6 +711,13 @@
 (defn handle-mem-kanban-stats [params]
   (safe-call :kanban/stats-failed #(with-store (stats* params))))
 
+(defn handle-mem-kanban-diff
+  "Read-only verdict diff of two runs: tags_a vs tags_b, every status, keyed
+   by scenario:<x> + persona:<p>, each key classed flipped | same | only-a |
+   only-b | unverdicted (RUN-LEDGER-5)."
+  [params]
+  (safe-call :kanban/diff-failed #(with-store (query/diff* params))))
+
 (defn handle-mem-kanban-get
   "Get a single task/entry by id, unified across the kanban store and the
    default memory store (separate backends). Surfaces full kanban fields +
@@ -685,6 +762,8 @@
 (m/=> handle-mem-kanban-delete [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (m/=> handle-mem-kanban-stats [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-diff [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (m/=> handle-mem-kanban-get [:=> [:cat [:maybe :map]] core/McpResponse])
 

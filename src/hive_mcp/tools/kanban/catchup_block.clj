@@ -4,8 +4,12 @@
    catchup block (hive-spi.catchup.registry) under :kanban."
   (:require [clojure.string :as str]
             [hive-dsl.result :refer [ok ok? let-ok try-effect*]]
+            [hive-mcp.context.request :as ctx]
             [hive-mcp.project.scope :as project-scope]
+            [hive-mcp.tools.catchup.block-cache :as bc]
+            [hive-mcp.tools.catchup.caller :as catchup-caller]
             [hive-mcp.tools.catchup.scope-filter :as sf]
+            [hive-mcp.tools.kanban.claim :as claim]
             [hive-mcp.tools.kanban.list.plan :as list-plan]
             [hive-mcp.tools.kanban.list.source :as src]
             [hive-mcp.tools.kanban.transitions :as kt]
@@ -89,29 +93,104 @@
                       (take 10)
                       (mapv (fn [e] {:id (:id e) :title (entry-title e) :tags (:tags e)})))})
 
-(defn gather-kanban-summary
-  "Bucket counts, project count and the ten most recently updated todos of
-   PROJECT-ID's board (see `board-view`), read in one fetch from
-   `mkq/*board-source*` and gated by `gate-board`. Cards carrying a
-   `list-plan/default-hidden-tags` tag are not counted.
+(def held-statuses
+  "Status tags of a card its claim holder is still working: doing and review."
+  ["doing" "review"])
 
-   Returns {:counts {:todo n :inprogress n :inreview n :done n} :projects n
-   :recent-todos [{:id :title :tags} ...] :scope-tag str-or-nil}; the empty
-   summary (with :scope-tag) when the board read fails."
+(def held-cap
+  "Most held cards the block lists for one caller."
+  10)
+
+(defn held-cards
+  "The claimed cards of the gated board ENTRIES that sit in doing or review,
+   as [{:id :title :status :owner}], doing first, then review, each by id.
+   A claim is cleared on a move to todo or done, so these are live claims."
+  [entries]
+  (vec (for [status held-statuses
+             e      (sort-by (comp str :id) entries)
+             :when  (tagged? e status)
+             :let   [owner (:owner (claim/claim-of (kt/entry-content e)))]
+             :when  owner]
+         {:id (:id e) :title (entry-title e) :status status :owner owner})))
+
+(def title-cap
+  "Most title characters a held card carries in the block; a longer title is
+   cut there and ends with an ellipsis. The kanban block is pinned in the
+   catchup inline budget, so ten uncapped titles would shed other blocks."
+  80)
+
+(defn- cap-title
+  "TITLE cut to `title-cap` characters plus an ellipsis when longer; any
+   other value as given."
+  [title]
+  (if (and (string? title) (> (count title) title-cap))
+    (str (subs title 0 title-cap) "…")
+    title))
+
+(defn- caller-keys
+  "The `claim/owner-key`s CALLER names: one id, or a collection of candidate
+   ids (see `caller-candidates`). Blank and nil ids name nothing."
+  [caller]
+  (into #{} (keep claim/owner-key) (if (sequential? caller) caller [caller])))
+
+(defn- caller-candidates
+  "The ids a block CTX caller may hold claims under, most specific first:
+   the session agent id (`ctx/current-session-agent-id`, the id a claim is
+   recorded under and `kanban list claimed_by=me` resolves to), then the raw
+   transport `:caller-id`, then its `<slave-id>` when it reads
+   `<slave-id>:<pid>` (`catchup.caller/caller-id-candidates`). The bare
+   coordinator role is never a candidate: it is shared by every session."
+  [{:keys [session-agent-id caller-id]}]
+  (into [] (comp (remove nil?)
+                 (remove #{ctx/coordinator-role})
+                 (distinct))
+        (cons session-agent-id
+              (when caller-id (catchup-caller/caller-id-candidates caller-id)))))
+
+(defn cards-held-by
+  "The HELD cards (see `held-cards`) whose owner is CALLER, compared through
+   `claim/owner-key`, as [{:id :title :status}], at most `held-cap`, each
+   title capped at `title-cap` characters. CALLER is one id or a collection
+   of candidate ids, any of which matches. [] when CALLER names no id."
+  [held caller]
+  (if-let [me (not-empty (caller-keys caller))]
+    (into [] (comp (filter #(contains? me (claim/owner-key (:owner %))))
+                   (map #(-> (select-keys % [:id :title :status])
+                             (update :title cap-title)))
+                   (take held-cap))
+          held)
+    []))
+
+(defn gather-board
+  "Bucket counts, project count and the ten most recently updated todos of
+   PROJECT-ID's board (see `board-view`), plus :held (`held-cards`), read in
+   one fetch from `mkq/*board-source*` and gated by `gate-board`. Cards
+   carrying a `list-plan/default-hidden-tags` tag are not counted.
+
+   The empty summary (with :scope-tag and :held []) when the board read
+   fails."
   [project-id]
   (let [scope-tag    (when project-id (str "scope:project:" project-id))
-        empty-result (assoc empty-summary :scope-tag scope-tag)
+        empty-result (assoc empty-summary :scope-tag scope-tag :held [])
         {:keys [scope-spec view]} (board-view project-id)
         result (let-ok [board (try-effect* :kanban/board-failed
                                 (src/scoped-board mkq/*board-source* scope-spec
                                                   {:required-tags ["kanban"]
                                                    :window        list-plan/whole-board}))]
-                 (ok (-> (:entries board)
-                         (list-plan/select-tagged ["kanban"])
-                         (list-plan/drop-hidden list-plan/default-hidden-tags)
-                         (->> (gate-board view))
-                         summarize-board)))]
+                 (let [gated (-> (:entries board)
+                                 (list-plan/select-tagged ["kanban"])
+                                 (list-plan/drop-hidden list-plan/default-hidden-tags)
+                                 (->> (gate-board view)))]
+                   (ok (assoc (summarize-board gated) :held (held-cards gated)))))]
     (if (ok? result) (merge empty-result (:ok result)) empty-result)))
+
+(defn gather-kanban-summary
+  "`gather-board` without :held: {:counts {:todo n :inprogress n :inreview n
+   :done n} :projects n :recent-todos [{:id :title :tags} ...] :scope-tag
+   str-or-nil}; the empty summary (with :scope-tag) when the board read
+   fails."
+  [project-id]
+  (dissoc (gather-board project-id) :held))
 
 (def ^:private hint
   "Kanban summary for current project scope. Use mcp__hive__project kanban list status=todo|inprogress for full rows.")
@@ -124,14 +203,48 @@
             (seq recent-todos))
     (assoc summary :hint hint)))
 
+(defn caller-section
+  "The catchup section for the board SUMMARY (`gather-board`, with :held) as
+   CALLER-ID sees it. When the caller holds cards in doing or review they
+   come FIRST, under :my-cards [{:id :title :status}], then the counts and
+   the recent todos as `catchup-section` answers them. The byte backstop
+   (`catchup.format/enforce-block-budget`) trims the LAST vector first, so a
+   tight budget cuts recent todos before the caller's own cards. With held
+   cards the recent todos drop their :tags ({:id :title}), so the pinned
+   block stays small. Without held cards the section is exactly
+   `catchup-section`'s."
+  [summary caller-id]
+  (let [mine (cards-held-by (:held summary) caller-id)
+        base (catchup-section (dissoc summary :held))]
+    (if (seq mine)
+      (-> (into (array-map :my-cards mine)
+                (or base (assoc (dissoc summary :held) :hint hint)))
+          (update :recent-todos #(mapv (fn [t] (dissoc t :tags)) %)))
+      base)))
+
+(def board-policy
+  "Cache policy of the per-project board read the block cuts every caller's
+   view from: the block cache's default numbers, dropped by any kanban write."
+  (assoc bc/default-block-policy :drop-tags #{"kanban"}))
+
+(defn cached-board
+  "`gather-board` for PROJECT-ID through the catchup block cache, keyed by
+   project only: one board scan serves every caller on the project."
+  [project-id]
+  (bc/cached [:kanban-board project-id] board-policy #(gather-board project-id)))
+
 (def block
-  "The catchup block contribution. Reads :project-id from the context.
-   Cached per project: one board scan is the same answer for every agent
-   catching up on one project, and a kanban-tagged write drops the entry."
+  "The catchup block contribution. Reads :project-id, :session-agent-id and
+   :caller-id from the context; the caller's cards are those claimed under
+   any of `caller-candidates`. The board scan is cached per project
+   (`cached-board`); the section, which lists the caller's own doing/review
+   cards first, is cached per project and caller. A kanban-tagged write drops
+   both."
   {:block/id    :kanban
-   :block/fn    (fn [{:keys [project-id]}] (catchup-section (gather-kanban-summary project-id)))
+   :block/fn    (fn [{:keys [project-id] :as ctx}]
+                  (caller-section (cached-board project-id) (caller-candidates ctx)))
    :block/order 40
-   :block/cache {:key-by [:project-id] :drop-tags #{"kanban"}}})
+   :block/cache {:key-by [:project-id :session-agent-id :caller-id] :drop-tags #{"kanban"}}})
 
 (defn register!
   "Install the kanban block in the catchup block registry. Returns it."
@@ -139,6 +252,11 @@
   (blocks/register-block! block))
 
 (m/=> gather-kanban-summary [:=> [:cat [:maybe :string]] ks/Summary])
+(m/=> gather-board [:=> [:cat [:maybe :string]] [:map [:held [:vector ks/HeldCard]]]])
+(m/=> held-cards [:=> [:cat [:maybe [:sequential ks/EntryIn]]] [:vector ks/HeldCard]])
+(m/=> cards-held-by [:=> [:cat [:maybe [:sequential ks/HeldCard]] :any] [:vector ks/MyCard]])
+(m/=> caller-section [:=> [:cat ks/SummaryIn :any] ks/Section])
+(m/=> cached-board [:=> [:cat [:maybe :string]] [:map [:held [:vector ks/HeldCard]]]])
 (m/=> catchup-section [:=> [:cat ks/SummaryIn] ks/Section])
 (m/=> register! [:=> [:cat] ks/CatchupBlock])
 (m/=> board-view [:=> [:cat [:maybe ks/ProjectId]] ks/BoardView])

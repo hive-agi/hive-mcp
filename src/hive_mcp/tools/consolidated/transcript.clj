@@ -22,6 +22,7 @@
   (:require [hive-mcp.agent.transcript-query :as tq]
             [hive-mcp.agent.transcript-insight :as ti]
             [hive-mcp.agent.transcript-source :as src]
+            [hive-mcp.tools.memory-kanban.transcript-card :as tcard]
             [hive-dsl.adt :refer [adt-case]]
             [hive-dsl.result :as r]
             [clojure.string :as str]
@@ -49,8 +50,12 @@
                               (fn [es] (filterv #(> (src/entry-turn %) (:turn query)) es)))
     :query/tail     (r/map-ok (src/read-entries source (:agent-id query))
                               (fn [es] (vec (take-last (:n query) es))))
+    ;; :run-id (optional) selects one run; :known-runs (ctx) are the run ids
+    ;; the chat-point index records for this agent id. See ti/final-report.
     :query/report   (r/map-ok (src/read-entries source (:agent-id query))
-                              #(ti/final-report (:agent-id query) %))
+                              #(ti/final-report (:agent-id query) %
+                                                {:run-id     (:run-id query)
+                                                 :known-runs (:known-runs ctx)}))
     :query/digest   (r/map-ok (src/read-entries source (:agent-id query))
                               #(ti/digest (:agent-id query) %))
     :query/find     (run-find source (:query query) ctx))))
@@ -195,19 +200,25 @@
               "project" "project id (exact)"
               "parent"  "spawning coordinator/ling id (exact)"
               "since"   "30m, 2h, 1d, or an ISO-8601 instant"
-              "limit"   "max rows/hits (default 25)"}
-   :commands [{:command "list"   :params ["agent" "project" "parent" "since" "limit"]
-               :description "Transcripts, newest first: agent project parent turns modified ending run_id (the agent's newest chat-point run, null when none; matched = total before limit)"}
+              "limit"   "max rows/hits (default 25; 100 entries with card)"
+              "card"    (str "kanban card id: list/find select exactly the card's exchanges: the agents and runs its tags name "
+                             "(ling:<agent-id>, chat-run:<uuid>, agent-session:coordinator:<8hex>), its claim owner, and the "
+                             "chat-point runs spawned on it; entries recorded on another card are left out, and a coordinator's "
+                             "entries are clipped to claim.since .. the card's move to review or done")}
+   :commands [{:command "list"   :params ["agent" "project" "parent" "since" "limit" "card"]
+               :description (str "Transcripts, newest first: agent project parent turns modified ending run_id (the agent's newest chat-point run, null when none; matched = total before limit). "
+                                 "With card: the card's agents only, each with its card entries count, turns, ending and the card's run_ids; plus runs and window")}
               {:command "runs"   :params ["agent" "project" "parent" "since" "limit"]
                :description "Chat-point runs, newest first: run_id agent project parent parent_point {run_id seq turn} model created tip {seq turn} ended. agent spawn resume={run_id} continues any of them, dead lings included"}
-              {:command "find"   :params ["query" "role" "tool" "agent" "project" "parent" "since" "limit" "runs"]
-               :description "Cross-run search. query: substring (case-insensitive) or /regex/[i]; role assistant|tool|user; tool: tool name; runs: newest runs scanned (default 50). Hits: agent run turn role tool snippet"}
+              {:command "find"   :params ["query" "role" "tool" "agent" "project" "parent" "since" "limit" "runs" "card" "full" "max_chars"]
+               :description (str "Cross-run search. query: substring (case-insensitive) or /regex/[i]; role assistant|tool|user; tool: tool name; runs: newest runs scanned (default 50). Hits: agent run turn role tool snippet. "
+                                 "With card: query is optional; answers the card's entries in time order (agent role turn at, a preview, or content with full/max_chars, and snippets when a query is given), plus agents, runs, window, skipped (store not opened) and missing (no transcript)")}
               {:command "digest" :params ["agent" "parent" "project" "since" "limit"]
                :description "What a ling did: tools, files written, shell commands by class, commits, test runs, errors, idle gap, final report. With parent or an agent glob: one compact row per ling"}
               {:command "query"  :params (into ["agent_id"] content-params)        :description "Full conversation entries"}
               {:command "tail"   :params (into ["agent_id" "n"] content-params)    :description "Last N entries (default 10)"}
               {:command "since"  :params (into ["agent_id" "turn"] content-params) :description "Entries after turn"}
-              {:command "report" :params ["agent_id"]        :description "A finished ling's final report: last assistant text in full, turns, ending (text|tool-calls|error|unknown), last tool result preview"}
+              {:command "report" :params ["agent_id" "run_id"] :description "A finished ling's final report: last assistant text in full, turns, ending (text|tool-calls|error|unknown), last tool result preview. run_id selects one run of a reused agent id; without it, entries spanning several runs answer status transcript/ambiguous-runs with run_ids"}
               {:command "stats"  :params ["agent_id"]        :description "Turn count, cost, role breakdown"}
               {:command "replay" :params ["agent_id"]        :description "Formatted markdown conversation"}]})
 
@@ -250,12 +261,14 @@
                 (ti/select-listing rows opts)))))
 
 (defn- run-summary
-  "{:turns :ending} of one run, read through `source`; {} when unreadable."
+  "{:turns :ending} of one run, read through `source`; {:status kw} when
+   its store was deliberately not opened (busy/unknown); {} when unreadable."
   [source agent-id]
   (let [res (src/read-entries source agent-id)]
-    (if (r/ok? res)
-      {:turns (ti/max-turn (:ok res)) :ending (ti/ending (:ok res))}
-      {})))
+    (cond
+      (r/ok? res)        {:turns (ti/max-turn (:ok res)) :ending (ti/ending (:ok res))}
+      (src/unopened? res) {:status (:error res)}
+      :else              {})))
 
 (defn- latest-runs
   "{agent-id run-id}: each agent's newest chat-point run, read through
@@ -269,18 +282,31 @@
            (sort-by #(or (:created %) 0))
            (reduce #(assoc %1 (:agent-id %2) (:run-id %2)) {})))))
 
+(defn- known-runs-of
+  "Run ids the chat-point index records for `agent-id`, read through `runs`;
+   [] when the index is unreadable, so `report` never fails on it (it then
+   relies on the run ids the entries themselves carry)."
+  [runs agent-id]
+  (let [res ((:list-runs runs))]
+    (if-not (r/ok? res)
+      (do (log/warn "[transcript] chat-point runs unreadable:" (err-message res)) [])
+      (into [] (comp (filter #(= agent-id (:agent-id %))) (keep :run-id) (map str))
+            (:ok res)))))
+
 (defn- list-row
-  "Wire projection of one listing row: strings and numbers only. `latest`
-   is {agent-id run-id}."
-  [source parents latest row]
-  (let [{:keys [turns ending]} (run-summary source (:agent-id row))]
-    {:agent    (:agent-id row)
-     :project  (:project-id row)
-     :parent   (or (:parent row) (src/parent-of parents (:agent-id row)))
-     :turns    turns
-     :modified (ti/iso (:modified row))
-     :ending   ending
-     :run_id   (get latest (:agent-id row))}))
+  "Wire projection of one listing row: strings and numbers only, plus a
+   keyword :status when the run's store was not opened. `latest` is
+   {agent-id run-id}; `summary` is (fn [agent-id]) -> run-summary."
+  [summary parents latest row]
+  (let [{:keys [turns ending status]} (summary (:agent-id row))]
+    (cond-> {:agent    (:agent-id row)
+             :project  (:project-id row)
+             :parent   (or (:parent row) (src/parent-of parents (:agent-id row)))
+             :turns    turns
+             :modified (ti/iso (:modified row))
+             :ending   ending
+             :run_id   (get latest (:agent-id row))}
+      status (assoc :status (subs (str status) 1)))))
 
 (defn- list-response [source parents runs params now-ms]
   (with-filters params now-ms
@@ -292,8 +318,10 @@
               (tcore/mcp-error (err-message res))
               (let [matched (:ok res)
                     page    (take limit matched)
-                    latest  (if (seq page) (latest-runs runs) {})]
-                (tcore/mcp-json {:transcripts (mapv #(list-row source parents latest %) page)
+                    latest  (if (seq page) (latest-runs runs) {})
+                    ;; one read per agent per call: a store is never opened twice
+                    summary (memoize #(run-summary source %))]
+                (tcore/mcp-json {:transcripts (mapv #(list-row summary parents latest %) page)
                                  :count       (count page)
                                  :matched     (count matched)})))))))))
 
@@ -338,27 +366,41 @@
 ;; find: cross-run full-text search
 ;; =============================================================================
 
+(defn- skipped-row
+  "Wire row of a run whose store was not opened: agent, project, the
+   keyword status and the run id (from `latest`, {agent-id run-id})."
+  [latest row res]
+  {:agent  (:agent-id row)
+   :project (:project-id row)
+   :status (subs (str (:error res)) 1)
+   :run_id (get latest (:agent-id row))})
+
 (defn- run-find
-  "Result<{:hits :runs-scanned}>: `needle-text` searched across the runs of
-   `(:selection ctx)`, newest first, stopping at `(:limit ctx)` hits."
-  [source needle-text {:keys [selection limit role tool]}]
+  "Result<{:hits :runs-scanned :skipped}>: `needle-text` searched across the
+   runs of `(:selection ctx)`, newest first, stopping at `(:limit ctx)` hits.
+   A run whose store was not opened (busy/unknown) is listed under :skipped."
+  [source needle-text {:keys [selection limit role tool latest-fn]}]
   (let [needle (ti/compile-needle needle-text)]
     (if (:error needle)
       (r/err :transcript/bad-query {:message (:error needle)})
-      (let [[hits scanned]
-            (reduce (fn [[hits n] row]
+      (let [[hits scanned skipped]
+            (reduce (fn [[hits n skipped] row]
                       (if (>= (count hits) limit)
-                        (reduced [hits n])
-                        (let [res (src/read-entries source (:agent-id row))
-                              es  (if (r/ok? res) (:ok res) [])
-                              found (ti/find-hits {:agent (:agent-id row) :run (:project-id row)}
-                                                  es needle {:role role :tool tool})]
-                          [(into hits (take (- limit (count hits))) found) (inc n)])))
-                    [[] 0]
-                    selection)]
-        (r/ok {:hits hits :count (count hits) :runs-scanned scanned})))))
+                        (reduced [hits n skipped])
+                        (let [res (src/read-entries source (:agent-id row))]
+                          (if (src/unopened? res)
+                            [hits (inc n) (conj skipped [row res])]
+                            (let [es    (if (r/ok? res) (:ok res) [])
+                                  found (ti/find-hits {:agent (:agent-id row) :run (:project-id row)}
+                                                      es needle {:role role :tool tool})]
+                              [(into hits (take (- limit (count hits))) found) (inc n) skipped])))))
+                    [[] 0 []]
+                    selection)
+            latest (if (and (seq skipped) latest-fn) (latest-fn) {})]
+        (r/ok (cond-> {:hits hits :count (count hits) :runs-scanned scanned}
+                (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped))))))))
 
-(defn- find-response [source parents params now-ms]
+(defn- find-response [source parents runs-port params now-ms]
   (with-filters params now-ms
     (fn [opts]
       (with-limit (:limit params) :limit default-list-limit
@@ -371,9 +413,138 @@
                   (run-query source
                              (tq/transcript-query :query/find {:query (str (:query params))})
                              {:selection (:ok sel) :limit limit
+                              :latest-fn #(latest-runs runs-port)
                               :role (some-> (:role params) str str/trim not-empty)
                               :tool (some-> (:tool params) str str/trim not-empty)}
                              tcore/mcp-json))))))))))
+
+;; =============================================================================
+;; card: the exchanges of one kanban card (list|find card=<id>)
+;; =============================================================================
+
+(def ^:private default-card-limit 100)
+
+(defn- card-param
+  "The card id a list/find call names, or nil."
+  [params]
+  (some-> (or (:card params) (:card_id params) (:card-id params)) str str/trim not-empty))
+
+(defn- listed-runs
+  "Every run `runs` lists, or [] (logged) when the chat-point store is
+   unreadable: a card still selects by its tags without them."
+  [runs]
+  (let [res ((:list-runs runs))]
+    (if (r/ok? res)
+      (vec (:ok res))
+      (do (log/warn "[transcript] chat-point runs unreadable:" (err-message res)) []))))
+
+(defn- read-card
+  "Result<{:selection :reads}>: the card's selection (tcard/card-selection
+   over the card read through `cards` and the runs `runs` lists) and
+   [[agent-id read-result] ...], one read per selected agent."
+  [source cards runs card-id]
+  (let [facts (cards card-id)]
+    (if-not (r/ok? facts)
+      facts
+      (let [sel (tcard/card-selection (:ok facts) (listed-runs runs))]
+        (r/ok {:selection sel
+               :reads     (mapv (fn [aid] [aid (src/read-entries source aid)]) (:agents sel))})))))
+
+(defn- runs-of
+  "The selected run ids of `agent-id`."
+  [selection agent-id]
+  (vec (keep #(when (= agent-id (:agent-id %)) (:run-id %)) (:runs selection))))
+
+(defn- err-status
+  "Wire status of an err read: its error keyword without the colon."
+  [res]
+  (subs (str (:error res)) 1))
+
+(defn- card-header
+  "The wire fields every card answer carries: card, runs and window."
+  [{:keys [card runs window]}]
+  {:card   card
+   :runs   (mapv (fn [{:keys [run-id agent-id via]}]
+                   {:run_id run-id :agent agent-id :via (mapv name via)})
+                 runs)
+   :window {:from (ti/iso (:from window)) :to (ti/iso (:to window))}})
+
+(defn- card-list-response
+  "`list card=<id>`: one row per selected agent with its card entry count,
+   turns, ending and run ids; an agent whose store was not opened or that
+   has no transcript keeps its row with a :status."
+  [source cards runs card-id]
+  (let [res (read-card source cards runs card-id)]
+    (if-not (r/ok? res)
+      (tcore/mcp-error (err-message res))
+      (let [{:keys [selection reads]} (:ok res)
+            rows (mapv (fn [[aid read]]
+                         (if (r/ok? read)
+                           (let [es (tcard/card-entries selection aid (:ok read))]
+                             {:agent aid :run_ids (runs-of selection aid)
+                              :entries (count es) :turns (ti/max-turn es) :ending (ti/ending es)})
+                           {:agent aid :run_ids (runs-of selection aid) :status (err-status read)}))
+                       reads)]
+        (tcore/mcp-json (assoc (card-header selection)
+                               :transcripts rows
+                               :count (count rows)))))))
+
+(defn- card-entry-hits
+  "Snippets of `needle` in entry `e` of agent `aid` (role/tool filtered), or,
+   with no needle, [] when the entry passes the role/tool filters. nil when
+   the entry is not selected."
+  [needle role tool aid e]
+  (if needle
+    (not-empty (vec (ti/find-hits {:agent aid :run nil} [e] needle {:role role :tool tool})))
+    (when (and (or (nil? role) (= role (ti/entry-role e)))
+               (or (nil? tool) (some #{tool} (ti/entry-tool-names e))))
+      [])))
+
+(defn- card-find-response
+  "`find card=<id>`: the card's entries across its agents in time order
+   (entries without a timestamp last), `query` optional. Each entry: agent,
+   role, turn, at, a preview or literal content (`mode`), and the snippets
+   of `query` when one is given. Agents whose store was not opened are
+   under :skipped; agents with no transcript under :missing."
+  [source cards runs params card-id mode limit]
+  (let [q      (some-> (:query params) str str/trim not-empty)
+        needle (when q (ti/compile-needle q))]
+    (if (:error needle)
+      (tcore/mcp-error (:error needle))
+      (let [res (read-card source cards runs card-id)]
+        (if-not (r/ok? res)
+          (tcore/mcp-error (err-message res))
+          (let [{:keys [selection reads]} (:ok res)
+                role  (some-> (:role params) str str/trim not-empty)
+                tool  (some-> (:tool params) str str/trim not-empty)
+                found (for [[aid read] reads
+                            :when (r/ok? read)
+                            e     (tcard/card-entries selection aid (:ok read))
+                            :let  [hits (card-entry-hits needle role tool aid e)]
+                            :when hits]
+                        {:aid aid :e e :hits hits})
+                found (sort-by (fn [{:keys [aid e]}]
+                                 [(or (ti/entry-timestamp e) Long/MAX_VALUE) aid (or (ti/entry-turn e) 0)])
+                               found)
+                page  (mapv (fn [{:keys [aid e hits]}]
+                              (cond-> (assoc (format-entry-compact e mode) :agent aid)
+                                (ti/entry-timestamp e) (assoc :at (ti/iso (ti/entry-timestamp e)))
+                                (seq hits)             (assoc :snippets (mapv :snippet hits))))
+                            (take limit found))
+                bad   (remove (fn [[_ read]] (r/ok? read)) reads)]
+            (tcore/mcp-json
+             (cond-> (assoc (card-header selection)
+                            :agents  (:agents selection)
+                            :entries page
+                            :count   (count page)
+                            :matched (count found))
+               q (assoc :query q)
+               (some (fn [[_ read]] (src/unopened? read)) bad)
+               (assoc :skipped (vec (for [[aid read] bad :when (src/unopened? read)]
+                                      {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))
+               (some (fn [[_ read]] (not (src/unopened? read))) bad)
+               (assoc :missing (vec (for [[aid read] bad :when (not (src/unopened? read))]
+                                      {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))))))))))
 
 ;; =============================================================================
 ;; digest: what a ling did
@@ -397,7 +568,7 @@
   (or (not (str/blank? (str parent)))
       (boolean (re-find #"[*?]" (str (or agent id))))))
 
-(defn- digest-response [source parents params now-ms]
+(defn- digest-response [source parents runs params now-ms]
   (if-not (multi-digest? params)
     (with-agent-id (or (:agent params) (:agent_id params) (:id params))
       (fn [aid]
@@ -410,19 +581,34 @@
             (let [sel (select-runs source parents (assoc opts :limit limit))]
               (if-not (r/ok? sel)
                 (tcore/mcp-error (err-message sel))
-                (let [rows (keep (fn [row]
-                                   (let [res (execute-query source
-                                                            (tq/transcript-query :query/digest
-                                                                                 {:agent-id (:agent-id row)}))]
-                                     (when (r/ok? res)
-                                       (assoc (ti/digest-row (:ok res)) :project (:project-id row)))))
-                                 (:ok sel))]
-                  (tcore/mcp-json {:lings (vec rows) :count (count rows)}))))))))))
+                ;; A run whose store was not opened is listed under :skipped
+                ;; with its reason; it never fails the whole digest.
+                (let [results (mapv (fn [row]
+                                      [row (execute-query source
+                                                          (tq/transcript-query :query/digest
+                                                                               {:agent-id (:agent-id row)}))])
+                                    (:ok sel))
+                      rows    (vec (keep (fn [[row res]]
+                                           (when (r/ok? res)
+                                             (assoc (ti/digest-row (:ok res)) :project (:project-id row))))
+                                         results))
+                      skipped (filterv (fn [[_ res]] (src/unopened? res)) results)
+                      latest  (if (seq skipped) (latest-runs runs) {})]
+                  (tcore/mcp-json (cond-> {:lings rows :count (count rows)}
+                                    (seq skipped)
+                                    (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res))
+                                                          skipped)))))))))))))
 
-(defn- dispatch [{:keys [source parents runs now-ms]}
+(defn- dispatch [{:keys [source parents runs cards now-ms]}
                  {:keys [command agent-id agent_id id n turn full max_chars max-chars] :as params}]
   (let [agent-id  (or agent-id agent_id id)
         max-chars (or max_chars max-chars)
+        card      (card-param params)
+        by-card   (fn [f]
+                    (with-content-mode full max-chars
+                      (fn [mode]
+                        (with-limit (:limit params) :limit default-card-limit
+                          (fn [limit] (f mode limit))))))
         by-agent  (fn [render]
                     (with-agent-id agent-id
                       (fn [aid]
@@ -433,18 +619,28 @@
                       (fn [mode] (f #(entries-response %1 %2 mode)))))]
     (case command
       "help"   (tcore/mcp-json help-response)
-      "list"   (list-response source parents runs params (now-ms))
+      "list"   (if card
+                 (card-list-response source cards runs card)
+                 (list-response source parents runs params (now-ms)))
       "runs"   (runs-response runs parents params (now-ms))
-      ("find" "search") (find-response source parents params (now-ms))
-      "digest" (digest-response source parents params (now-ms))
+      ("find" "search") (if card
+                          (by-card #(card-find-response source cards runs params card %1 %2))
+                          (find-response source parents runs params (now-ms)))
+      "digest" (digest-response source parents runs params (now-ms))
       "query"  (listing by-agent)
       "stats"  (by-agent #(tcore/mcp-json (compute-stats %2 %1)))
       "replay" (by-agent #(tcore/mcp-json {:markdown (format-replay %2 %1) :agent-id %1}))
       ("report" "final")
       (with-agent-id agent-id
         (fn [aid]
-          (run-query source (tq/transcript-query :query/report {:agent-id aid})
-                     tcore/mcp-json)))
+          (let [run-id (some-> (or (:run_id params) (:run-id params)) str str/trim not-empty)]
+            (run-query source
+                       (tq/transcript-query :query/report
+                                            (cond-> {:agent-id aid} run-id (assoc :run-id run-id)))
+                       {:known-runs (known-runs-of runs aid)}
+                       ;; the keyword status keeps its namespace on the wire,
+                       ;; as list-row does: "transcript/ambiguous-runs"
+                       #(tcore/mcp-json (cond-> % (:status %) (update :status (fn [s] (subs (str s) 1)))))))))
       "tail"   (listing
                 (fn [render]
                   (with-agent-id agent-id
@@ -466,16 +662,37 @@
 (defn- soft-resolve [sym]
   (swallow/attempt (requiring-resolve sym)))
 
+(defn run-row
+  "A chat-point Run as the `:runs` port lists it: `summary` (the run's
+   run summary from the agent addon) plus the card keys of its :run/meta,
+   :kanban-task-id and :parent-id, when the run carries them (runs spawned
+   on a card; older runs carry neither)."
+  [summary run]
+  (let [meta (:run/meta run)]
+    (cond-> summary
+      (and (map? meta) (some? (:kanban-task-id meta))) (assoc :kanban-task-id (:kanban-task-id meta))
+      (and (map? meta) (some? (:parent-id meta)))      (assoc :parent-id (:parent-id meta)))))
+
+(m/=> run-row [:=> [:cat [:map-of :any :any] [:maybe [:map-of :any :any]]] [:map-of :any :any]])
+
 (defn hive-agent-runs
   "The `:runs` port over hive-agent's configured chat-point store
-   (hive-agent.loop.chat-point run-summaries / tip-summary); an empty port
+   (hive-agent.loop.chat-point list-runs + run-summary, newest first, each
+   row carrying its card keys through `run-row`; tip-summary); an empty port
    when hive-agent is not on the classpath."
   []
   (let [store     (soft-resolve 'hive-agent.config/resolve-chat-point-store)
-        summaries (soft-resolve 'hive-agent.loop.chat-point/run-summaries)
-        tip       (soft-resolve 'hive-agent.loop.chat-point/tip-summary)]
-    (if (and store summaries tip)
-      {:list-runs (fn [] (r/try-effect (summaries (store))))
+        list-all  (soft-resolve 'hive-agent.loop.chat-point/list-runs)
+        tip       (soft-resolve 'hive-agent.loop.chat-point/tip-summary)
+        ;; run-summary sits in the same chat-point namespace as tip-summary:
+        ;; resolve it there.
+        summary   (when (var? tip) (ns-resolve (.ns ^clojure.lang.Var tip) 'run-summary))]
+    (if (and store list-all summary tip)
+      {:list-runs (fn [] (r/try-effect
+                          (->> (list-all (store))
+                               (map #(run-row (summary %) %))
+                               (sort-by #(or (:created %) 0) >)
+                               vec)))
        :run-tip   (fn [run-id] (r/try-effect (tip (store) run-id)))}
       {:list-runs (constantly (r/ok []))
        :run-tip   (constantly (r/ok nil))})))
@@ -498,10 +715,13 @@
                      {:source TranscriptSource :parents ParentIndex
                       :runs {:list-runs (fn [] Result<[run-summary]>)
                              :run-tip   (fn [run-id] Result<{:seq :turn :ended?}|nil>)}
+                      :cards (fn [card-id] Result<CardFacts>)
                       :now-ms (fn [] epoch-ms)}; absent ports take defaults.
                      A run-summary is {:run-id :agent-id :project-id :model
                      :created :parent-point}, as hive-agent.loop.chat-point
-                     run-summaries returns it.
+                     run-summary returns it, plus :kanban-task-id and
+                     :parent-id when the run was spawned on a card.
+                     CardFacts: hive-mcp.tools.memory-kanban.transcript-card/CardFacts.
 
    Commands:
      help                     This command list
@@ -515,6 +735,10 @@
                               created tip ended
      find   {:query :role :tool :agent :project :parent :since :limit :runs}
                               Cross-run search; query is a substring or /re/
+     list|find {:card ...}    Exactly the card's exchanges (its agents and
+                              runs, coordinator entries clipped to the card's
+                              window); find's query becomes optional and
+                              takes :full / :max_chars (default limit 100)
      digest {:agent | :parent | agent glob}
                               What a ling did; one compact row per ling when
                               many are selected
@@ -532,6 +756,7 @@
    (try
      (dispatch (merge {:parents (src/default-parent-index)
                        :runs    (hive-agent-runs)
+                       :cards   (tcard/default-card-port)
                        :now-ms  #(System/currentTimeMillis)}
                       (if (satisfies? src/TranscriptSource ports) {:source ports} ports))
                params)
