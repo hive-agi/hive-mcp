@@ -19,6 +19,7 @@
             [hive-mcp.project.tree :as tree]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
+            [hive-mcp.tools.kanban.claim :as claim]
             [hive-mcp.tools.kanban.events :as kanban-events]
             [hive-mcp.tools.kanban.predicates :as kp]
             [hive-mcp.tools.kanban.transitions :as kt]
@@ -509,6 +510,58 @@
             txt (:text res)]
         (when txt (json/read-str txt :key-fn keyword))))))
 
+(def compact-verbosity
+  "The `verbosity` value that asks `kanban get` for one copy of each field."
+  "compact")
+
+(defn compact-view
+  "Pure: kanban `entry` (id `task-id`) as `kanban get verbosity=compact`
+   answers it: one copy of each field. {:id :title :status :priority :tags
+   :description :claim :project} plus :kg_outgoing [{:to :relation}] and
+   :kg_incoming [{:from :relation}] from `kg` (the `kg-summary` map), and
+   :description_revisions when the card keeps earlier descriptions. It keeps
+   the card's :context (a plan step card's step context) when the card has
+   one, and :created (the card's, else the entry's) and :updated (the
+   entry's) when known, as strings. The default `kanban get` shape repeats
+   title, status, priority and description at the top level and inside
+   :content; this drops :content and the store envelope (content-hash,
+   access counts, expiry)."
+  [task-id entry kg]
+  (let [content (kt/entry-content entry)
+        claim   (claim/claim-of content)
+        context (kt/content-val content :context nil)
+        created (or (kt/content-val content :created nil) (:created entry))
+        updated (:updated entry)
+        revs    (count (kt/description-history content))
+        out     (mapv #(select-keys % [:to :relation]) (:kg_outgoing kg))
+        in      (mapv #(select-keys % [:from :relation]) (:kg_incoming kg))]
+    (cond-> {:id          task-id
+             :title       (kt/content-val content :title nil)
+             :status      (kt/content-val content :status nil)
+             :priority    (kt/content-val content :priority nil)
+             :tags        (vec (or (:tags entry) []))
+             :description (kt/content-val content :description nil)}
+      (some? created)                               (assoc :created (str created))
+      (some? updated)                               (assoc :updated (str updated))
+      (some? context)                               (assoc :context context)
+      claim                                         (assoc :claim claim)
+      (kt/extract-project-id-from-tags entry)       (assoc :project (kt/extract-project-id-from-tags entry))
+      (seq out)                                     (assoc :kg_outgoing out)
+      (seq in)                                      (assoc :kg_incoming in)
+      (pos? revs)                                   (assoc :description_revisions revs))))
+
+(m/=> compact-view [:=> [:cat :any [:maybe :map] [:maybe :map]] :map])
+
+(defn compact?
+  "True iff a `kanban get` asks for the compact view (`verbosity` compact,
+   any case, as a string or keyword). Any other value, including one that is
+   neither a string nor a keyword (true, 1), is false: the full shape."
+  [{:keys [verbosity]}]
+  (boolean (and (or (string? verbosity) (keyword? verbosity))
+                (= compact-verbosity (str/lower-case (str/trim (name verbosity)))))))
+
+(m/=> compact? [:=> [:cat [:maybe :map]] :boolean])
+
 (defn- get*
   "Unified get-by-id across the kanban store and the default memory store.
    Accepts :task_id (or :id). Returns the full entry envelope with kanban
@@ -524,7 +577,11 @@
     (if (or (nil? target) (and (string? target) (str/blank? target)))
       (mcp-error "kanban get requires :task_id (or :id)")
       (let [[entry store-label] (fetch-entry-any-store target)]
-        (if entry
+        (cond
+          (and entry (compact? params) (kp/kanban-entry? entry))
+          (mcp-json (compact-view target entry (kg-summary target)))
+
+          entry
           (let [revs (count (kt/description-history (kt/entry-content entry)))]
             (mcp-json (cond-> (-> (fmt/entry->json-alist entry)
                                   (assoc :store store-label
@@ -535,6 +592,8 @@
                                            (str revs " earlier description(s) kept; kanban history task_id="
                                                 target " lists them, kanban restore task_id=" target
                                                 " rev=<n> brings one back.")))))
+
+          :else
           (let [suggestions (search-suggestions (or query target) eff-dir)]
             (mcp-json (cond-> {:error          "Entry not found by id"
                                :id             target

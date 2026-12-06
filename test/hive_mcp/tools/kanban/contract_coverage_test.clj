@@ -32,8 +32,13 @@
 
 (deftest tools-kanban-gate-is-not-vacuous
   (let [report (coverage/coverage {:paths [kanban-dir]})]
-    (is (= 137 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 137 (count (:covered report))))))
+    ;; 140 = 132 + RS2-K1: list/plan claimed-by-filter, claimed-by?,
+    ;; select-claimed-by; catchup-block held-cards, cards-held-by,
+    ;; gather-board, caller-section, cached-board
+    ;; 145 = 140 + RS2-I2: card-brief triple-lines, dag-prompt,
+    ;; rules-section, report-line, render
+    (is (= 145 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 145 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

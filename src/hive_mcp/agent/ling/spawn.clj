@@ -23,7 +23,8 @@
             [malli.core :as m]
             [hive-mcp.context.request :as request-ctx]
             [hive-mcp.channel.audience :as audience]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presets.resolve :as preset-resolve]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -193,33 +194,31 @@
      :grant (:grant opts)
      :task (:task opts)}))
 
+(def ^:dynamic *preset-report*
+  "nil, or an atom a caller binds around a spawn to receive that spawn's
+   preset report: `hive-mcp.presets.resolve/spawn-report` (the names that
+   resolved to nothing and the places searched), or nil when every name
+   resolved. The tool boundary binds it to put the report in the spawn
+   answer (hive-mcp.tools.consolidated.agent/handle-gated-spawn).")
+
 (defn- load-presets-content
-  "Load preset content from preset .md files for headless backends.
-   Claude CLI lings load presets from .claude/agents/ automatically;
-   headless backends need explicit injection. The presets ship under
-   resources/presets; `presets.dir` in config or HIVE_MCP_PRESETS_DIR
-   overrides that default.
-   Returns concatenated preset markdown string, or nil."
-  [preset-names]
-  (r/rescue nil
-    (when (seq preset-names)
-      (when-let [get-from-file (requiring-resolve 'hive-mcp.presets.core/get-preset-from-file)]
-        (let [preset-dir (or (r/rescue nil
-                               (when-let [cfg-fn (requiring-resolve 'hive-mcp.config.core/get-service-value)]
-                                 (cfg-fn :presets :dir :env "HIVE_MCP_PRESETS_DIR")))
-                             (str (System/getProperty "user.dir") "/resources/presets"))
-              contents (->> preset-names
-                            (keep (fn [pname]
-                                    (when-let [p (get-from-file preset-dir (name pname))]
-                                      (:content p))))
-                            vec)]
-          (when (seq contents)
-            (let [joined (str/join "\n\n---\n\n" contents)]
-              (log/info "Loaded preset content for headless ling"
-                        {:presets (vec preset-names)
-                         :loaded-count (count contents)
-                         :total-chars (count joined)})
-              joined)))))))
+  "Load preset content for a headless backend. Claude CLI lings load presets
+   from .claude/agents/ themselves; a headless backend needs the text
+   injected. Each name is resolved on its own by
+   hive-mcp.presets.resolve: a `<name>.headless.md` variant first (the
+   configured directory, then the bundled resources/presets), then
+   `<name>.md` (configured, then bundled). A name found nowhere is logged
+   once at warn with the places searched and reported through
+   `*preset-report*`. Returns the joined preset markdown, or nil."
+  ([preset-names] (load-presets-content preset-names nil))
+  ([preset-names ling-id]
+   (r/rescue nil
+     (when (seq preset-names)
+       (let [configured (preset-resolve/configured-dir)
+             {:keys [missing content]} (preset-resolve/load-content preset-names configured ling-id)]
+         (when-let [report *preset-report*]
+           (reset! report (preset-resolve/spawn-report missing configured)))
+         content)))))
 
 (defn- dispatch-after-ready!
   "Wait for terminal readiness, then dispatch task. Runs in a future so
@@ -278,11 +277,11 @@
         task))))
 
 (defn- resolve-headless-inputs
-  [{:keys [mode ctx presets]}]
+  [{:keys [mode ctx presets ling-id]}]
   (let [headless? (contains? (headless-reg/registered-headless) mode)]
     {:headless? headless?
      :preset-content (when (and headless? (seq presets))
-                       (load-presets-content presets))
+                       (load-presets-content presets ling-id))
      :api-key (when headless?
                 (lifecycle/resolve-api-key-for-provider
                  (or (:provider ctx) :openrouter)))}))
