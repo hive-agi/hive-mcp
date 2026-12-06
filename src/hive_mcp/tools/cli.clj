@@ -776,6 +776,37 @@
           (with-subtree-listing (unknown-command-error cmd-str handlers)
             handlers (vec (take (count prefix) path-used))))))))
 
+(defn- coercing-runner
+  "A fn of [handler params] that calls HANDLER with PARAMS, first coerced by
+   COERCE-SCHEMA (`hive-dsl.coerce/coerce-map`) when there is one. A param
+   that fails coercion answers `Parameter error: <message>` and the handler
+   is not called."
+  [coerce-schema]
+  (let [coerce-fn (when coerce-schema
+                    (requiring-resolve 'hive-dsl.coerce/coerce-map))]
+    (fn [handler params]
+      (if coerce-fn
+        (let [coerced (coerce-fn coerce-schema params)]
+          (if (:ok coerced)
+            (handler (:ok coerced))
+            (mcp-error (str "Parameter error: " (:message coerced)))))
+        (handler params)))))
+
+(defn- route-unresolved
+  "The answer to a command no handler of the tree resolves: run it under the
+   ONE root that can own it (`auto-qualified-command`), with the qualified
+   :command, else the unknown-command error with the subtree at PATH-USED
+   listed."
+  [{:keys [handlers command cmd-str run]} params path-used]
+  (let [qualified (auto-qualified-command (str/trim cmd-str) handlers)
+        owner     (when qualified
+                    (:handler (resolve-handler handlers (parse-command qualified))))]
+    (if owner
+      (run owner (assoc params :command qualified))
+      (with-degraded-notice
+        (with-subtree-listing (unknown-command-error command handlers)
+          handlers path-used)))))
+
 (defn make-cli-handler
   "Create a CLI-style handler that dispatches on :command param.
 
@@ -820,15 +851,7 @@
    Returns: fn that dispatches to appropriate handler"
   ([handlers] (make-cli-handler handlers nil))
   ([handlers coerce-schema]
-   (let [coerce-fn (when coerce-schema
-                     (requiring-resolve 'hive-dsl.coerce/coerce-map))
-         run       (fn [handler params]
-                     (if coerce-fn
-                       (let [coerced (coerce-fn coerce-schema params)]
-                         (if (:ok coerced)
-                           (handler (:ok coerced))
-                           (mcp-error (str "Parameter error: " (:message coerced)))))
-                       (handler params)))]
+   (let [run (coercing-runner coerce-schema)]
      (fn [{:keys [command] :as params}]
        (let [handlers (verbs/effective-tree (dispatch/current handlers))
              cmd-str  (normalize-command command)
@@ -869,15 +892,9 @@
                listing  (with-degraded-notice listing)
                cmd-help cmd-help
                handler  (run handler params)
-               :else
-               (let [qualified (auto-qualified-command (str/trim cmd-str) handlers)
-                     owner     (when qualified
-                                 (:handler (resolve-handler handlers (parse-command qualified))))]
-                 (if owner
-                   (run owner (assoc params :command qualified))
-                   (with-degraded-notice
-                     (with-subtree-listing (unknown-command-error command handlers)
-                       handlers path-used))))))))))))
+               :else    (route-unresolved {:handlers handlers :command command
+                                           :cmd-str cmd-str :run run}
+                                          params path-used)))))))))
 
 ;; =============================================================================
 ;; Batch Handler Factory (generic batch middleware)
