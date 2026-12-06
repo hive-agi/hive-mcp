@@ -307,6 +307,8 @@
   []
   (get (global-config/get-global-config) :embedder))
 
+(m/=> embedder-config [:=> [:cat] [:maybe :map]])
+
 (defn- resolve-provider-key
   "Look up provider key for a memory type string. Falls back to :default."
   [type-str]
@@ -363,6 +365,8 @@
     base-collection-name
     (str base-collection-name "-" dimension "d")))
 
+(m/=> collection-name-for-dimension [:=> [:cat :int] :string])
+
 (defn- dimension-for-collection
   "The dimension of the vectors `collection-name` holds, read back from its
    name. Accepts the Chroma (`-2560d`) and Milvus (`_2560d`) spellings. Nil
@@ -373,6 +377,35 @@
       (if-let [[_ d] (re-find #"-(\d+)d$" n)]
         (parse-long d)
         legacy-dimension))))
+
+(def impl->options
+  "Provider :impl -> (fn [secret spec] options-map). The open table that
+   replaced build-resolved's `case impl` ladder: a new provider kind adds one
+   entry here instead of a new case arm. `secret` is the secret-lookup port
+   (keyword -> value), so a caller injects it rather than this table naming
+   hive-mcp.config.core.
+
+   :ollama's :num-ctx is the provider's declared :max-tokens. Ollama sizes the
+   KV cache from it at load time, so a model loaded far above what it will be
+   asked to embed spills out of VRAM."
+  {:ollama     (fn [_secret spec]
+                 {:host    (get spec :host "http://localhost:11434")
+                  :num-ctx (:max-tokens spec)
+                  :vram-mb (:vram-mb spec)})
+   :openrouter (fn [secret _spec] {:api-key (secret :openrouter-api-key)})
+   :openai     (fn [secret _spec] {:api-key (secret :openai-api-key)})
+   :venice     (fn [secret _spec] {:api-key (secret :venice-api-key)})})
+
+(defn provider-options
+  "The EmbeddingConfig options for a provider SPEC, read through the SECRET
+   lookup port. An :impl with no entry in `impl->options` gets {} and never
+   touches the port."
+  [secret spec]
+  (if-let [build (get impl->options (:impl spec))]
+    (build secret spec)
+    {}))
+
+(m/=> provider-options [:=> [:cat fn? [:map [:impl :keyword]]] [:map]])
 
 (defn- build-resolved
   "Resolved-provider map for an explicit provider-key (or the global provider
@@ -388,17 +421,7 @@
             dimension (:dimension provider-spec)
             max-toks  (:max-tokens provider-spec)
             cpt       (:chars-per-token provider-spec)
-            options   (case impl
-                        ;; :num-ctx is the provider's declared :max-tokens. Ollama
-                        ;; sizes the KV cache from it at load time, so a model loaded
-                        ;; far above what it will be asked to embed spills out of VRAM.
-                        :ollama     {:host    (get provider-spec :host "http://localhost:11434")
-                                     :num-ctx max-toks
-                                     :vram-mb (:vram-mb provider-spec)}
-                        :openrouter {:api-key (global-config/get-secret :openrouter-api-key)}
-                        :openai     {:api-key (global-config/get-secret :openai-api-key)}
-                        :venice     {:api-key (global-config/get-secret :venice-api-key)}
-                        {})
+            options   (provider-options global-config/get-secret provider-spec)
             emb-cfg   (config/->EmbeddingConfig impl model dimension options)]
         (cond-> {:provider        (registry/get-provider emb-cfg)
                  :dimension       dimension
@@ -499,46 +522,62 @@
         (recur (inc k) (if (= (f (.charAt s (dec k))) (f (.charAt s k))) acc (inc acc)))
         acc))))
 
+(defn- whitespace-step
+  "Token step over the whitespace run at `i`: `[next-index cost]`. A
+   multi-character run (indentation, blank lines) costs one plus its
+   transitions, a single space before a digit costs one, any other is free."
+  [^String s ^long i]
+  (let [n   (.length s)
+        j   (run-end s i #(Character/isWhitespace (int %)))
+        len (- j i)]
+    [j (cond
+         (> len 1) (inc (transitions (subs s i j) identity))
+         (and (< j n) (ascii-digit? (.codePointAt s j))) 1
+         :else 0)]))
+
+(defn- ascii-word-step
+  "Token step over the ASCII letter run at `i`: `[next-index cost]`. A word
+   costs ceil(len / `word-cpt`) plus one per case change."
+  [^String s ^long i ^double word-cpt]
+  (let [j (run-end s i ascii-letter?)
+        w (subs s i j)]
+    [j (+ (long (Math/ceil (/ (- j i) word-cpt)))
+          (transitions w #(Character/isUpperCase (char %))))]))
+
+(defn- wide-letter-step
+  "Token step over the non-ASCII letter run at `i`: `[next-index cost]`, one
+   token per two letters."
+  [^String s ^long i]
+  (let [j (run-end s i wide-letter?)]
+    [j (long (Math/ceil (/ (.codePointCount s i j) 2.0)))]))
+
+(defn- token-step
+  "Pure: cost the token starting at code point `cp` (at index `i` of `s`).
+   Returns `[next-index cost]`."
+  [^String s ^long i ^long cp ^double word-cpt]
+  (cond
+    (Character/isWhitespace (int cp)) (whitespace-step s i)
+    (ascii-letter? cp)                (ascii-word-step s i word-cpt)
+    (< cp 128)                        [(inc i) 1]
+    (wide-letter? cp)                 (wide-letter-step s i)
+    :else                             [(+ i (Character/charCount (int cp)))
+                                       (if (> cp 0xFFFF) 2 1)]))
+
 (defn- script-aware-tokens
   "Conservative token count of `s` with no tokenizer: ASCII words cost
    ceil(len / `word-cpt`) plus one per case change, every ASCII digit and
    punctuation mark costs one, non-ASCII letter runs cost one per two
    letters, every other code point (CJK, kana, hangul, symbols) costs one,
    or two above the BMP. Whitespace is free except a multi-character run
-   (indentation, blank lines) or a space before a digit. Plus one."
+   (indentation, blank lines) or a space before a digit. Plus one.
+   Each class is costed by `token-step`."
   ^long [^String s ^double word-cpt]
   (let [n (.length s)]
     (loop [i 0 acc 1]
       (if (>= i n)
         acc
-        (let [cp (.codePointAt s i)]
-          (cond
-            (Character/isWhitespace (int cp))
-            (let [j   (run-end s i #(Character/isWhitespace (int %)))
-                  len (- j i)
-                  add (cond
-                        (> len 1) (inc (transitions (subs s i j) identity))
-                        (and (< j n) (ascii-digit? (.codePointAt s j))) 1
-                        :else 0)]
-              (recur j (+ acc add)))
-
-            (ascii-letter? cp)
-            (let [j (run-end s i ascii-letter?)
-                  w (subs s i j)]
-              (recur j (+ acc
-                          (long (Math/ceil (/ (- j i) word-cpt)))
-                          (transitions w #(Character/isUpperCase (char %))))))
-
-            (< cp 128)
-            (recur (inc i) (inc acc))
-
-            (wide-letter? cp)
-            (let [j (run-end s i wide-letter?)]
-              (recur j (+ acc (long (Math/ceil (/ (.codePointCount s i j) 2.0))))))
-
-            :else
-            (recur (+ i (Character/charCount cp))
-                   (+ acc (if (> cp 0xFFFF) 2 1)))))))))
+        (let [[j add] (token-step s i (.codePointAt s i) word-cpt)]
+          (recur (long j) (+ acc (long add))))))))
 
 (defn estimate-tokens
   "Conservative, tokenizer-free token estimate of `content`, script-aware
@@ -689,6 +728,127 @@
 
 (m/=> type->collection-names [:=> [:cat [:maybe TypeName]] [:vector :string]])
 
+;; =============================================================================
+;; Embedding space of a resolved provider (collection provenance)
+;; =============================================================================
+
+(def doc-serializer-rev
+  "Revision of the document text that is embedded for a memory entry
+   (hive-mcp.chroma.helpers/memory-to-document, or a caller's :embed-text).
+   Bump it whenever that text changes shape: vectors of the old text and of
+   the new one are not the same space even under the same model."
+  "memory-to-document/1")
+
+(defn- ollama-digest
+  "Digest of `model` as served by the Ollama at `host`, or nil."
+  [host model]
+  ((requiring-resolve 'hive-mcp.embeddings.ollama/model-digest) host model))
+
+(defn- default-digest-resolver
+  "Port default: Ollama reports the exact digest of a local model; remote
+   providers report none, so their digest stays unrecorded (nil)."
+  [{:keys [impl model host]}]
+  (when (= impl :ollama)
+    (ollama-digest (or host "http://localhost:11434") model)))
+
+(defonce ^:private digest-resolver (atom default-digest-resolver))
+(defonce ^:private digest-cache (atom {}))
+
+(defn set-digest-resolver!
+  "Install the digest port: (fn [provider-spec]) -> digest string or nil.
+   Tests install a stub so no provider is contacted. Clears the digest cache.
+   Returns `f`."
+  [f]
+  (reset! digest-cache {})
+  (reset! digest-resolver f)
+  f)
+
+(m/=> set-digest-resolver! [:=> [:cat fn?] fn?])
+
+(defn- resolve-digest
+  "Digest for a provider spec: a declared :digest wins, else the port's answer.
+   Only a found digest is cached, so a provider that was briefly unreachable
+   is asked again rather than pinned to 'unrecorded'."
+  [spec]
+  (or (:digest spec)
+      (let [k [(:impl spec) (:host spec) (:model spec)]]
+        (or (get @digest-cache k)
+            (let [d (try (@digest-resolver spec)
+                         (catch Throwable t
+                           (log/warn "Embedding digest lookup failed for" (:model spec)
+                                     "-" (.getMessage t))
+                           nil))]
+              (when (string? d) (swap! digest-cache assoc k d))
+              d)))))
+
+(defn- query-template-rev
+  "Revision of the configured query template (role/shape-query input)."
+  []
+  (let [t (get-in (global-config/get-global-config) [:embeddings :query-template])]
+    (cond (nil? t)     "raw"
+          (keyword? t) (name t)
+          (string? t)  t
+          :else        (pr-str t))))
+
+(defn- spec->space
+  "The space of provider `spec` at `dimension`, or nil when the spec does not
+   name an impl, a model and a dimension."
+  [spec dimension extra]
+  (when (and (:impl spec) (:model spec) dimension)
+    (space/->space (merge {:provider           (:impl spec)
+                           :model              (str (:model spec))
+                           :digest             (resolve-digest spec)
+                           :dimension          dimension
+                           :query-template-rev (query-template-rev)
+                           :doc-serializer-rev doc-serializer-rev}
+                          (select-keys spec [:metric :normalized?])
+                          extra))))
+
+(defn default-space
+  "The EmbeddingSpace of the global provider, whose vectors land in the
+   default (unnamed) collection: the spec it was set with (impl, model, exact
+   digest), its own dimension and the same revisions as `space-for-resolved`,
+   plus `extra` from the vector store. Nil when no global provider is set,
+   it was set without a spec (whose space nobody can name), or an Ollama
+   digest could not be resolved. Providers without a digest concept keep
+   their unrecorded digest and still name a space."
+  ([] (default-space nil))
+  ([extra]
+   (when-let [provider (chroma/get-embedding-provider)]
+     (let [spec  (chroma/get-embedding-provider-spec)
+           space (spec->space spec
+                              (chroma/embedding-dimension provider)
+                              extra)]
+       ;; An Ollama tag without its served digest cannot name an exact space:
+       ;; leave the default collection unstamped until resolution succeeds.
+       ;; Remote providers have no digest concept; their nil digest is the
+       ;; meaningful "unrecorded" value they had before this guard.
+       (when (or (not= :ollama (:impl spec))
+                 (:digest space))
+         space)))))
+
+(m/=> default-space [:function
+                     [:=> [:cat] [:maybe space/EmbeddingSpace]]
+                     [:=> [:cat [:maybe [:map-of :keyword :any]]] [:maybe space/EmbeddingSpace]]])
+
+(defn space-for-resolved
+  "The EmbeddingSpace the vectors of `resolved` (a `resolve-provider-for-type`
+   map) live in: provider impl, model, exact digest, dimension, query-template
+   and document-serializer revisions, plus `extra` from the vector store (its
+   :metric, :normalized?). The global fallback answers `default-space`. Nil
+   when the provider comes from no spec, whose space nobody can name."
+  ([resolved] (space-for-resolved resolved nil))
+  ([{:keys [provider-key dimension]} extra]
+   (if (= :fallback provider-key)
+     (default-space extra)
+     (when-let [spec (get-in (embedder-config) [:providers provider-key])]
+       (spec->space spec (or dimension (:dimension spec)) extra)))))
+
+(m/=> space-for-resolved [:function
+                          [:=> [:cat [:map-of :keyword :any]] [:maybe space/EmbeddingSpace]]
+                          [:=> [:cat [:map-of :keyword :any] [:maybe [:map-of :keyword :any]]]
+                           [:maybe space/EmbeddingSpace]]])
+
 (defn reset-service!
   "Reset all service state. For testing."
   []
@@ -790,3 +950,5 @@
             (list-configured-collections)))
 
 (m/=> configure-defaults! [:=> [:cat] :nil])
+
+(malli.core/=> whitespace-step [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :string :int] [:vector :any]])

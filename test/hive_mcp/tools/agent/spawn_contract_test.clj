@@ -92,11 +92,41 @@
    :resume        [(sp/normalize-resume nil) (sp/normalize-resume {:run_id "r" :prompt "p"})]
    :turn-budget   [(sp/turn-budget-opt identity {:initial 3}) (sp/turn-budget-opt nil nil)
                    (refused #(sp/turn-budget-opt nil {:initial 3}))]
+   :time-budget   [(mapv sp/time-budget-opt [nil 1500 "1500" 0 -5])
+                   (refused #(sp/time-budget-opt "soon"))
+                   (refused #(sp/time-budget-opt 1.5))
+                   (sp/loop-opts {:time_budget_ms 1500 :llm_retries 2} nil)
+                   (sp/loop-opts {:time_budget_ms 0} nil)]
    :editor        [(sp/editor-preflight-refusal :headless (constantly false))
                    (some? (sp/editor-preflight-refusal :vterm (constantly false)))]
    :provider      (sp/provider-preflight-refusal :claude :anthropic)
    :grant-share   (sp/spawn-grant nil nil)
    :bad-type      (sp/handle-spawn {:type "nope"})})
+
+(def ^:private card-edges
+  [{:kg-edge/from "plan-1" :kg-edge/to "c-1" :kg-edge/relation :depends-on}
+   {:kg-edge/from "c-1" :kg-edge/to "dec-1" :kg-edge/relation :refines}
+   {:kg-edge/from "dec-2" :kg-edge/to "c-1" :kg-edge/relation :relates}])
+
+;; RS2-I2: a spawn with a card. With no task the card brief is attached (and
+;; the no-task warning is gone); with a task the task is kept plus one line;
+;; a card that cannot be read is a refusal map, never a nil brief.
+(golden/deftest-golden spawn-card-brief-golden
+  "test/golden/hive-mcp/tools/agent/spawn-card-brief.edn"
+  {:links        (sp/card-links "c-1" card-edges)
+   :task+card    (sp/resolve-brief {:task "fix it" :kanban_task_id "c-1"} false)
+   :task         (sp/resolve-brief {:task "fix it"} false)
+   :resume+card  (sp/resolve-brief {:kanban_task_id "c-1"} true)
+   :nothing      (sp/resolve-brief {} false)
+   :card         (with-redefs [hive-spi.kanban.registry/get-task
+                               (fn [id] {:id id :title "T" :description "D"})]
+                   (binding [sp/*card-edges* (constantly card-edges)
+                             sp/*memory-entry* (constantly nil)]
+                     (sp/resolve-brief {:kanban_task_id "c-1"} false)))
+   :card-missing (with-redefs [hive-spi.kanban.registry/get-task (constantly nil)]
+                   (sp/resolve-brief {:kanban_task_id "c-x"} false))
+   :provider-bad (with-redefs [hive-spi.kanban.registry/get-task (fn [_] (throw (ex-info "down" {})))]
+                   (sp/resolve-brief {:kanban_task_id "c-y"} false))})
 
 (deftest ports-are-callable
   (is (m/validate [:maybe h/Port] (sp/turn-budget-normalizer)))

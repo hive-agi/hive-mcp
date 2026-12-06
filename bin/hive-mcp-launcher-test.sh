@@ -37,6 +37,8 @@ expect() { if [[ "$2" == "$3" ]]; then ok "$1"; else bad "$1: want [$3] got [$2]
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/hive-mcp-launcher-test.XXXXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
+# Every case takes its restart lock here, never the live one.
+export HIVE_MCP_RESTART_LOCK_FILE="$TMP/restart.lock"
 
 # The stub clojure: launch n reads line n of $STUB_DIR/codes. A number is its
 # exit status; "wait" traps TERM, says it is ready and idles until signalled.
@@ -80,6 +82,8 @@ run_launcher() { # env-assignments come from the caller's `env` prefix
 }
 
 # 1. Supervised restarts after two OOM kills, a fresh scope per launch.
+#    --profile is consumed by the PLANNER now (it becomes HIVE_PROFILE in the
+#    child's environment), so the stub sees only the passthrough tail.
 new_case sup 137 137 0
 HIVE_MCP_SUPERVISE=1 HIVE_MCP_OOMD_PREFERENCE=avoid run_launcher --profile k8s-minimal x; rc=$?
 expect "supervised: 137,137,0 -> three launches, exit 0" "rc=$rc launches=$(lines "$D/pids")" "rc=0 launches=3"
@@ -141,11 +145,14 @@ expect "SIGTERM: stub got TERM, launcher exit 143, no orphan" \
   "rc=$rc signals=$(cat "$D/signals" 2>/dev/null) orphan=$alive launches=$(lines "$D/pids")" \
   "rc=143 signals=term orphan=no launches=1"
 
-# 6. Notices never reach stdout. A copy of the launcher in a scratch project
-#    dir, so local.deps.edn and target/boot-classes can be staged per case.
+# 6. Notices never reach stdout. A scratch PROJECT DIR (HIVE_MCP_PROJECT_DIR),
+#    so local.deps.edn, bin/oom-policy.sh and target/boot-classes can be
+#    staged per case without touching the checkout's own files. The launcher
+#    itself is the real one: its classpath comes from the repo's bb.edn (the
+#    shim passes --config "$DIR/../bb.edn"), which a copied bb.edn could not
+#    reproduce.
 P="$TMP/proj"
 mkdir -p "$P/bin" "$P/src/x"
-cp "$LAUNCHER" "$P/bin/hive-mcp"
 cp "$SCRIPT_DIR/oom-policy.sh" "$P/bin/oom-policy.sh"
 echo '{}' > "$P/local.deps.edn"
 stamp="$P/target/boot-classes/.aot-stamp.edn"
@@ -153,7 +160,8 @@ notice_case() { # <name> <want-stderr-substring> [env...]
   local name="$1" want="$2"; shift 2
   new_case "notice-$name" 0
   env "$@" STUB_DIR="$D" HIVE_MCP_SUPERVISE=0 HIVE_MCP_OOMD_PREFERENCE=off \
-    PATH="$TMP/bin:$PATH" timeout 120 "$P/bin/hive-mcp" </dev/null >"$D/out" 2>"$D/err"
+    HIVE_MCP_PROJECT_DIR="$P" \
+    PATH="$TMP/bin:$PATH" timeout 120 "$LAUNCHER" </dev/null >"$D/out" 2>"$D/err"
   local rc=$? hit=no
   grep -qF -- "$want" "$D/err" && hit=yes
   expect "notice $name: stdout empty, notice on stderr" \
@@ -168,6 +176,40 @@ mkdir -p "$(dirname "$stamp")"; touch -d '2000-01-01' "$stamp"; touch "$P/src/x/
 notice_case fast-boot-stale "AOT classes are stale" HIVE_FAST_BOOT=1
 touch "$stamp"; touch -d '2000-01-01' "$P/src/x/a.clj"
 notice_case fast-boot-fresh "fast boot" HIVE_FAST_BOOT=true
+
+# 7. Restart lock: while one launcher runs the server, a second one starts
+#    no JVM, exits 75 and names the holder; once the holder is gone the lock
+#    is free again, and every winning launch left one line in restarts.log.
+new_case lock-holder wait
+HOLDER_D="$D"
+STUB_DIR="$D" HIVE_MCP_SUPERVISE=1 HIVE_MCP_OOMD_PREFERENCE=off OOM_RESTART_DELAY=0 \
+  HIVE_MCP_RESTART_BY=coordinator:first PATH="$TMP/bin:$PATH" \
+  "$LAUNCHER" </dev/null >"$D/out" 2>"$D/err" &
+lpid=$!
+for _ in $(seq 300); do [[ -f "$D/ready" ]] && break; sleep 0.1; done
+new_case lock-second 0
+HIVE_MCP_SUPERVISE=1 HIVE_MCP_OOMD_PREFERENCE=off HIVE_MCP_RESTART_BY=coordinator:second \
+  run_launcher; rc=$?
+named=no; grep -qF "by=coordinator:first" "$D/err" && named=yes
+expect "lock: second launcher exits 75, launches nothing, names the holder" \
+  "rc=$rc launches=$(lines "$D/pids") stdout=$(wc -c < "$D/out") holder-named=$named" \
+  "rc=75 launches=0 stdout=0 holder-named=yes"
+kill -TERM "$lpid"; wait "$lpid" 2>/dev/null
+spid="$(head -1 "$HOLDER_D/pids" 2>/dev/null)"
+[[ -n "$spid" ]] && kill -KILL "$spid" 2>/dev/null
+new_case lock-after 0
+HIVE_MCP_SUPERVISE=0 HIVE_MCP_OOMD_PREFERENCE=off HIVE_MCP_RESTART_BY=coordinator:third \
+  run_launcher; rc=$?
+expect "lock: free again once the holder exited" "rc=$rc launches=$(lines "$D/pids")" "rc=0 launches=1"
+expect "lock: restarts.log names each winner" \
+  "$(grep -c 'by=coordinator:first' "$TMP/restarts.log")$(grep -c 'by=coordinator:second' "$TMP/restarts.log")$(grep -c 'by=coordinator:third' "$TMP/restarts.log")" \
+  "101"
+new_case lock-off 0
+HIVE_MCP_RESTART_LOCK=off HIVE_MCP_RESTART_LOCK_FILE="$TMP/nolock/r.lock" HIVE_MCP_SUPERVISE=0 \
+  HIVE_MCP_OOMD_PREFERENCE=off run_launcher; rc=$?
+expect "lock off: launches, creates no lock file" \
+  "rc=$rc launches=$(lines "$D/pids") lockdir=$([[ -e "$TMP/nolock" ]] && echo yes || echo no)" \
+  "rc=0 launches=1 lockdir=no"
 
 echo "hive-mcp-launcher-test: $pass passed, $fail failed"
 (( fail == 0 ))

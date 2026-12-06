@@ -1,14 +1,12 @@
 (ns hive-mcp.swarm.bootstrap.bootstrap-contract-test
   "Contract facets for the swarm bootstrap tree: the factory's source
-   resolution, the NoopBootstrap and DatahikeBootstrap shims, and the one
-   datahike-driver fn with a stable shape. The Datahike store lives in a temp
+   resolution and the NoopBootstrap and DatahikeBootstrap shims. The Datahike store lives in a temp
    directory owned and released by the test; the config port is an injected
    fn. Also the coverage gate for src/hive_mcp/swarm/bootstrap."
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.swarm.addon-gate :as gate]
             [hive-mcp.swarm.bootstrap.datahike :as dh]
-            [hive-mcp.swarm.bootstrap.datahike-driver :as driver]
             [hive-mcp.swarm.bootstrap.factory :as factory]
             [hive-mcp.swarm.bootstrap.noop :as noop]
             [hive-mcp.swarm.bootstrap.protocol :as bp]
@@ -29,6 +27,12 @@
     (cond (.endsWith n "NoopBootstrap") :noop
           (.endsWith n "DatahikeBootstrap") :datahike
           :else :emacs)))
+
+(defn- database-exists?
+  "hive-agent's datahike driver, late-bound: the hive-mcp compat shim over it
+   was deleted (HAD-1), and only the addon-present tests call this."
+  [cfg]
+  ((requiring-resolve 'hive-agent.swarm.bootstrap.datahike-driver/database-exists?) cfg))
 
 (defn- temp-path []
   (str (System/getProperty "java.io.tmpdir") "/m21-bootstrap-" (random-uuid)))
@@ -87,14 +91,18 @@
         cfg  (:cfg bs)]
     (try
       (is (m/validate dh/Config cfg))
-      (is (false? (driver/database-exists? cfg)) "construction is lazy")
+      (is (false? (database-exists? cfg)) "construction is lazy")
       (factory/snapshot-slave! bs "s1" {:name "one" :status :idle :depth 1 :cwd "/w"})
       (factory/snapshot-slave! bs "s2" {:name "two"})
       (factory/forget-slave! bs "s2")
       (let [rows (factory/load-slaves bs)]
         (is (every? #(m/validate bp/SlaveRow %) rows))
-        (is (= [{:slave-id "s1" :name "one" :status :idle :depth 1 :cwd "/w"}] rows)))
-      (is (true? (driver/database-exists? cfg)))
+        ;; The datahike load hands back the row's :snapshot-at
+        ;; (hive-agent 7a9cd1a); its value is the snapshot clock's.
+        (is (every? #(inst? (:snapshot-at %)) rows))
+        (is (= [{:slave-id "s1" :name "one" :status :idle :depth 1 :cwd "/w"}]
+               (mapv #(dissoc % :snapshot-at) rows))))
+      (is (true? (database-exists? cfg)))
       (finally
         (factory/close! bs)
         (doseq [f (reverse (file-seq (io/file path)))] (io/delete-file f true))))))
@@ -146,7 +154,7 @@
 
 (deftest every-bootstrap-contract-generates-both-sides-test
   (doseq [ns-sym '[hive-mcp.swarm.bootstrap.noop hive-mcp.swarm.bootstrap.datahike
-                   hive-mcp.swarm.bootstrap.datahike-driver hive-mcp.swarm.bootstrap.factory]
+                   hive-mcp.swarm.bootstrap.factory]
           [fn-sym {:keys [schema]}] (get (m/function-schemas) ns-sym)
           :let [s (m/schema schema)]
           arity (if (= :function (m/type s)) (m/children s) [s])
@@ -165,6 +173,4 @@
 
 (deftest-contract-coverage swarm-bootstrap-contracts-gate
   {:paths ["src/hive_mcp/swarm/bootstrap"]
-   ;; The driver passthroughs transcribe datahike.api's published signatures
-   ;; (datahike.api.specification), so none is exempt.
    :exempt {}})

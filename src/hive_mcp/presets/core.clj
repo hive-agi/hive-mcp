@@ -156,6 +156,8 @@
                   cat)]
     (or (first matches) "general")))
 
+(m/=> detect-category [:=> [:cat :string] :string])
+
 (defn- extract-title
   "Extract title from markdown content (first H1)."
   [content]
@@ -197,13 +199,16 @@
      :file-path file-path}))
 
 (defn scan-presets-dir
-  "Scan directory for .md preset files."
+  "Scan directory for .md preset files. A `<name>.headless.md` file is the
+   headless variant of preset <name> (hive-mcp.presets.resolve), not a
+   preset of its own, so it is not listed."
   [dir-path]
   (let [dir (io/file dir-path)]
     (when (.isDirectory dir)
       (->> (.listFiles dir)
            (filter #(and (.isFile %)
                          (str/ends-with? (.getName %) ".md")
+                         (not (str/ends-with? (.getName %) ".headless.md"))
                          (not= (.getName %) "README.md")))
            (map #(.getAbsolutePath %))
            (map read-preset-file)))))

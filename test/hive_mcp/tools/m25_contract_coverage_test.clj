@@ -40,8 +40,11 @@
         agent (coverage/coverage {:paths [agent-dir]})]
     (is (= (set top-level-nss) (set (map (comp symbol namespace) (:universe top)))))
     (is (= (set agent-nss) (set (map (comp symbol namespace) (:universe agent)))))
-    (is (= 49 (count (:universe top)) (count (:covered top))) "every top-level public defn")
-    (is (= 43 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    (is (= 50 (count (:universe top)) (count (:covered top))) "every top-level public defn")
+    ;; 49 on staging (tier-model and request-caller) + 6 card-brief fns in
+    ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
+    ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55.
+    (is (= 55 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

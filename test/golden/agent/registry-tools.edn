@@ -5,7 +5,7 @@
  :schemas
  ({:name "memory",
    :description
-   "Memory. Compact schema: only the shared parameters are listed; each command accepts its own. Use command='help' to list them.",
+   "Memory. Compact schema: only the shared parameters are listed; each command accepts its own. Use command='help' to list them, command='<cmd> help' for one command's params.",
    :consolidated true,
    :inputSchema
    {:type "object",

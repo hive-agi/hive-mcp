@@ -11,7 +11,8 @@
             [clojure.data.json :as json]
             [clojure.walk :as walk]
             [hive-mcp.tools.kanban.schema :as ks]
-            [malli.core :as m])
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow])
   (:import [java.time ZonedDateTime]
            [java.time.format DateTimeFormatter]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -70,8 +71,7 @@
   (let [raw (:content entry)]
     (cond
       (map? raw) raw
-      (string? raw) (let [v (try (json/read-str raw :key-fn keyword)
-                                 (catch Exception _ nil))]
+      (string? raw) (let [v (swallow/attempt-ex (json/read-str raw :key-fn keyword))]
                       (when (map? v) v))
       :else nil)))
 
@@ -128,6 +128,25 @@
   (and (some? tag)
        (.startsWith ^String (str tag) "scope:project:")))
 
+(defn tag-deltas?
+  "True when the ±tags delta asks for at least one tag to be added or removed."
+  [{:keys [add-tags remove-tags]}]
+  (boolean (or (seq add-tags) (seq remove-tags))))
+
+(defn apply-tag-deltas
+  "Pure: `tags` with the ±tags delta applied: the string `:add-tags` appended,
+   then every `:remove-tags` member dropped, distinct, in order. Removal wins
+   over addition, so adding and removing one tag leaves it out. Reserved tags
+   are not checked here: the dispatch boundary refuses them
+   (`pred/reserved-tags`). Shared by `retag-transition` and `edit-tags`."
+  [tags {:keys [add-tags remove-tags]}]
+  (let [remove-set (set (or remove-tags []))]
+    (->> (filter string? (or add-tags []))
+         (into (vec (or tags [])))
+         (remove #(contains? remove-set %))
+         distinct
+         vec)))
+
 (defn retag-transition
   "Pure: derive the tag-only mutation for a retag.
 
@@ -141,7 +160,7 @@
    Returns {:old-project-id .. :new-project-id .. :old-tags .. :new-tags ..
             :status .. :priority .. :title ..}. When no move is requested
    `:new-project-id` equals `:old-project-id`."
-  [entry new-project-id {:keys [add-tags remove-tags]}]
+  [entry new-project-id deltas]
   (let [old-tags    (vec (or (:tags entry) []))
         old-pid     (extract-project-id-from-tags entry)
         status      (current-status entry)
@@ -153,9 +172,7 @@
                       (conj (filterv (complement scope-project-tag?) old-tags)
                             (scope/make-scope-tag new-project-id))
                       old-tags)
-        with-add      (into base (filter string? (or add-tags [])))
-        remove-set    (set (or remove-tags []))
-        new-tags      (vec (distinct (remove #(contains? remove-set %) with-add)))]
+        new-tags    (apply-tag-deltas base deltas)]
     {:old-project-id old-pid
      :new-project-id target-pid
      :old-tags       old-tags
@@ -181,6 +198,8 @@
   [content k v]
   (-> content (dissoc (name k)) (assoc k v)))
 
+(m/=> put-field [:=> [:cat :map :keyword :any] :map])
+
 (defn append-description
   "Pure: `current` description with the non-blank `addition` appended after a
    blank line. A blank/nil `addition` leaves `current` standing; a blank/nil
@@ -193,6 +212,31 @@
       addition)
     current))
 
+(def description-history-limit
+  "How many replaced descriptions a card keeps in `:description-history`."
+  20)
+
+(defn description-history
+  "The card's `:description-history` as a vector of keyword-keyed revision
+   maps, oldest first. Tolerates JSON-roundtripped (string-keyed) content."
+  [content]
+  (let [h (content-val content :description-history nil)]
+    (if (sequential? h)
+      (mapv (fn [rev] (if (map? rev) (walk/keywordize-keys rev) {:description rev})) h)
+      [])))
+
+(defn push-description-history
+  "Pure: `history` with `old-desc` appended as a revision stamped `at` and,
+   when given, `agent-id`. Keeps the newest `description-history-limit`
+   revisions. A blank `old-desc` leaves `history` unchanged."
+  [history old-desc at agent-id]
+  (if (and (string? old-desc) (not (str/blank? old-desc)))
+    (let [rev (cond-> {:description old-desc :replaced-at at}
+                (and (string? agent-id) (not (str/blank? agent-id))) (assoc :agent agent-id))
+          h   (conj (vec history) rev)]
+      (vec (take-last description-history-limit h)))
+    (vec history)))
+
 (defn edit-transition
   "Pure: derive the content edit for a task. A field is edited only when
    `edits` carries a non-blank string for it; anything else leaves the
@@ -201,6 +245,12 @@
    `:append-description` is applied AFTER `:description`: it extends the
    description that results (the replaced one when both are given, else the
    current one), so history can grow without being rewritten.
+
+   When `:description` replaces a non-blank description, the old text is
+   pushed onto `:description-history` (oldest first, bounded by
+   `description-history-limit`) with `:replaced-at` (`:at` in `edits`, else
+   now) and `:agent` (`:agent-id` in `edits`), so a replace is never a loss.
+   An append alone keeps the old text inside the new one and records nothing.
 
    `:new-tags` is nil unless the priority changed. Priority lives in BOTH
    the content map and a `priority-*` tag — `kanban get` reads content while
@@ -227,9 +277,18 @@
                     (not= new-title old-title) (conj :title)
                     (not= new-desc old-desc)   (conj :description)
                     (not= new-prio old-prio)   (conj :priority))
+        replaced? (and (changed :description)
+                       (not= old-desc (pick :description old-desc))
+                       (string? old-desc) (not (str/blank? old-desc)))
         new-content (cond-> content
                       (changed :title)       (put-field :title new-title)
                       (changed :description) (put-field :description new-desc)
+                      replaced?              (put-field :description-history
+                                                        (push-description-history
+                                                         (description-history content)
+                                                         old-desc
+                                                         (or (get edits :at) (kanban-timestamp))
+                                                         (get edits :agent-id)))
                       (changed :priority)    (put-field :priority new-prio))]
     {:old-title    old-title
      :new-title    new-title
@@ -239,6 +298,66 @@
      :new-content  new-content
      :new-tags     (when (changed :priority)
                      (reprioritize-tags (:tags entry) new-prio))}))
+
+;; -----------------------------------------------------------------------------
+;; Edit steps: an edit (and the edit half of an update) is the pipeline
+;;   edit-transition -> edit-tags -> edit-changed -> edit-audit   (edit-plan)
+;; Every step is pure and answers a value object of hive-mcp.tools.kanban.schema.
+;; -----------------------------------------------------------------------------
+
+(defn edit-tags
+  "Pure: the tag vector an edit writes, or nil when it writes none. The ±tags
+   delta applies over the priority-moved tags (`edit-transition`'s :new-tags)
+   when the priority moved, else over the entry's own, so a verdict tag and a
+   priority change land in ONE commit (RUN-LEDGER-3). Without a delta this is
+   `new-tags` unchanged."
+  [entry new-tags deltas]
+  (if (tag-deltas? deltas)
+    (apply-tag-deltas (or new-tags (vec (:tags entry))) deltas)
+    new-tags))
+
+(defn edit-changed
+  "Pure: every field an edit changed: the content fields `edit-transition`
+   found, plus :tags when a ±tags delta actually moved the tag vector (a delta
+   that adds a tag already present is no change)."
+  [entry field-changes new-tags deltas]
+  (cond-> (set field-changes)
+    (and (tag-deltas? deltas) (not= new-tags (vec (:tags entry)))) (conj :tags)))
+
+(defn tag-diff
+  "Pure: the audit diff from `old-tags` to `new-tags`: the tags that landed and
+   the tags that left, each in its own side's order."
+  [old-tags new-tags]
+  {:added-tags   (vec (remove (set old-tags) new-tags))
+   :removed-tags (vec (remove (set new-tags) old-tags))})
+
+(defn edit-audit
+  "Pure: the `:data` of an edit's `:kanban-edit` audit record, or nil when
+   nothing changed, so a no-op edit leaves no audit noise. `edit` is the
+   `edit-transition` result. Carries the `tag-diff` when the tags changed, so
+   the trail can reconstruct a verdict change."
+  [entry {:keys [old-title new-title old-priority new-priority]} changed new-tags]
+  (when (seq changed)
+    (cond-> {:changed      (vec (sort (map name changed)))
+             :old-title    old-title
+             :new-title    new-title
+             :old-priority old-priority
+             :new-priority new-priority}
+      (contains? changed :tags) (merge (tag-diff (:tags entry) new-tags)))))
+
+(defn edit-plan
+  "Pure: the edit of `entry` by `edits` (`edit-transition`'s fields) and the
+   ±tags `deltas`, as the values its effects are built from:
+   {:new-content :new-tags :changed :audit}. :new-tags is nil when the edit
+   writes no tags, :audit nil when nothing changed."
+  [entry edits deltas]
+  (let [{:keys [new-content] :as edit} (edit-transition entry edits)
+        new-tags (edit-tags entry (:new-tags edit) deltas)
+        changed  (edit-changed entry (:changed edit) new-tags deltas)]
+    {:new-content new-content
+     :new-tags    new-tags
+     :changed     changed
+     :audit       (edit-audit entry edit changed new-tags)}))
 
 (defn transition
   "Pure: derive {:old-status :new-status :new-content :new-tags :title :project-id}.
@@ -396,7 +515,18 @@
 (m/=> retag-transition [:=> [:cat ks/EntryIn [:maybe :string] ks/RetagOpts] ks/RetagResult])
 (m/=> reprioritize-tags [:=> [:cat ks/TagsIn :any] ks/StringTags])
 (m/=> append-description [:=> [:cat :any [:maybe :string]] :any])
+(m/=> description-history [:=> [:cat [:maybe [:map-of :any :any]]] [:vector :map]])
+(m/=> push-description-history [:=> [:cat [:maybe [:sequential :any]] :any :any :any] [:vector :map]])
 (m/=> edit-transition [:=> [:cat ks/EntryIn ks/Edits] ks/EditResult])
+(m/=> tag-deltas? [:=> [:cat ks/TagDeltas] :boolean])
+(m/=> apply-tag-deltas [:=> [:cat ks/TagsIn ks/TagDeltas] ks/DeltaTags])
+(m/=> edit-tags [:=> [:cat ks/EntryIn [:maybe ks/StringTags] ks/TagDeltas] [:maybe ks/DeltaTags]])
+(m/=> edit-changed [:=> [:cat ks/EntryIn ks/FieldChanges [:maybe ks/DeltaTags] ks/TagDeltas]
+                    ks/EditChanged])
+(m/=> tag-diff [:=> [:cat ks/TagsIn [:maybe ks/DeltaTags]] ks/TagDiff])
+(m/=> edit-audit [:=> [:cat ks/EntryIn ks/EditResult ks/EditChanged [:maybe ks/DeltaTags]]
+                  [:maybe ks/EditAudit]])
+(m/=> edit-plan [:=> [:cat ks/EntryIn ks/Edits ks/TagDeltas] ks/EditPlan])
 (m/=> transition [:=> [:cat ks/EntryIn [:maybe :string] [:maybe :string]] ks/TransitionResult])
 (m/=> sort-by-priority-then-created [:=> [:cat [:maybe [:sequential ks/Task]]] [:sequential ks/Task]])
 (m/=> effective-dir [:=> [:cat [:maybe :string] Supplier] [:maybe :string]])

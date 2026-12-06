@@ -19,20 +19,26 @@
 (def ^:private kanban-dir "src/hive_mcp/tools/kanban")
 
 (def ^:private kanban-nss
-  '[hive-mcp.tools.kanban.catchup-block hive-mcp.tools.kanban.coeffects
+  '[hive-mcp.tools.kanban.catchup-block hive-mcp.tools.kanban.claim hive-mcp.tools.kanban.coeffects
     hive-mcp.tools.kanban.effects hive-mcp.tools.kanban.events
-    hive-mcp.tools.kanban.filters hive-mcp.tools.kanban.migration
+    hive-mcp.tools.kanban.filters hive-mcp.tools.kanban.fx-builders hive-mcp.tools.kanban.migration
     hive-mcp.tools.kanban.port hive-mcp.tools.kanban.predicates
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
-    hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source])
+    hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
+    hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
 
 (deftest tools-kanban-gate-is-not-vacuous
   (let [report (coverage/coverage {:paths [kanban-dir]})]
-    (is (= 84 (count (:universe report))) "every public defn of tools/kanban and tools/kanban/list")
-    (is (= 84 (count (:covered report))))))
+    ;; 140 = 132 + RS2-K1: list/plan claimed-by-filter, claimed-by?,
+    ;; select-claimed-by; catchup-block held-cards, cards-held-by,
+    ;; gather-board, caller-section, cached-board
+    ;; 145 = 140 + RS2-I2: card-brief triple-lines, dag-prompt,
+    ;; rules-section, report-line, render
+    (is (= 145 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 145 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

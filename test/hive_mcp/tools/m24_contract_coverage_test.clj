@@ -33,8 +33,20 @@
   (let [report (coverage/coverage {:paths batch-files})]
     (is (= (set batch-nss) (set (map (comp symbol namespace) (:universe report))))
         "the universe is exactly the seventeen batch namespaces")
-    (is (= 128 (count (:universe report))) "every public defn of the batch")
-    (is (= 128 (count (:covered report))))))
+    ;; 138 = 135 + composite/loaded-var, current-at, stale-response (fix/friction-hot)
+    ;; 139 = 138 + composite/fold-subdomain-props (AF-05, #711)
+    ;; 144 = 139 + memory-kanban create* stages (validate-create-params!,
+    ;; resolve-create-priority, create-extra-tags, create-card-content,
+    ;; create-card-tags)
+    ;; 145 = 144 + memory-kanban/handle-mem-kanban-diff (kanban diff, #766)
+    ;; 154 = 145 + cli documented help (param-line, example-call,
+    ;; format-command-help, format-documented-help) + composite command docs
+    ;; and fallback (specs->input-schema, command-docs, response-text,
+    ;; response-error?, fallback-answer) (#780)
+    ;; 156 = 154 + memory-kanban compact-view, compact? (RS2-K1 kanban get
+    ;; verbosity=compact)
+    (is (= 156 (count (:universe report))) "every public defn of the batch")
+    (is (= 156 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss
