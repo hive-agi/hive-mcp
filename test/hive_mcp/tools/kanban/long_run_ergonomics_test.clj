@@ -240,6 +240,40 @@
     (is (= ["k-1" "k-2"] (mapv :id (:my-cards cut))) "the caller's cards survive")
     (is (< (count (:recent-todos cut)) (count (:recent-todos sec))) "recent todos were trimmed")))
 
+(def ^:private block-bound
+  "Printed (JSON, UTF-8) byte bound of the kanban block for a caller holding
+   ten cards with 200-character titles, two recent todos on the board: ten
+   MyCards of about 125 bytes each (80-char title plus ellipsis), the counts,
+   the scope tag and the hint. The raw titles alone are 2000 characters, so
+   the bound fails if the title cap is removed."
+  2000)
+
+(defn- block-bytes [block]
+  (alength (.getBytes ^String (json/write-str block) java.nio.charset.StandardCharsets/UTF_8)))
+
+(deftest ten-held-cards-with-long-titles-stay-under-the-block-bound
+  (let [me     "coordinator:b453dc4c"
+        long-t (fn [i] (apply str "held " i " " (repeat 200 "z")))
+        many   (into board (for [i (range 10)]
+                             (card (str "h-" i) (subs (long-t i) 0 200) "doing" me)))
+        s      (binding [mkq/*board-source* (src/->seq-source many)] (cb/gather-board pid))
+        sec    (cb/caller-section s me)
+        block  (merge {:_block "kanban"} sec)
+        size   (block-bytes block)]
+    (is (= 10 (count (:my-cards sec))) "held-cap cards listed")
+    (is (every? #(= (inc cb/title-cap) (count (:title %))) (:my-cards sec))
+        "each title is cut to title-cap characters plus one ellipsis")
+    (is (every? #(.endsWith ^String (:title %) "…") (:my-cards sec)))
+    (is (every? #(= #{:id :title} (set (keys %))) (:recent-todos sec))
+        "with :my-cards present the recent todos carry no :tags")
+    (is (< size block-bound) (str "printed block size " size " bytes"))
+    (is (>= (reduce + (map (comp count :title :content) (filter #(= "doing" (get-in % [:content :status])) many)))
+            block-bound)
+        "the raw titles alone would break the bound"))
+  (testing "a caller holding nothing keeps the tags on recent todos"
+    (let [sec (cb/caller-section (summary) "stranger")]
+      (is (every? #(contains? % :tags) (:recent-todos sec))))))
+
 (deftest the-block-is-keyed-by-caller-and-scans-the-board-once
   (let [scans (atom 0)
         source (reify src/IBoardSource

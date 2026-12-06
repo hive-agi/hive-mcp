@@ -111,14 +111,29 @@
              :when  owner]
          {:id (:id e) :title (entry-title e) :status status :owner owner})))
 
+(def title-cap
+  "Most title characters a held card carries in the block; a longer title is
+   cut there and ends with an ellipsis. The kanban block is pinned in the
+   catchup inline budget, so ten uncapped titles would shed other blocks."
+  80)
+
+(defn- cap-title
+  "TITLE cut to `title-cap` characters plus an ellipsis when longer; any
+   other value as given."
+  [title]
+  (if (and (string? title) (> (count title) title-cap))
+    (str (subs title 0 title-cap) "…")
+    title))
+
 (defn cards-held-by
   "The HELD cards (see `held-cards`) whose owner is CALLER-ID, compared
-   through `claim/owner-key`, as [{:id :title :status}], at most `held-cap`.
-   [] for a nil caller."
+   through `claim/owner-key`, as [{:id :title :status}], at most `held-cap`,
+   each title capped at `title-cap` characters. [] for a nil caller."
   [held caller-id]
   (if-let [me (claim/owner-key caller-id)]
     (into [] (comp (filter #(= me (claim/owner-key (:owner %))))
-                   (map #(select-keys % [:id :title :status]))
+                   (map #(-> (select-keys % [:id :title :status])
+                             (update :title cap-title)))
                    (take held-cap))
           held)
     []))
@@ -171,14 +186,17 @@
    come FIRST, under :my-cards [{:id :title :status}], then the counts and
    the recent todos as `catchup-section` answers them. The byte backstop
    (`catchup.format/enforce-block-budget`) trims the LAST vector first, so a
-   tight budget cuts recent todos before the caller's own cards. Without held
-   cards the section is exactly `catchup-section`'s."
+   tight budget cuts recent todos before the caller's own cards. With held
+   cards the recent todos drop their :tags ({:id :title}), so the pinned
+   block stays small. Without held cards the section is exactly
+   `catchup-section`'s."
   [summary caller-id]
   (let [mine (cards-held-by (:held summary) caller-id)
         base (catchup-section (dissoc summary :held))]
     (if (seq mine)
-      (into (array-map :my-cards mine)
-            (or base (assoc (dissoc summary :held) :hint hint)))
+      (-> (into (array-map :my-cards mine)
+                (or base (assoc (dissoc summary :held) :hint hint)))
+          (update :recent-todos #(mapv (fn [t] (dissoc t :tags)) %)))
       base)))
 
 (def board-policy
