@@ -274,6 +274,43 @@
     (let [sec (cb/caller-section (summary) "stranger")]
       (is (every? #(contains? % :tags) (:recent-todos sec))))))
 
+(defn- run-block-fresh
+  "Run the kanban block once per CTX on the in-memory board with a clean
+   block cache, restoring the cache afterwards."
+  [& ctxs]
+  (let [atoms (mapv var-get [#'bc/entries #'bc/refreshing #'bc/counters])
+        prior (mapv deref atoms)]
+    (try
+      (bc/reset-cache!)
+      (binding [mkq/*board-source* (src/->seq-source board)]
+        (mapv #(bc/run-block cb/block (assoc % :project-id pid)) ctxs))
+      (finally
+        (doseq [[a v] (map vector atoms prior)] (reset! a v))))))
+
+(deftest a-pid-suffixed-caller-sees-its-own-self-claim
+  (testing "the session agent id resolves the caller (as claimed_by=me does)"
+    (let [args {:_caller_id "ling-7:4242"}
+          sid  (binding [ctx/*request-ctx* {:agent-id "ling-7" :caller-id "ling-7:4242"}]
+                 (ctx/current-session-agent-id args))
+          [sec] (run-block-fresh {:caller-id "ling-7:4242" :session-agent-id sid})]
+      (is (= "ling-7" sid))
+      (is (= [{:id "k-5" :title "Ling doing" :status "doing"}] (:my-cards sec)))))
+  (testing "with no session agent id, the raw id minus its pid suffix is the second candidate"
+    (let [[sec] (run-block-fresh {:caller-id "ling-7:4242"})]
+      (is (= ["k-5"] (mapv :id (:my-cards sec))))))
+  (testing "the raw id still matches when the session id is a coordinator's"
+    (let [[sec] (run-block-fresh {:caller-id "coordinator:b453dc4c"
+                                  :session-agent-id "coordinator:b453dc4c"})]
+      (is (= ["k-1" "k-2"] (mapv :id (:my-cards sec))))))
+  (testing "the bare coordinator role is never a candidate"
+    (is (= ["coordinator:12345"]
+           (#'cb/caller-candidates {:caller-id "coordinator:12345"})))
+    (is (= ["ling-7" "ling-7:4242"]
+           (#'cb/caller-candidates {:session-agent-id "ling-7" :caller-id "ling-7:4242"}))))
+  (testing "a stranger with a pid suffix sees nothing"
+    (let [[sec] (run-block-fresh {:caller-id "stranger:99"})]
+      (is (not (contains? sec :my-cards))))))
+
 (deftest the-block-is-keyed-by-caller-and-scans-the-board-once
   (let [scans (atom 0)
         source (reify src/IBoardSource

@@ -4,8 +4,10 @@
    catchup block (hive-spi.catchup.registry) under :kanban."
   (:require [clojure.string :as str]
             [hive-dsl.result :refer [ok ok? let-ok try-effect*]]
+            [hive-mcp.context.request :as ctx]
             [hive-mcp.project.scope :as project-scope]
             [hive-mcp.tools.catchup.block-cache :as bc]
+            [hive-mcp.tools.catchup.caller :as catchup-caller]
             [hive-mcp.tools.catchup.scope-filter :as sf]
             [hive-mcp.tools.kanban.claim :as claim]
             [hive-mcp.tools.kanban.list.plan :as list-plan]
@@ -125,13 +127,34 @@
     (str (subs title 0 title-cap) "…")
     title))
 
+(defn- caller-keys
+  "The `claim/owner-key`s CALLER names: one id, or a collection of candidate
+   ids (see `caller-candidates`). Blank and nil ids name nothing."
+  [caller]
+  (into #{} (keep claim/owner-key) (if (sequential? caller) caller [caller])))
+
+(defn- caller-candidates
+  "The ids a block CTX caller may hold claims under, most specific first:
+   the session agent id (`ctx/current-session-agent-id`, the id a claim is
+   recorded under and `kanban list claimed_by=me` resolves to), then the raw
+   transport `:caller-id`, then its `<slave-id>` when it reads
+   `<slave-id>:<pid>` (`catchup.caller/caller-id-candidates`). The bare
+   coordinator role is never a candidate: it is shared by every session."
+  [{:keys [session-agent-id caller-id]}]
+  (into [] (comp (remove nil?)
+                 (remove #{ctx/coordinator-role})
+                 (distinct))
+        (cons session-agent-id
+              (when caller-id (catchup-caller/caller-id-candidates caller-id)))))
+
 (defn cards-held-by
-  "The HELD cards (see `held-cards`) whose owner is CALLER-ID, compared
-   through `claim/owner-key`, as [{:id :title :status}], at most `held-cap`,
-   each title capped at `title-cap` characters. [] for a nil caller."
-  [held caller-id]
-  (if-let [me (claim/owner-key caller-id)]
-    (into [] (comp (filter #(= me (claim/owner-key (:owner %))))
+  "The HELD cards (see `held-cards`) whose owner is CALLER, compared through
+   `claim/owner-key`, as [{:id :title :status}], at most `held-cap`, each
+   title capped at `title-cap` characters. CALLER is one id or a collection
+   of candidate ids, any of which matches. [] when CALLER names no id."
+  [held caller]
+  (if-let [me (not-empty (caller-keys caller))]
+    (into [] (comp (filter #(contains? me (claim/owner-key (:owner %))))
                    (map #(-> (select-keys % [:id :title :status])
                              (update :title cap-title)))
                    (take held-cap))
@@ -211,15 +234,17 @@
   (bc/cached [:kanban-board project-id] board-policy #(gather-board project-id)))
 
 (def block
-  "The catchup block contribution. Reads :project-id and :caller-id from the
-   context. The board scan is cached per project (`cached-board`); the
-   section, which lists the caller's own doing/review cards first, is cached
-   per project and caller. A kanban-tagged write drops both."
+  "The catchup block contribution. Reads :project-id, :session-agent-id and
+   :caller-id from the context; the caller's cards are those claimed under
+   any of `caller-candidates`. The board scan is cached per project
+   (`cached-board`); the section, which lists the caller's own doing/review
+   cards first, is cached per project and caller. A kanban-tagged write drops
+   both."
   {:block/id    :kanban
-   :block/fn    (fn [{:keys [project-id caller-id]}]
-                  (caller-section (cached-board project-id) caller-id))
+   :block/fn    (fn [{:keys [project-id] :as ctx}]
+                  (caller-section (cached-board project-id) (caller-candidates ctx)))
    :block/order 40
-   :block/cache {:key-by [:project-id :caller-id] :drop-tags #{"kanban"}}})
+   :block/cache {:key-by [:project-id :session-agent-id :caller-id] :drop-tags #{"kanban"}}})
 
 (defn register!
   "Install the kanban block in the catchup block registry. Returns it."
