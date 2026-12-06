@@ -12,7 +12,8 @@
             [hive-mcp.tools.core :as tcore]
             [hive-mcp.tools.result-bridge :as rb]
             [taoensso.timbre :as log]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -86,7 +87,7 @@
    missing, rather than throwing an unresolved-symbol error at load."
   [sym]
   (fn [params]
-    (if-let [h (try (requiring-resolve sym) (catch Throwable _ nil))]
+    (if-let [h (swallow/attempt (requiring-resolve sym))]
       (h params)
       (tcore/mcp-error (str "project verb unavailable: " sym
                             " needs the Emacs domain (hive-emacs)")))))
@@ -122,7 +123,7 @@
      (let [full (str (:command params))
            pfx  (str subdomain " ")
            sub  (if (str/starts-with? full pfx) (subs full (count pfx)) full)]
-       (if-let [h (try (requiring-resolve sym) (catch Throwable _ nil))]
+       (if-let [h (swallow/attempt (requiring-resolve sym))]
          (h (assoc params :command sub))
          (tcore/mcp-error (str subdomain " not available (handler unresolved)")))))})
 
@@ -152,7 +153,18 @@
 ;; Tool Definition
 ;; =============================================================================
 
-(def tool-def
+(def subdomain-tool-syms
+  "The `tools` of every subdomain whose handlers this root folds. Their params
+   fold into the root through composite/fold-subdomain-props, as swarm and
+   memory do. Without it a subdomain param is dropped at the MCP boundary and
+   its handler silently runs on the default."
+  '[hive-mcp.tools.consolidated.kanban/tools
+    hive-mcp.tools.consolidated.config/tools
+    hive-mcp.tools.consolidated.session/tools
+    hive-mcp.tools.consolidated.workflow/tools
+    hive-mcp.tools.consolidated.migrate-kanban/tools])
+
+(def ^:private base-tool-def
   {:name "project"
    :consolidated true
    :description "Projectile project operations: info (project details), files (list files), search (content search), find (find by filename), recent (recently visited), list (all projects), scan (discover .hive-project.edn hierarchy), tree (query cached hierarchy), staleness (check if rescan needed). Use command='help' to list all."
@@ -174,8 +186,10 @@
                                             :description "Project ID to query tree for / [kanban list] exact-match project filter / [kanban retag] alias for new_project_id"}
                               ;; Kanban params
                               "title" {:type "string" :description "[kanban create|update] Task title. On update a non-blank value replaces the current title in place — entry id, KG edges, status and scope are preserved."}
-                              "description" {:type "string" :description "[kanban create|update] Task description. On update a non-blank value replaces the current description in place."}
-                              "task_id" {:type "string" :description "[kanban get|update|delete|retag] Task ID"}
+                              "description" {:type "string" :description "[kanban create|update] Task description. On update a non-blank value replaces the current description; the old text is kept in the card's description-history (kanban history / kanban restore). To add a note, use append_description."}
+                              "append_description" {:type "string" :description "[kanban update] Append text to the existing description after a blank line, without replacing it"}
+                              "rev" {:type "integer" :description "[kanban restore] Revision number from kanban history (1 = oldest) to put back as the description"}
+                              "task_id" {:type "string" :description "[kanban get|update|delete|retag|history|restore] Task ID"}
                               "id" {:type "string" :description "[kanban get] Alias for task_id — entry id to fetch from either store"}
                               "new_status" {:type "string"
                                             :enum ["todo" "inprogress" "inreview" "done"]
@@ -183,12 +197,12 @@
                               "new_project_id" {:type "string"
                                                 :description "[kanban retag] Target project scope (preserves entry id + KG edges)"}
                               "add_tags" {:type "array" :items {:type "string"}
-                                          :description "[kanban retag] Extra tags to add"}
+                                          :description "[kanban retag|update] Extra tags to add. On update they are written in the SAME commit as new_status, so a verdict close is one call: update new_status=done add_tags=[verdict:pass]"}
                               "remove_tags" {:type "array" :items {:type "string"}
-                                             :description "[kanban retag] Tags to remove"}
+                                             :description "[kanban retag|update] Tags to remove (applied after add; on update, in the same commit as new_status)"}
                               "status" {:type "string"
-                                        :enum ["todo" "inprogress" "inreview" "done"]
-                                        :description "[kanban create] Initial status (default: todo) / [kanban list] Filter by status. Aliases inprogress→doing, inreview→review are normalized."}
+                                        :enum ["todo" "inprogress" "inreview" "done" "all"]
+                                        :description "[kanban create] Initial status (default: todo) / [kanban list] Filter by status; status=\"all\" returns EVERY status, done included (with tags, one call is a run's result table). Without status (with hive-knowledge mounted) the default board hides done cards. Aliases inprogress→doing, inreview→review are normalized."}
                               "include_descendants" {:type "boolean"
                                                      :description "[kanban] Include DESCENDANT (child) project tasks (HCR). Default true. Ancestor (parent) tasks are ALWAYS included regardless of this flag ('child sees parent')."}
                               "scope" {:type "string"
@@ -204,6 +218,10 @@
                               "tag_match" {:type "string"
                                            :enum ["any" "all"]
                                            :description "[kanban list] Tag match semantics for `tags` (default 'all')"}
+                              "tags_a" {:type "array" :items {:type "string"}
+                                        :description "[kanban diff] Run A tags, e.g. [\"run:AGT-1125R3\"]; read across every status"}
+                              "tags_b" {:type "array" :items {:type "string"}
+                                        :description "[kanban diff] Run B tags, e.g. [\"run:AGT-1125R4\"]; cards matched on scenario:<x> + persona:<p>"}
                               "priority" {:type "string"
                                           :enum ["high" "medium" "low"]
                                           :description "[kanban list] Filter by exact priority / [kanban create|update] Set the task priority. An update rewrites the `priority-*` tag together with the content field, so `list` and `get` cannot disagree."}
@@ -243,6 +261,9 @@
                               "role" {:type "string" :description "[transcript find] assistant|tool|user"}
                               "tool" {:type "string" :description "[transcript find] Tool name the hit must come from"}
                               "runs" {:type "integer" :description "[transcript find] Newest runs scanned (default 50)"}
+                              "card" {:type "string" :description "[transcript list|find] Kanban card id: select exactly the card's exchanges (agents and runs named by its ling:/chat-run:/agent-session:coordinator: tags and claim, plus chat-point runs spawned on it; coordinator entries clipped to claim.since .. the move to review/done). find's query becomes optional"}
+                              "full" {:type "boolean" :description "[transcript find card|query|tail|since] Return each entry's whole literal content instead of a 120-char preview"}
+                              "max_chars" {:type "integer" :description "[transcript find card|query|tail|since] Return up to N chars of each entry's literal content"}
                               ;; Shared
                               "operations" {:type "array" :items {:type "object"}
                                             :description "Array of operations for batch commands"}
@@ -250,5 +271,11 @@
                                           :description "Run batch operations in parallel (default: false)"}}
                  :required ["command"]}
    :handler #'handle-project})
+
+(def tool-def
+  ;; Subdomain params merge UNDER the hand-written ones above, so a root
+  ;; description wins over the subdomain's and every subdomain param that the
+  ;; root does not restate still reaches its handler.
+  (composite/fold-subdomain-props base-tool-def subdomain-tool-syms))
 
 (def tools [tool-def])

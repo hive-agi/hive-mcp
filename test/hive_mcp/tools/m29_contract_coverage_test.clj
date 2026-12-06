@@ -1,8 +1,8 @@
 (ns hive-mcp.tools.m29-contract-coverage-test
   "Contract coverage gate for the cov-mcp m29 batch: tools/memory/crud,
    tools/memory/migration, tools/memory_kanban, tools/migrate (with
-   tools/migrate/kanban) and the top-level tools/swarm files (tools/swarm/jvm/
-   belongs to m30). Every public defn in them carries an m/=> contract; there
+   tools/migrate/kanban) and the top-level tools/swarm files (the jvm shims
+   were deleted by HAD-1). Every public defn in them carries an m/=> contract; there
    are no exemptions."
   (:require [clojure.test :refer [deftest is]]
             [hive-schemas.coverage :as coverage]
@@ -19,7 +19,7 @@
 
 (def ^:private swarm-files
   (mapv #(str "src/hive_mcp/tools/swarm/" % ".clj")
-        ["batch" "channel" "claim" "collect" "core" "dispatch" "jvm" "lifecycle"
+        ["batch" "channel" "claim" "collect" "core" "dispatch" "lifecycle"
          "prompt" "registry" "state" "status"]))
 
 (def ^:private batch-paths (into batch-dirs swarm-files))
@@ -30,11 +30,18 @@
 (deftest m29-gate-is-not-vacuous
   (let [report (coverage/coverage {:paths batch-paths})
         nss    (set (map (comp symbol namespace) (:universe report)))]
+    ;; 36 = 35 + memory-kanban.transcript-card (RS2-I4b, transcript find card=)
     (is (= 36 (count nss)) "every namespace of the batch with a public defn")
     (is (not-any? #(re-find #"tools\.swarm\.jvm\." (str %)) nss)
         "tools/swarm/jvm/ is m30's")
-    (is (= 173 (count (:universe report))) "every public defn of the batch")
-    (is (= 173 (count (:covered report))))))
+    ;; 182 = 183 - the 2 tools.swarm.jvm defns (shim deleted by HAD-1)
+    ;;           + memory-kanban.query/resolve-claimed-by (RS2-K1)
+    ;; 192 = 182 + the 10 public fns of memory-kanban.transcript-card
+    ;;           (parse-time, coordinator-agent, coordinator?, card-selection,
+    ;;           entry-card, card-entry?, card-entries, closing-move,
+    ;;           entry->card-facts, default-card-port) (RS2-I4b)
+    (is (= 192 (count (:universe report))) "every public defn of the batch")
+    (is (= 192 (count (:covered report))))))
 
 (deftest every-m29-contract-generates-both-sides
   (let [nss (set (map (comp symbol namespace)

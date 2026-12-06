@@ -1,6 +1,7 @@
 (ns hive-mcp.tools.consolidated.config
   "Consolidated Config CLI tool for managing hive-mcp configuration."
-  (:require [hive-mcp.tools.cli :refer [make-cli-handler]]
+  (:require [hive-mcp.tools.cli :as cli :refer [make-cli-handler]]
+            [hive-mcp.tools.composite :as composite]
             [hive-mcp.tools.result-bridge :as rb]
             [hive-mcp.dns.result :as result]
             [hive-mcp.config.core :as config]
@@ -13,7 +14,8 @@
             [hive-mcp.tools.core :as tc]
             [clojure.string :as str]
             [hive-mcp.config.io :as config-io]
-            [hive-mcp.config.secrets :as secrets]))
+            [hive-mcp.config.secrets :as secrets]
+            [hive-mcp.config.sensitive :as sensitive]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -22,13 +24,9 @@
 
 ;; ── Secret redaction (response edge) ─────────────────────────────────────────
 
-(def ^:private sensitive-name-re
-  #"(?i)(token|secret|passw|passphrase|credential|api[-_]?key|private[-_]?key|(^|[-_.])keys?($|[-_.]))")
-
 (defn- sensitive-key?
   [k]
-  (boolean (when (or (keyword? k) (string? k) (symbol? k))
-             (re-find sensitive-name-re (name k)))))
+  (sensitive/sensitive-name? k))
 
 (defn- blank-secret?
   [v]
@@ -92,6 +90,9 @@
     (and secret? (or (string? v) (number? v))) (redact-leaf v)
     :else     v))
 
+;; the tree comes back in its own shape, secret leaves replaced
+(m/=> redact-tree [:=> [:cat :any :boolean] :any])
+
 (defn- redact-secrets-map
   [m raw]
   (if (map? m)
@@ -120,6 +121,10 @@
   "Redact `v` found at `path`; the declared secrets are read only on demand."
   ([v] (redact-config [] v))
   ([path v] (redact-at path v (delay (raw-secrets)))))
+
+(m/=> redact-config [:function
+                     [:=> [:cat :any] :any]
+                     [:=> [:cat [:sequential :any] :any] :any]])
 
 (defn- redact-errors
   "Malli explanation errors: each :value is redacted by its own :in path, and
@@ -301,9 +306,40 @@
 
 (m/=> handle-validate [:=> [:cat [:maybe :map]] tc/McpResponse])
 
+(def ^:private key-param
+  {:type "string" :minLength 1
+   :description "Dotted key path, e.g. \"embeddings.ollama.host\""})
+
+(def command-specs
+  "The `config` commands as data, the source of `config help`
+   (`composite/command-docs`). The advertised inputSchema stays the
+   hand-written one below: building it from these specs would tag `key` and
+   `value` as subcommand params, and the compact surface would then drop
+   them."
+  {"get"      {:summary  "Read the value at a dotted key path; a secret comes back as its state and source, never its value."
+               :params   {"key" key-param}
+               :required ["key"]}
+   "set"      {:summary  "Write a value at a dotted key path and persist config.edn."
+               :params   {"key"   key-param
+                          "value" {:description "Value to set: string, number, boolean or object"}}
+               :required ["key" "value"]
+               :examples ["config {\"command\": \"set\", \"key\": \"embeddings.ollama.host\", \"value\": \"http://localhost:11434\"}"
+                          "config {\"command\": \"set\", \"key\": \"memory.async\", \"value\": false}"]}
+   "list"     {:summary "Show the whole config, secrets as state and source."}
+   "reload"   {:summary "Re-read config.edn from disk, merged with the defaults."}
+   "path"     {:summary "Show where config.edn lives."}
+   "validate" {:summary "Check the config against its schema, the whole file or one section."
+               :params  {"key" {:type "string"
+                                :description "Section to validate alone, e.g. \"memory\"; the whole config when absent"}}}})
+
 (def handlers
   "The `config` verbs, stored as VARS so a reload of THIS namespace reaches the
-   table (20260817195749-0d407e9c)."
+   table (20260817195749-0d407e9c). Opted into documented help through
+   ::composite/command-specs: the ::cli/command-docs port reads them (and any
+   addon contribution to `config`) on every `help`."
+  ^{::composite/command-specs #'command-specs
+    ::cli/tool-name           "config"
+    ::cli/command-docs        #(composite/command-docs "config" handlers)}
   {:get      #'handle-get
    :set      #'handle-set
    :list     #'handle-list

@@ -22,7 +22,9 @@
             [hive-mcp.swarm.datascript :as ds]
             [malli.core :as m]
             [hive-mcp.context.request :as request-ctx]
-            [hive-mcp.channel.audience :as audience]))
+            [hive-mcp.channel.audience :as audience]
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.presets.resolve :as preset-resolve]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -42,7 +44,8 @@
    [:spawn-mode :keyword]
    [:model [:maybe :string]]
    [:token-budget :any]
-   [:turn-budget {:optional true} :any]])
+   [:turn-budget {:optional true} :any]
+   [:time-budget-ms {:optional true} :any]])
 
 (def LingValue
   "A Ling record, as `->ling` builds it. The six identity fields are always
@@ -64,7 +67,8 @@
            :spawn-mode (or (:ling/spawn-mode slave) :claude)
            :model (:ling/model slave)
            :token-budget (:ling/token-budget slave)}
-    (:ling/turn-budget slave) (assoc :turn-budget (:ling/turn-budget slave))))
+    (:ling/turn-budget slave) (assoc :turn-budget (:ling/turn-budget slave))
+    (:ling/time-budget-ms slave) (assoc :time-budget-ms (:ling/time-budget-ms slave))))
 
 (m/=> slave->ling-opts [:=> [:cat [:maybe :map]] LingOpts])
 
@@ -74,8 +78,7 @@
   (let [legacy (:slave/presets slave)
         encoded (:slave/preset-order slave)
         decoded (when (string? encoded)
-                  (try (clojure.edn/read-string encoded)
-                       (catch Exception _ nil)))]
+                  (swallow/attempt-ex (clojure.edn/read-string encoded)))]
     (if (and (vector? decoded)
              (every? string? decoded)
              (= (set decoded) (set legacy)))
@@ -137,20 +140,40 @@
        [:=> [:cat :any [:maybe :map]] [:maybe :string]]
        [:=> [:cat :any [:maybe :map] ifn?] [:maybe :string]]])
 
+(defn lineage-depth
+  "The lineage depth a child of PARENT sits at: the parent's registry depth
+   plus one, a coordinator (or an unknown parent) being depth 0. The tool
+   handler passes :depth explicitly; this answers for every other spawn path
+   so no path records a hardcoded depth."
+  ([parent] (lineage-depth grant/registry-get-slave parent))
+  ([get-slave parent]
+   (inc (long (grant/depth-of get-slave parent)))))
+
+(m/=> lineage-depth
+      [:function
+       [:=> [:cat :any] :int]
+       [:=> [:cat ifn? :any] :int]])
+
 (defn- compute-spawn-plan
   "Derive all spawn decisions from ling state and opts.
    Returns a plan map with resolved mode, model, strategy, and context.
    :grant is the effective grant (wire form) decided at the tool boundary,
    or nil for an unrestricted child. :spawned-by is the request caller that
    asked for the spawn (\"\" for root-level), resolved by
-   `resolve-spawned-by` for every spawn path, or nil (logged) when unknown."
+   `resolve-spawned-by` for every spawn path, or nil (logged) when unknown.
+   Throws :spawn/backend-unavailable when an abstract :headless spawn would
+   resolve past a configured backend that is not registered."
   [ling opts]
   (let [effective-model (or (:model opts) (:model ling))
+        requested (or (:spawn-mode opts) (:spawn-mode ling)
+                      (lifecycle/default-spawn-mode))
+        _ (when (= :headless requested)
+            (headless-reg/ensure-configured-backend!))
         mode (lifecycle/resolve-effective-mode
               {:model effective-model
-               :spawn-mode (or (:spawn-mode opts) (:spawn-mode ling))})
-        {:keys [depth parent kanban-task-id]
-         :or {depth 1}} opts]
+               :spawn-mode requested})
+        {:keys [parent kanban-task-id]} opts
+        depth (or (:depth opts) (lineage-depth parent))]
     {:effective-model effective-model
      :mode mode
      :strat (lifecycle/resolve-strategy mode)
@@ -166,37 +189,36 @@
      :ling-id (:id ling)
      :token-budget (:token-budget ling)
      :turn-budget (:turn-budget ling)
+     :time-budget-ms (:time-budget-ms ling)
      :max-budget-usd (or (:max-budget-usd opts) (:max-budget-usd ling))
      :grant (:grant opts)
      :task (:task opts)}))
 
+(def ^:dynamic *preset-report*
+  "nil, or an atom a caller binds around a spawn to receive that spawn's
+   preset report: `hive-mcp.presets.resolve/spawn-report` (the names that
+   resolved to nothing and the places searched), or nil when every name
+   resolved. The tool boundary binds it to put the report in the spawn
+   answer (hive-mcp.tools.consolidated.agent/handle-gated-spawn).")
+
 (defn- load-presets-content
-  "Load preset content from preset .md files for headless backends.
-   Claude CLI lings load presets from .claude/agents/ automatically;
-   headless backends need explicit injection. The presets ship under
-   resources/presets; `presets.dir` in config or HIVE_MCP_PRESETS_DIR
-   overrides that default.
-   Returns concatenated preset markdown string, or nil."
-  [preset-names]
-  (r/rescue nil
-    (when (seq preset-names)
-      (when-let [get-from-file (requiring-resolve 'hive-mcp.presets.core/get-preset-from-file)]
-        (let [preset-dir (or (r/rescue nil
-                               (when-let [cfg-fn (requiring-resolve 'hive-mcp.config.core/get-service-value)]
-                                 (cfg-fn :presets :dir :env "HIVE_MCP_PRESETS_DIR")))
-                             (str (System/getProperty "user.dir") "/resources/presets"))
-              contents (->> preset-names
-                            (keep (fn [pname]
-                                    (when-let [p (get-from-file preset-dir (name pname))]
-                                      (:content p))))
-                            vec)]
-          (when (seq contents)
-            (let [joined (str/join "\n\n---\n\n" contents)]
-              (log/info "Loaded preset content for headless ling"
-                        {:presets (vec preset-names)
-                         :loaded-count (count contents)
-                         :total-chars (count joined)})
-              joined)))))))
+  "Load preset content for a headless backend. Claude CLI lings load presets
+   from .claude/agents/ themselves; a headless backend needs the text
+   injected. Each name is resolved on its own by
+   hive-mcp.presets.resolve: a `<name>.headless.md` variant first (the
+   configured directory, then the bundled resources/presets), then
+   `<name>.md` (configured, then bundled). A name found nowhere is logged
+   once at warn with the places searched and reported through
+   `*preset-report*`. Returns the joined preset markdown, or nil."
+  ([preset-names] (load-presets-content preset-names nil))
+  ([preset-names ling-id]
+   (r/rescue nil
+     (when (seq preset-names)
+       (let [configured (preset-resolve/configured-dir)
+             {:keys [missing content]} (preset-resolve/load-content preset-names configured ling-id)]
+         (when-let [report *preset-report*]
+           (reset! report (preset-resolve/spawn-report missing configured)))
+         content)))))
 
 (defn- dispatch-after-ready!
   "Wait for terminal readiness, then dispatch task. Runs in a future so
@@ -243,10 +265,6 @@
         (log/error t "Spawn-dispatch: unexpected error"
                    {:ling-id slave-id})))))
 
-(defn- headless-mode?
-  [mode]
-  (contains? (headless-reg/registered-headless) mode))
-
 (defn- enrich-task
   [{:keys [task cwd kanban-task-id]}]
   (when task
@@ -259,11 +277,11 @@
         task))))
 
 (defn- resolve-headless-inputs
-  [{:keys [mode ctx presets]}]
-  (let [headless? (headless-mode? mode)]
+  [{:keys [mode ctx presets ling-id]}]
+  (let [headless? (contains? (headless-reg/registered-headless) mode)]
     {:headless? headless?
      :preset-content (when (and headless? (seq presets))
-                       (load-presets-content presets))
+                       (load-presets-content presets ling-id))
      :api-key (when headless?
                 (lifecycle/resolve-api-key-for-provider
                  (or (:provider ctx) :openrouter)))}))
@@ -335,10 +353,11 @@
 
 (defn- row-filter
   "hive-agent's registry row filter chain, resolved softly so core needs no
-   swarm addon: nil when hive-agent (or its shout-filters ns) is absent."
+   swarm addon: nil when hive-agent (or its shout-filters ns) is absent.
+   An absent addon is the expected case, so this is a soft resolve and not
+   a logged swallow."
   []
-  (try (requiring-resolve 'hive-agent.events.shout-filters/row!)
-       (catch Throwable _ nil)))
+  (soft/resolve-soft 'hive-agent.events.shout-filters/row!))
 
 (defn- register-slave-row!
   "Persist a slave row through the spawn store, first making sure its parent
@@ -397,7 +416,7 @@
       :else nil)))
 
 (defn- stamp-spawn-metadata!
-  [{:keys [mode effective-model token-budget turn-budget] :as plan} slave-id headless?]
+  [{:keys [mode effective-model token-budget turn-budget time-budget-ms] :as plan} slave-id headless?]
   (let [now (System/currentTimeMillis)
         provider (provider-name plan)]
     (spawn-store/update-slave! (spawn-store/get-store)
@@ -411,6 +430,8 @@
                                  (assoc :ling/token-budget token-budget)
                                  (some? turn-budget)
                                  (assoc :ling/turn-budget turn-budget)
+                                 (some? time-budget-ms)
+                                 (assoc :ling/time-budget-ms time-budget-ms)
                                  provider
                                  (assoc :ling/provider provider)
                                  headless?
@@ -459,6 +480,29 @@
         (log/info "Budget guardrail registered for ling"
                   {:ling-id slave-id :max-budget-usd max-budget-usd})))))
 
+(defn- arm-ling-inbox!
+  "Arm ling ID's NATS inbox (hive-mcp.nats.ling-inbox), resolved at call
+   time: the spawn path never depends on the bus. Fail-soft, nil-safe."
+  [id]
+  (r/rescue nil
+    (when-let [arm! (soft/resolve-soft 'hive-mcp.nats.ling-inbox/arm!)]
+      (arm! id))))
+
+(defn- disarm-ling-inbox!
+  "Disarm ling ID's NATS inbox: its loop is gone, nothing reads it again."
+  [id]
+  (r/rescue nil
+    (when-let [disarm! (soft/resolve-soft 'hive-mcp.nats.ling-inbox/disarm!)]
+      (disarm! id))))
+
+(defn- ling-seq-call
+  "Call send-sequence fn SYM of hive-mcp.nats.ling-inbox with ARGS, resolved
+   at call time like the inbox arm: fail-soft, nil when absent."
+  [sym & args]
+  (r/rescue nil
+    (when-let [f (soft/resolve-soft (symbol "hive-mcp.nats.ling-inbox" (name sym)))]
+      (apply f args))))
+
 (defn- dispatch-when-ready!
   [{:keys [mode cwd presets project-id effective-model]} slave-id enriched-task headless?]
   (when (and enriched-task (not headless?))
@@ -467,23 +511,136 @@
                             :effective-model effective-model
                             :enriched-task enriched-task})))
 
+(def ^:private overlay-contributor-ns
+  "Namespace of the extension keys that name further spawn-overlay contributors."
+  "spawn.opts-overlay")
+
+(defn- spawn-overlay-fns
+  "The spawn-overlay contributors in application order: the function under
+   :spawn/opts-overlay first, then every function registered under a key in
+   the `spawn.opts-overlay` namespace (e.g. :spawn.opts-overlay/router),
+   sorted by key name."
+  []
+  (let [single (ext/get-extension :spawn/opts-overlay)
+        extra  (->> (ext/registered-keys)
+                    (filter #(and (keyword? %)
+                                  (= overlay-contributor-ns (namespace %))))
+                    (sort-by name)
+                    (keep ext/get-extension))]
+    (cond->> (vec extra)
+      single (into [single]))))
+
 (defn- apply-spawn-overlay
   "Generic spawn-opts extension seam. Strips the internal :spawn/request key
-   from opts, then applies any extension registered under :spawn/opts-overlay
-   as (f opts ctx) -> opts'. Fail-soft: nil or a throw falls back to the
-   stripped opts. Applied once in spawn! so plan + executor both see merged opts."
+   from opts, then applies each contributor of `spawn-overlay-fns` in order as
+   (f opts ctx) -> opts', each seeing the opts the one before it returned.
+   Fail-soft per contributor: nil or a throw keeps the opts it was given.
+   Applied by spawn! so plan + executor both see merged opts, and by a caller
+   that needs the opts BEFORE the spawn (see `route-spawn-opts`): opts already
+   marked :spawn/opts-routed come back untouched, so one spawn is never charged
+   two routing decisions."
   [opts ling]
-  (let [req  (:spawn/request opts)
-        opts (dissoc opts :spawn/request)]
-    (if-let [f (ext/get-extension :spawn/opts-overlay)]
-      (or (r/rescue nil
-            (f opts {:request req
-                     :cwd (:cwd ling)
-                     :project-id (:project-id ling)
-                     :task (:task opts)
-                     :kanban-task-id (:kanban-task-id opts)}))
-          opts)
-      opts)))
+  (if (:spawn/opts-routed opts)
+    (dissoc opts :spawn/opts-routed :spawn/request)
+    (let [req  (:spawn/request opts)
+          opts (dissoc opts :spawn/request)]
+      (reduce (fn [acc f]
+                (or (r/rescue nil
+                      (f acc {:request req
+                              :cwd (:cwd ling)
+                              :project-id (:project-id ling)
+                              :task (:task acc)
+                              :kanban-task-id (:kanban-task-id acc)}))
+                    acc))
+              opts
+              (spawn-overlay-fns)))))
+
+(defn route-spawn-opts
+  "The opts a spawn with OPTS on LING will actually run with: `apply-spawn-overlay`
+   applied here rather than inside spawn!, so a caller can preflight, log and
+   report the routed :model/:provider instead of the ones the host resolved
+   before the overlay ran. Marked :spawn/opts-routed, which spawn! honours by
+   not routing again (the marker is stripped on the way, so neither the plan nor
+   the backend sees it). OPTS come back unchanged when no contributor is
+   registered, and the returned map is safe to hand straight to spawn!."
+  [opts ling]
+  (cond-> (apply-spawn-overlay opts ling)
+    (seq (spawn-overlay-fns)) (assoc :spawn/opts-routed true)))
+
+;; The routed opts are the same map shape a spawn is handed, so the answer can
+;; go straight to spawn!; LING is only read for :cwd, :project-id and :id.
+(m/=> route-spawn-opts [:=> [:cat :map :any] :map])
+
+;;; -----------------------------------------------------------------------------
+;;; Card run stamp: a spawn on a kanban card names its run on the card
+;;; -----------------------------------------------------------------------------
+
+(defn new-chat-run-id
+  "A fresh chat-point run id, the shape the agent addon's chat-point/new-run-id
+   mints (a random UUID string)."
+  []
+  (str (random-uuid)))
+
+(m/=> new-chat-run-id [:=> [:cat] :string])
+
+(defn card-chat-run-id
+  "Pure: the chat-point run id a spawn on a card runs under. The caller's
+   EXISTING id when given; else, when KANBAN-TASK-ID is set and CAPABILITIES
+   (the resolved backend's) include :chat-points, a fresh one from MINT;
+   else nil (no card, or a backend that records no chat points)."
+  [kanban-task-id existing capabilities mint]
+  (cond
+    (not (str/blank? (str existing))) existing
+    (and (not (str/blank? (str kanban-task-id)))
+         (contains? (set capabilities) :chat-points)) (mint)
+    :else nil))
+
+(m/=> card-chat-run-id [:=> [:cat :any :any [:maybe [:set :keyword]] ifn?] :any])
+
+(defn card-stamp-tags
+  "Pure: the tags a successful spawn of LING-ID on a card adds to it:
+   `ling:<agent-id>`, and `chat-run:<uuid>` when the run records chat points.
+   Never `run:<id>`, which names a test run."
+  [ling-id chat-run-id]
+  (cond-> [(str "ling:" ling-id)]
+    (not (str/blank? (str chat-run-id))) (conj (str "chat-run:" chat-run-id))))
+
+(m/=> card-stamp-tags [:=> [:cat :any :any] [:vector :string]])
+
+(def ^:dynamic *card-retag!*
+  "1-arg port: add tags to a kanban card, {:task-id :add-tags} -> a hive-dsl
+   Result. Default: hive-mcp.tools.kanban.events/dispatch-retag!, resolved at
+   call time. Rebound by tests with a recorder."
+  (fn [payload]
+    (if-let [f (soft/resolve-soft 'hive-mcp.tools.kanban.events/dispatch-retag!)]
+      (f payload)
+      (r/err :kanban/unavailable {:message "kanban events not loaded"}))))
+
+(defn- stamp-card!
+  "Add `card-stamp-tags` to the spawn's card. A failed stamp is logged and
+   never fails the spawn. Returns the tags written, or nil."
+  [{:keys [kanban-task-id ctx]} slave-id]
+  (when-not (str/blank? (str kanban-task-id))
+    (let [tags (card-stamp-tags slave-id (:chat-run-id ctx))
+          res  (try (*card-retag!* {:task-id kanban-task-id :add-tags tags})
+                    (catch Throwable t (r/err :kanban/stamp-failed {:message (ex-message t)})))]
+      (if (r/ok? res)
+        (do (log/info "[spawn] card stamped" {:card kanban-task-id :tags tags})
+            tags)
+        (do (log/warn "[spawn] card stamp failed; the spawn stands"
+                      {:card kanban-task-id :tags tags :error (or (:message res) (:error res))})
+            nil)))))
+
+(defn- with-card-run-id
+  "PLAN with a chat-point run id minted into its ctx when the spawn is on a
+   card, the backend records chat points and no id was given (the dag and
+   create-ling! paths reach here without the tool handler's mint)."
+  [{:keys [mode kanban-task-id ctx] :as plan}]
+  (if-let [id (card-chat-run-id kanban-task-id (:chat-run-id ctx)
+                                (headless-reg/headless-capabilities mode)
+                                new-chat-run-id)]
+    (assoc-in plan [:ctx :chat-run-id] id)
+    plan))
 
 (defn- execute-spawn-plan!
   "Execute spawn effects: catchup enrichment, store pre-registration, strategy
@@ -496,10 +653,17 @@
 
    The child's spawn credential is minted after registration, from the same
    parent, depth and grant the row records, and before the backend starts
-   the child, so its first tool call can already present it."
+   the child, so its first tool call can already present it.
+
+   A spawn on a kanban card runs under a chat-point run id (minted here when
+   the backend records chat points and none was given) and, once the backend
+   answered, stamps `ling:<id>` and `chat-run:<uuid>` on the card
+   (`stamp-card!`); a failed stamp never fails the spawn. Every path stamps
+   here: the tool handler, dag-waves and any create-ling!."
   [plan opts]
   (start-preflight/ensure-startable! (:mode plan) (:cwd plan))
-  (let [{:keys [strat ctx]} plan
+  (let [plan (with-card-run-id plan)
+        {:keys [strat ctx]} plan
         enriched-task (enrich-task plan)
         headless-inputs (resolve-headless-inputs plan)
         headless? (:headless? headless-inputs)
@@ -509,13 +673,24 @@
                                                    :depth     (:depth plan)
                                                    :grant     (:grant plan)})
         spawn-opts (spawn-opts opts enriched-task headless-inputs (:ling-id plan) credential)]
-    (let [slave-id (strategy/strategy-spawn! strat ctx spawn-opts)]
+    ;; A headless ling's NATS inbox is armed BEFORE its backend starts the
+    ;; loop, so the loop's consumer finds its durable on its first fetch.
+    (when headless? (arm-ling-inbox! (:ling-id plan)))
+    (let [slave-id (try (strategy/strategy-spawn! strat ctx spawn-opts)
+                        (catch Throwable e
+                          ;; No loop started: nothing will ever read the inbox.
+                          (when headless? (disarm-ling-inbox! (:ling-id plan)))
+                          (throw e)))]
+      (when (and headless? (not= slave-id (:ling-id plan)))
+        (disarm-ling-inbox! (:ling-id plan))
+        (arm-ling-inbox! slave-id))
       (reconcile-spawned-slave! plan slave-id enriched-task)
       (stamp-spawn-metadata! plan slave-id headless?)
       (register-ling-resources! slave-id)
       (publish-agent-spawn! plan slave-id headless?)
       (publish-slave-spawned! plan slave-id)
       (register-budget! plan slave-id)
+      (stamp-card! plan slave-id)
       (dispatch-when-ready! plan slave-id enriched-task headless?)
       slave-id)))
 
@@ -596,7 +771,12 @@
                    :claude)
           strat (lifecycle/resolve-strategy mode)]
       (let [prior-status (:slave/status (ds-queries/get-slave id))
-            resolved-opts (cond-> (assoc task-opts :task resolved-task :task-id task-id)
+            ;; Send order across the ling's two inbox routes (NATS and the
+            ;; in-process hand-off): the loop holds this message back until
+            ;; the last one accepted before it was handed off.
+            ling-seq (ling-seq-call 'seq-stamp! id)
+            resolved-opts (cond-> (assoc task-opts :task resolved-task :task-id task-id
+                                         :ling-seq ling-seq)
                             ctx (assoc :dispatch-context ctx))]
         (ds-lings/update-slave! id {:slave/status :working})
         ;; Everything after the :working write runs inside the try, so no
@@ -613,11 +793,20 @@
                                           :files files})
           (when (seq files)
             (.claim-files! this files task-id))
-          (let [answer (strategy/strategy-dispatch! strat (lifecycle/ling-ctx this) resolved-opts)]
+          ;; A transport the caller chose (:deliver-fn, e.g. the ling's NATS
+          ;; inbox) replaces the strategy's in-process hand-off; everything
+          ;; above and below (task id, dispatch record, :working, refusal and
+          ;; failure handling) is the same for every route.
+          (let [deliver-fn (:deliver-fn task-opts)
+                answer (if deliver-fn
+                         (deliver-fn (dissoc resolved-opts :deliver-fn))
+                         (strategy/strategy-dispatch! strat (lifecycle/ling-ctx this)
+                                                      (dissoc resolved-opts :deliver-fn)))]
             (when-let [refusal (dispatch-refusal answer)]
               (throw (ex-info "Backend refused the dispatch"
                               {:ling-id id :task-id task-id
-                               :dispatch/refused? true :refusal refusal}))))
+                               :dispatch/refused? true :refusal refusal})))
+            (when ling-seq (ling-seq-call 'seq-accepted! id ling-seq)))
           (log/info "Task dispatched to ling" {:ling-id id :task-id task-id
                                                :mode mode :files files
                                                :context-type (when ctx
@@ -681,6 +870,8 @@
                 result (strategy/strategy-kill! strat (lifecycle/ling-ctx this))]
             (when (:killed? result)
               (ds-lings/remove-slave! id)
+              (disarm-ling-inbox! id)
+              (ling-seq-call 'seq-forget! id)
               ;; Publish agent-kill event via NATS backbone (non-fatal).
               (r/rescue nil
                 (when-let [publish! (requiring-resolve 'hive-mcp.nats.bridge/publish-event!)]
@@ -753,6 +944,7 @@
                  (:provider opts)           (assoc :provider (:provider opts))
                  (:token-budget opts)       (assoc :token-budget (:token-budget opts))
                  (:turn-budget opts)        (assoc :turn-budget (:turn-budget opts))
+                 (:time-budget-ms opts)     (assoc :time-budget-ms (:time-budget-ms opts))
                  (some? (:kg-compress? opts)) (assoc :kg-compress? (:kg-compress? opts))
                  (some? (:verbose? opts))   (assoc :verbose? (:verbose? opts))
                  (:llm-retries opts)        (assoc :llm-retries (:llm-retries opts))

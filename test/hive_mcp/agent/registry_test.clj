@@ -152,6 +152,37 @@
           "a non-consolidated tool stays as declared")
       (is (= "Plain." (:description plain))))))
 
+(deftest a-consolidated-root-names-the-addon-params-it-does-not-list
+  (testing "a ling that sees only the open schema can still find a contributed
+            command's params (WEB-TOOL-DISCOVERY): they are named per command"
+    (hive-addon.registry.commands/contribute!
+     "registry-test-web" :registry-test-addon
+     {"search" {:handler identity
+                :params {"query" {:type "string"} "categories" {:type "array"}
+                         "scrape_results" {:type "boolean"}}}
+      "scrape" {:handler identity :params {"url" {:type "string"}}}
+      "bare"   {:handler identity}})
+    (try
+      (reg/register! [{:name "registry-test-web" :consolidated true :description "Web."
+                       :inputSchema {:type "object"
+                                     :properties {"command" {:type "string"} "query" {:type "string"}}
+                                     :required ["command"]}
+                       :handler identity}
+                      {:name "registry-test-plain-root" :consolidated true :description "Root."
+                       :inputSchema {:type "object" :properties {"command" {:type "string"}}}
+                       :handler identity}])
+      (let [by-name (into {} (map (juxt :name identity)) (reg/get-schemas nil))
+            desc    (:description (by-name "registry-test-web"))]
+        (is (clojure.string/includes? desc "command='<cmd> help'"))
+        (is (clojure.string/ends-with?
+             desc " Addon params not listed: scrape (url); search (categories, scrape_results).")
+            "listed params (query) are not repeated; a command with none is left out")
+        (is (not (clojure.string/includes? (:description (by-name "registry-test-plain-root"))
+                                           "Addon params"))
+            "a root with no contributions says nothing more"))
+      (finally
+        (hive-addon.registry.commands/retract! "registry-test-web" :registry-test-addon)))))
+
 (deftest tool-registry-overwrite-tool
   (testing "Registering tool with same name overwrites"
     (reg/register! [{:name "dup-tool" :description "Original" :handler identity}])
