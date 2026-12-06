@@ -14,6 +14,7 @@
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
             [hive-mcp.agent.openrouter :as llm-registry]
             [hive-mcp.agent.provider.preflight :as provider-preflight]
+            [hive-mcp.agent.tier-route :as tier-route]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.knowledge-graph.scope :as kg-scope]
             [hive-spi.swarm.guards :as guards]
@@ -395,6 +396,43 @@
 
 (m/=> kanban-claim-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
 
+(defn- shout-tier-transition!
+  "Notify port of tier routing: one hivemind shout per chain transition."
+  [{:keys [event tier route skipped]}]
+  (when-let [shout! (requiring-resolve 'hive-mcp.hivemind.core/shout!)]
+    (shout! "coordinator" :progress
+            {:task "tier-route"
+             :message (str "tier " (clojure.core/name tier)
+                           (if (= event :fell-through)
+                             (str " fell through to its last route " route ": "
+                                  (str/join ", " (map #(str (:route %) " " (clojure.core/name (:reason %)))
+                                                      skipped)))
+                             (str " recovered: now on " route)))})))
+
+(def ^:dynamic *tier-chooser*
+  "Port: (fn [tier]) -> tier-route Choice for a spawn's economy tier.
+   Rebound by tests."
+  (fn [tier] (tier-route/choose! tier {:notify shout-tier-transition!})))
+
+(defn tier-model
+  "The model a spawn of WORKER-TIER runs, and the tier routing behind it.
+   cheap always takes its chain's route (a requested model is ignored);
+   frontier keeps a requested model, else takes its chain's route; no tier
+   keeps the request. CHOOSE is the `*tier-chooser*` port. Answers
+   {:model m :tier-route choice-or-nil}; throws when the chain has no usable
+   route."
+  [worker-tier model choose]
+  (if (or (nil? worker-tier) (and (= :frontier worker-tier) (not (str/blank? model))))
+    {:model model :tier-route nil}
+    (let [choice (choose worker-tier)]
+      (when-not (:route choice)
+        (throw (ex-info (str "tier " (clojure.core/name worker-tier)
+                             " has no usable route: "
+                             (str/join "; " (map #(str (:route %) " " (clojure.core/name (:reason %)))
+                                                 (:skipped choice))))
+                        {:tier worker-tier :skipped (:skipped choice)})))
+      {:model (:route choice) :tier-route choice})))
+
 (defn- spawn-request-context
   "Collect the request-derived values of a spawn, in their original read order."
   [{:keys [type name cwd presets model provider tier token_budget project_id] :as params}]
@@ -410,9 +448,11 @@
           brief (or (spawn-brief params)
                     (when (:resume loop-params)
                       "Continue the resumed run from where it stopped."))
+          {tier-model-id :model tier-choice :tier-route}
+          (tier-model worker-tier model *tier-chooser*)
           resolved (llm-registry/resolve-provider-model
-                    {:provider provider
-                     :model (if (= :cheap worker-tier) nil model)
+                    {:provider (if tier-choice nil provider)
+                     :model tier-model-id
                      :agent-type agent-type})
           seed-model (:model resolved)
           seed-provider (:provider resolved)
@@ -421,6 +461,7 @@
       {:params params :agent-type agent-type :parent parent
        :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
        :token-budget token-budget :loop-params loop-params :brief brief
+       :tier-route tier-choice
        :seed-model seed-model :seed-provider seed-provider :agent-id agent-id
        :presets presets :cwd cwd :project-id effective-project-id})))
 
@@ -560,7 +601,7 @@
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
            seed-model seed-provider token-budget brief params presets-vec project-id
-           child-grant]}]
+           child-grant tier-route]}]
   (mcp-json
    (cond-> {:success true :agent-id slave-id :type :ling :parent parent
             :spawn-mode mode :provider routed-provider :model routed-model
@@ -570,6 +611,7 @@
             :project-id project-id}
      choice (assoc :router-choice (select-keys choice [:pool :strategy :work-class]))
      child-grant (assoc :grant child-grant)
+     tier-route (assoc :tier-route (select-keys tier-route [:route :chain :skipped :fell-through?]))
      (nil? brief) (assoc :warning (str "Spawned with no task: the ling has no brief "
                                        "and will idle until `agent dispatch` sends one.")))))
 
