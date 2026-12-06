@@ -576,7 +576,7 @@
 ;;; -----------------------------------------------------------------------------
 
 (defn new-chat-run-id
-  "A fresh chat-point run id, the shape hive-agent's chat-point/new-run-id
+  "A fresh chat-point run id, the shape the agent addon's chat-point/new-run-id
    mints (a random UUID string)."
   []
   (str (random-uuid)))
