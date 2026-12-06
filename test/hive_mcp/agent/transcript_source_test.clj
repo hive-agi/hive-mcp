@@ -4,7 +4,7 @@
    over the JSONL / Datalevin layouts in a temp directory, the Datalevin
    reader injected as its `read-dir` fn."
   (:require [clojure.java.io :as io]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [hive-dsl.result :as r]
             [hive-mcp.agent.transcript-source :as ts]
             [hive-schemas.test :refer [deftrifecta-from-schema]]
@@ -70,6 +70,66 @@
         {:keys [opens ops]} (counting-ops {:live-writers (fn [_] (if (> (swap! calls inc) 1) [{:slave/id "ag"}] []))})]
     (is (= :transcript/store-busy (:error (ts/read-dir-with ops tmp-store "ag"))))
     (is (zero? @opens) "the re-check right before the open refuses")))
+
+;; A live ling is read through the store its writer registered: hive-agent's
+;; registry (handlers/get-store) is stubbed by :registered; nothing opens,
+;; nothing closes, and the store-decision probes that would answer busy are
+;; never consulted.
+
+(defn- registry-ops
+  "counting-ops whose probes say a live writer holds the dir (busy), plus a
+   stub registry `reg` {agent-id store}; :queried counts reads through it."
+  [reg]
+  (let [{:keys [opens ops]} (counting-ops {:live-writers (fn [_] [{:slave/id "ag"}])})
+        queried (atom [])
+        closes  (atom 0)]
+    {:opens   opens
+     :closes  closes
+     :queried queried
+     :ops     (assoc ops
+                     :registered (fn [aid] (get reg aid))
+                     :close (fn [_] (swap! closes inc))
+                     :query (fn [store aid]
+                              (swap! queried conj [store aid])
+                              (if (= ::closed (:state store))
+                                (throw (ex-info "store closed" {}))
+                                (r/ok [{:turn 7 :via :registered}]))))}))
+
+(deftest a-live-ling-reads-through-its-registered-store-test
+  (let [{:keys [opens closes queried ops]} (registry-ops {"ag" {:dir tmp-store}})]
+    (is (= :busy (ts/store-decision ops tmp-store)) "without the registry this store is busy")
+    (is (= [{:turn 7 :via :registered}] (:ok (ts/read-dir-with ops tmp-store "ag"))))
+    (is (zero? @opens) "nothing is opened")
+    (is (zero? @closes) "the writer's store is never closed")
+    (is (= [[{:dir tmp-store} "ag"]] @queried))))
+
+(deftest a-registered-store-without-a-dir-is-read-test
+  (let [{:keys [opens ops]} (registry-ops {"ag" {:kind :jsonl-like}})]
+    (is (= [{:turn 7 :via :registered}] (:ok (ts/read-dir-with ops tmp-store "ag"))))
+    (is (zero? @opens))))
+
+(deftest a-split-store-is-matched-by-its-structural-dir-test
+  (let [{:keys [ops]} (registry-ops {"ag" {:structural {:dir tmp-store} :index {}}})]
+    (is (= tmp-store (ts/store-dir-of {:structural {:dir tmp-store} :index {}})))
+    (is (= [{:turn 7 :via :registered}] (:ok (ts/read-dir-with ops tmp-store "ag"))))))
+
+(deftest the-registry-falls-back-to-store-decision-test
+  (doseq [[why reg]
+          [["the registry holds no store for the agent" {}]
+           ["the registered store writes another dir" {"ag" {:dir (str tmp-store "-elsewhere")}}]
+           ["the registered store was closed before the query" {"ag" {:dir tmp-store :state ::closed}}]]]
+    (let [{:keys [opens ops]} (registry-ops reg)]
+      (is (= :transcript/store-busy (:error (ts/read-dir-with ops tmp-store "ag"))) why)
+      (is (zero? @opens) why)))
+  (testing "no registry at all (hive-agent absent): the decision alone answers"
+    (let [{:keys [opens ops]} (counting-ops {:live-writers (fn [_] [])})]
+      (is (= [{:turn 1}] (:ok (ts/read-dir-with (assoc ops :registered nil) tmp-store "ag"))))
+      (is (= 1 @opens)))))
+
+(deftest registered-store-fn-is-soft-test
+  (let [f (ts/registered-store-fn)]
+    (is (or (nil? f) (ifn? f)) "nil without hive-agent, a lookup fn with it")
+    (when f (is (nil? (f (str "no-such-agent-" (random-uuid))))))))
 
 (defrecord StubSource [label listing entries]
   ts/TranscriptSource
