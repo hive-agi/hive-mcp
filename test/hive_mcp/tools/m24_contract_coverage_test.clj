@@ -43,8 +43,10 @@
     ;; format-command-help, format-documented-help) + composite command docs
     ;; and fallback (specs->input-schema, command-docs, response-text,
     ;; response-error?, fallback-answer) (#780)
-    (is (= 154 (count (:universe report))) "every public defn of the batch")
-    (is (= 154 (count (:covered report))))))
+    ;; 156 = 154 + memory-kanban compact-view, compact? (RS2-K1 kanban get
+    ;; verbosity=compact)
+    (is (= 156 (count (:universe report))) "every public defn of the batch")
+    (is (= 156 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss

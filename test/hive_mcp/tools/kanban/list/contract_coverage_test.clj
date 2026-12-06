@@ -20,8 +20,9 @@
 
 (deftest tools-kanban-list-gate-is-not-vacuous
   (let [report (coverage/coverage {:paths [list-dir]})]
-    (is (= 16 (count (:universe report))) "list/plan 14 + list/source 2")
-    (is (= 16 (count (:covered report))))))
+    (is (= 19 (count (:universe report)))
+        "list/plan 17 (claimed-by-filter, claimed-by?, select-claimed-by added by RS2-K1) + list/source 2")
+    (is (= 19 (count (:covered report))))))
 
 (deftest seq-source-contract-is-registered
   (is (some? (get-in (m/function-schemas) ['hive-mcp.tools.kanban.list.source '->seq-source])))
