@@ -280,7 +280,7 @@
          (refs/k8s-argv (refs/parse-k8s-id "sisf/staging-pg-ro/url") "blw")))
   (testing "a k8s secret is read through the process port and base64-decoded"
     (binding [refs/*process* (reify b/IProcessRunner
-                               (run-process! [_ argv opts]
+                               (run-process! [_ _argv opts]
                                  (is (= 5000 (:timeout-ms opts)))
                                  {:exit 0 :out (.encodeToString (java.util.Base64/getEncoder)
                                                                 (.getBytes "postgres://x"))}))]
