@@ -30,6 +30,8 @@
             [hive-mcp.agent.ling.spawn :as spawn-impl]
             [hive-mcp.system.heap-admission :as heap-admission]
             [hive-mcp.extensions.registry :as ext]
+            [hive-mcp.agent.card-brief :as card-brief]
+            [hive-spi.kanban.registry :as kanban-port]
             [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -341,6 +343,133 @@
                       {:param "prompt"}))
       (or t p))))
 
+;;; =============================================================================
+;;; Card as brief
+;;; =============================================================================
+
+(def ^:dynamic *card-edges*
+  "1-arg port: the KG edges touching card ID, both directions, each a map
+   with :kg-edge/from :kg-edge/to :kg-edge/relation. Rebound by tests."
+  (fn [id]
+    (when-let [from (requiring-resolve 'hive-mcp.knowledge-graph.edges/get-edges-from)]
+      (concat (from id)
+              ((requiring-resolve 'hive-mcp.knowledge-graph.edges/get-edges-to) id)))))
+
+(def ^:dynamic *memory-entry*
+  "1-arg port: the memory entry with ID ({:type :content ...}), or nil.
+   Read only for the cards' linked plan. Rebound by tests."
+  (fn [id] ((requiring-resolve 'hive-mcp.vectordb.facade/get-entry-by-id) id)))
+
+(def ^:private max-plan-reads
+  "How many incoming depends-on sources a card brief reads looking for its plan."
+  5)
+
+(defn- plan-entry?
+  [entry]
+  (= "plan" (some-> (:type entry) clojure.core/name)))
+
+(defn card-links
+  "Pure: the ids a card links in EDGES (other end of each edge touching
+   CARD-ID, in edge order, distinct) and the candidate plan ids, the sources
+   of an incoming depends-on edge (plan-to-kanban writes plan --depends-on-->
+   card)."
+  [card-id edges]
+  (let [other (fn [{:kg-edge/keys [from to]}] (if (= from card-id) to from))]
+    {:linked (->> edges (map other) (remove #(or (nil? %) (= card-id %))) distinct vec)
+     :plan-candidates (->> edges
+                           (filter #(and (= card-id (:kg-edge/to %))
+                                         (= :depends-on (keyword (clojure.core/name
+                                                                  (or (:kg-edge/relation %) ""))))))
+                           (map :kg-edge/from) distinct vec)}))
+
+(m/=> card-links [:=> [:cat :any [:maybe [:sequential :map]]]
+                  [:map [:linked [:vector :any]] [:plan-candidates [:vector :any]]]])
+
+(defn card-refusal
+  "The refusal a spawn on card CARD-ID answers when the card cannot be read,
+   as data: never a nil brief."
+  [card-id why]
+  {:success  false
+   :refused  true
+   :reason   "card-unreadable"
+   :card     card-id
+   :message  (str "Spawn refused: kanban card " card-id " cannot be read (" why "), "
+                  "so the ling would start with no brief. Check the id with "
+                  "`project kanban get task_id=" card-id "`, or pass task.")})
+
+(m/=> card-refusal [:=> [:cat :any :string]
+                    [:map [:success [:= false]] [:refused [:= true]] [:reason :string]
+                     [:card :any] [:message :string]]])
+
+(defn default-card-brief
+  "Core's :spawn/card-brief: {:brief text} for card CARD-ID read through the
+   kanban port, rendered by hive-mcp.agent.card-brief/render with the ids it
+   links in the KG and, when a linked plan memory has one, the plan's 'Rules
+   for every card' section. {:refused map} when the card cannot be read. A
+   KG or memory read that fails only drops the links or the rules."
+  [card-id _params]
+  (let [card (swallow/attempt (kanban-port/get-task card-id))]
+    (if-not (and (map? card) (:id card) (not (contains? card :error)))
+      {:refused (card-refusal card-id "no such card, or the kanban store is unreachable")}
+      (let [{:keys [linked plan-candidates]}
+            (card-links card-id (vec (or (swallow/attempt (*card-edges* card-id)) [])))
+            plan (some (fn [id]
+                         (let [e (swallow/attempt (*memory-entry* id))]
+                           (when (plan-entry? e) (assoc e :id (or (:id e) id)))))
+                       (take max-plan-reads plan-candidates))]
+        {:brief (card-brief/render card
+                                   {:linked  linked
+                                    :plan-id (:id plan)
+                                    :rules   (card-brief/rules-section (:content plan))})}))))
+
+(m/=> default-card-brief [:=> [:cat :any :any]
+                          [:or [:map [:brief :string]] [:map [:refused :map]]]])
+
+(defn card-brief
+  "The card brief of a spawn on CARD-ID: the :spawn/card-brief extension when
+   registered, else `default-card-brief`. {:brief s} or {:refused map}; an
+   extension that throws or answers anything else is a refusal."
+  [card-id params]
+  (let [f   (or (ext/get-extension :spawn/card-brief) default-card-brief)
+        out (try (f card-id params) (catch Throwable t {:error (ex-message t)}))]
+    (cond
+      (and (map? out) (string? (:brief out)) (not (str/blank? (:brief out)))) out
+      (and (map? out) (map? (:refused out))) out
+      :else {:refused (card-refusal card-id (str "the card brief provider answered "
+                                                 (pr-str (if (map? out) (or (:error out) out) out))))})))
+
+(m/=> card-brief [:=> [:cat :any :any] [:or [:map [:brief :string]] [:map [:refused :map]]]])
+
+(defn card-of-record-line
+  "The line a task given WITH a card gains: the card stays the brief of record."
+  [card-id]
+  (str "Card " card-id " is the brief of record."))
+
+(defn resolve-brief
+  "The brief a spawn carries and where it came from.
+   - task or prompt (`spawn-brief`) with no card: that text, :source :task.
+   - task or prompt WITH kanban_task_id: the text plus one line naming the
+     card as the brief of record, :source :task.
+   - neither, with kanban_task_id and no resume: the card brief, :source :card,
+     or {:refused map} when the card cannot be read.
+   - neither, with a resume: the resume line (the run carries its brief).
+   - nothing: {:brief nil}.
+   RESUME? is whether the request resumes a chat-point run."
+  [params resume?]
+  (let [t    (spawn-brief params)
+        card (let [c (:kanban_task_id params)] (when-not (str/blank? (str c)) (str c)))]
+    (cond
+      (and t card) {:brief (str t "\n\n" (card-of-record-line card)) :source :task}
+      t            {:brief t :source :task}
+      resume?      {:brief "Continue the resumed run from where it stopped." :source :resume}
+      card         (let [{:keys [brief refused]} (card-brief card params)]
+                     (if refused {:refused refused} {:brief brief :source :card}))
+      :else        {:brief nil})))
+
+(m/=> resolve-brief [:=> [:cat [:maybe :map] :any]
+                     [:or [:map [:brief [:maybe :string]] [:source {:optional true} :keyword]]
+                      [:map [:refused :map]]]])
+
 (def ^:dynamic *grant-domain*
   "0-arg port: the grant domain fns (hive-mcp.agent.grant/domain), or nil
    when the hive-agent addon is not loaded. Rebound by tests."
@@ -407,9 +536,10 @@
     (let [worker-tier (normalize-tier tier)
           token-budget (normalize-token-budget token_budget)
           loop-params (loop-opts params)
-          brief (or (spawn-brief params)
-                    (when (:resume loop-params)
-                      "Continue the resumed run from where it stopped."))
+          {brief :brief brief-source :source card-refused :refused}
+          (resolve-brief params (some? (:resume loop-params)))
+          _ (when card-refused
+              (throw (ex-info (:message card-refused) {:spawn/refusal card-refused})))
           resolved (llm-registry/resolve-provider-model
                     {:provider provider
                      :model (if (= :cheap worker-tier) nil model)
@@ -421,6 +551,7 @@
       {:params params :agent-type agent-type :parent parent
        :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
        :token-budget token-budget :loop-params loop-params :brief brief
+       :brief-source brief-source
        :seed-model seed-model :seed-provider seed-provider :agent-id agent-id
        :presets presets :cwd cwd :project-id effective-project-id})))
 
@@ -494,9 +625,15 @@
         mode (choose-spawn-mode! spawn_mode)
         normalized-agents (normalize-agent-definitions agents)
         construction {:mode mode :presets presets-vec :agents normalized-agents}
-        ling-agent (ling/->ling agent-id (ling-construction-options context construction))]
-    (assoc context :ling-agent ling-agent :mode (:spawn-mode ling-agent)
-           :presets-vec presets-vec)))
+        ling-agent (ling/->ling agent-id (ling-construction-options context construction))
+        run-id (spawn-impl/card-chat-run-id
+                (:kanban_task_id params) (:chat-run-id ling-agent)
+                (headless-registry/headless-capabilities (:spawn-mode ling-agent))
+                spawn-impl/new-chat-run-id)
+        ling-agent (cond-> ling-agent run-id (assoc :chat-run-id run-id))]
+    (cond-> (assoc context :ling-agent ling-agent :mode (:spawn-mode ling-agent)
+                   :presets-vec presets-vec)
+      run-id (assoc :run-id run-id))))
 
 (defn- ensure-ling-preflight!
   [{:keys [mode loop-params]}]
@@ -560,7 +697,7 @@
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
            seed-model seed-provider token-budget brief params presets-vec project-id
-           child-grant]}]
+           child-grant run-id brief-source]}]
   (mcp-json
    (cond-> {:success true :agent-id slave-id :type :ling :parent parent
             :spawn-mode mode :provider routed-provider :model routed-model
@@ -570,6 +707,9 @@
             :project-id project-id}
      choice (assoc :router-choice (select-keys choice [:pool :strategy :work-class]))
      child-grant (assoc :grant child-grant)
+     run-id (assoc :run-id run-id)
+     (:kanban_task_id params) (assoc :kanban-task-id (:kanban_task_id params))
+     (= :card brief-source) (assoc :brief-source brief-source)
      (nil? brief) (assoc :warning (str "Spawned with no task: the ling has no brief "
                                        "and will idle until `agent dispatch` sends one.")))))
 
@@ -580,8 +720,12 @@
       (-> params spawn-request-context prepare-spawn! spawn-at-boundary!
           (doto log-spawned-ling!) spawn-response)
       (catch Exception e
-        (log/error "Failed to spawn agent" {:type agent-type :error (ex-message e)})
-        (mcp-error (str "Failed to spawn " (clojure.core/name agent-type) ": " (ex-message e)))))))
+        (if-let [refusal (:spawn/refusal (ex-data e))]
+          (do (log/warn "Spawn refused" (dissoc refusal :message))
+              (mcp-json refusal))
+          (do (log/error "Failed to spawn agent" {:type agent-type :error (ex-message e)})
+              (mcp-error (str "Failed to spawn " (clojure.core/name agent-type) ": "
+                              (ex-message e)))))))))
 
 (defn handle-spawn
   "Spawn a new ling agent.
