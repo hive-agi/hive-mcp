@@ -368,23 +368,31 @@
 
 (defn- run-enrichment!
   "Fire the optional :cu/a enrichment addon. No-op when the bundle is
-   unavailable or the extension is absent."
-  [{:keys [bundle directory project-id caller-id buckets metadata]}]
+   unavailable or the extension is absent.
+
+   The addon is told `:private?`, and the call runs under `pv/in-view` so the
+   private binding reaches the future the addon fires (the addon is
+   fire-and-forget). A private catchup's enrichment therefore neither reads
+   nor fills the process-global enrichment caches, and its piggyback blocks
+   are buffered under the private flag instead of a shared one."
+  [{:keys [bundle directory project-id caller-id buckets metadata private?]}]
   (when (outcome/available? bundle)
     (when-let [enrich-fn (ext/get-extension :cu/a)]
-      (enrich-fn {:directory           directory
-                  :project-id          project-id
-                  :caller-id           caller-id
-                  :decisions           (:decisions-base metadata)
-                  :decisions-raw       (:decisions buckets)
-                  :conventions         (:conventions-base metadata)
-                  :conventions-raw     (:conventions buckets)
-                  :sessions            (:sessions-meta metadata)
-                  :sessions-raw        (:sessions buckets)
-                  :axioms              (:axioms buckets)
-                  :principles          (:principles buckets)
-                  :priority-principles (:priority-principles buckets)
-                  :priority-conventions (:priority-conventions buckets)}))))
+      (pv/in-view private?
+                  #(enrich-fn {:directory            directory
+                               :project-id           project-id
+                               :caller-id            caller-id
+                               :private?             private?
+                               :decisions            (:decisions-base metadata)
+                               :decisions-raw        (:decisions buckets)
+                               :conventions          (:conventions-base metadata)
+                               :conventions-raw      (:conventions buckets)
+                               :sessions             (:sessions-meta metadata)
+                               :sessions-raw         (:sessions buckets)
+                               :axioms               (:axioms buckets)
+                               :principles           (:principles buckets)
+                               :priority-principles  (:priority-principles buckets)
+                               :priority-conventions (:priority-conventions buckets)})))))
 
 ;; -----------------------------------------------------------------------------
 ;; Boundary: cursor hygiene
@@ -449,9 +457,12 @@
 ;; -----------------------------------------------------------------------------
 
 (defn- enqueue-piggyback!
+  "Enqueue this caller's piggyback entries; nothing is enqueued for a private catchup without a caller id."
   [{:keys [raw-caller-id piggyback-entries context-refs private?]}]
   (when (and (seq piggyback-entries)
-             (not (and private? (= "coordinator" raw-caller-id))))
+             (not (and private?
+                       (= (ctx-id/caller-id-key (ctx-id/parse-caller-id raw-caller-id))
+                          (ctx-id/caller-id-key (ctx-id/parse-caller-id "coordinator"))))))
     (memory-piggyback/enqueue! raw-caller-id
                                (mapv fmt/cap-piggyback-entry piggyback-entries)
                                context-refs
@@ -541,6 +552,7 @@
                             :directory directory
                             :project-id project-id
                             :caller-id caller-id
+                            :private? private?
                             :buckets buckets
                             :metadata metadata})
         {:keys [raw-caller-id piggyback-agent-id]} (caller-identity caller-id project-id)

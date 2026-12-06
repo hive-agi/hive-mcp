@@ -825,11 +825,30 @@
            (drain-fn caller-id)))))
 
 (defn- retain-deferred-catchup!
-  "Boundary: keep `defer` blocks buffered for `caller-id`, or clear the buffer."
-  [caller-id defer]
-  (swap! pending-catchup (fn [m]
-                           (if (seq defer) (assoc m caller-id defer)
-                               (dissoc m caller-id)))))
+  "Boundary: keep `defer` blocks buffered for `caller-id`, or clear the buffer.
+   A private run with no caller id is never retained: its key is the shared
+   \"coordinator\", where another caller would drain its blocks. See
+   `private-shared-buffer?`."
+  [caller-id defer private-shared?]
+  (when-not private-shared?
+    (swap! pending-catchup (fn [m]
+                             (if (seq defer) (assoc m caller-id defer)
+                                 (dissoc m caller-id))))))
+
+(defn- private-shared-buffer?
+  "True when this response belongs to a private run with no caller id of its
+   own, so any buffer it leaves would sit under the shared \"coordinator\" key
+   where the next caller adopts or drains it. Mirrors catchup's N4 guard in
+   enqueue-piggyback! (catchup.clj): the caller id collapses to \"coordinator\"
+   when the transport sent none, and `:catchup/private-view?` names the
+   private run. Never throws: a provider that fails counts as shared, which
+   keeps today's behaviour rather than guessing."
+  [caller-id request-ctx]
+  (and (= "coordinator" caller-id)
+       (let [pv-fn (ext/get-extension :catchup/private-view?)]
+         (boolean (when pv-fn
+                    (try (pv-fn caller-id (:project-id request-ctx))
+                         (catch Exception _ false)))))))
 
 (defn- drain-catchup-piggyback
   "Drain the `:cu/piggyback-drain` enrichment channel for this response.
@@ -851,7 +870,8 @@
               all (or (seq prior)
                       (seq (call-catchup-provider caller-id request-ctx)))
               [deliver defer] (fit-catchup-blocks all budget)]
-          (retain-deferred-catchup! caller-id defer)
+          (retain-deferred-catchup! caller-id defer
+                                    (private-shared-buffer? caller-id request-ctx))
           (when (seq deliver) deliver))
         (catch Exception e
           (log/debug "catchup-piggyback drain failed:" (.getMessage e))
