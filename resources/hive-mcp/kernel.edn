@@ -247,7 +247,6 @@
    hive-mcp.swarm.adapters.messaging
    hive-mcp.swarm.adapters.store-hooks
    hive-mcp.swarm.bootstrap.datahike
-   hive-mcp.swarm.bootstrap.datahike-driver
    hive-mcp.swarm.bootstrap.factory
    hive-mcp.swarm.bootstrap.noop
    hive-mcp.swarm.bootstrap.protocol
@@ -257,9 +256,6 @@
    hive-mcp.swarm.claim.registry
    hive-mcp.swarm.claim.span
    hive-mcp.swarm.coordinator
-   hive-mcp.swarm.datalevin.connection
-   hive-mcp.swarm.datalevin.driver
-   hive-mcp.swarm.datalevin.schema
    hive-mcp.swarm.datascript
    hive-mcp.swarm.datascript.connection
    hive-mcp.swarm.datascript.coordination
@@ -275,12 +271,9 @@
    hive-mcp.swarm.delegate
    hive-mcp.swarm.digest
    hive-mcp.swarm.event-bridge
-   hive-mcp.swarm.ledger.default
    hive-mcp.swarm.lifecycle.boot-reconcile
-   hive-mcp.swarm.lifecycle.sweep
    hive-mcp.swarm.lifecycle.terminal-sweep
    hive-mcp.swarm.logic
-   hive-mcp.swarm.logic.predicates
    hive-mcp.swarm.protocol
    hive-mcp.swarm.registry
    hive-mcp.swarm.sync
@@ -303,12 +296,6 @@
    hive-mcp.tools.swarm.collect
    hive-mcp.tools.swarm.core
    hive-mcp.tools.swarm.dispatch
-   hive-mcp.tools.swarm.jvm
-   hive-mcp.tools.swarm.jvm.classifier
-   hive-mcp.tools.swarm.jvm.memory
-   hive-mcp.tools.swarm.jvm.orphan
-   hive-mcp.tools.swarm.jvm.parser
-   hive-mcp.tools.swarm.jvm.summary
    hive-mcp.tools.swarm.lifecycle
    hive-mcp.tools.swarm.prompt
    hive-mcp.tools.swarm.registry

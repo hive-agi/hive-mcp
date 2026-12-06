@@ -20,7 +20,6 @@
             [hive-mcp.swarm.datascript.registry :as registry]
             [hive-mcp.swarm.datascript.schema :as s]
             [hive-mcp.swarm.delegate :as delegate]
-            [hive-mcp.swarm.ledger.default :as ledger]
             [hive-spi.swarm.ledger :as ledger-port]
             [hive-schemas.test :as hst]
             [hive-test.golden :as golden]
@@ -71,12 +70,15 @@
   [f]
   (lings/reset-stdout-buffers!)
   (reset! ledger-events [])
-  (ledger/set-store! (recording-ledger))
+  ;; The hive-mcp.swarm.ledger.default shim is gone (HAD-1): drive the
+  ;; process-default ledger in hive-agent directly, late-bound so this
+  ;; namespace still loads on a classpath without it.
+  ((requiring-resolve 'hive-agent.swarm.ledger.default/set-store!) (recording-ledger))
   (try
     (conn/with-test-conn (conn/create-conn) (fn [] (build!) (f)))
     (finally
       (lings/reset-stdout-buffers!)
-      (ledger/reset-store!))))
+      ((requiring-resolve 'hive-agent.swarm.ledger.default/reset-store!)))))
 
 (use-fixtures :each isolated)
 
