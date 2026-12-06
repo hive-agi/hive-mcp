@@ -207,6 +207,18 @@
           (is (= "plain note" (:content note)))
           (is (false? (:is_kanban note))))))))
 
+(deftest a-verbosity-of-another-type-answers-the-full-shape
+  (testing "compact? is false and does not throw for true, 1, a map or a symbol"
+    (doseq [v [true false 1 1.5 {} [] 'compact]]
+      (is (false? (mk/compact? {:verbosity v})) (pr-str v))))
+  (testing "kanban get with such a verbosity answers the full envelope"
+    (with-store [(card "g-7" "Card" "doing" nil)]
+      (fn []
+        (doseq [v [true 1]]
+          (let [full (get-card {:task_id "g-7" :verbosity v})]
+            (is (= "kanban" (:store full)) (pr-str v))
+            (is (map? (:content full)) (pr-str v))))))))
+
 (def ^:private step-context
   {:plan-step-id "routed-1" :execution {:provider "openai" :model "test-model"}})
 

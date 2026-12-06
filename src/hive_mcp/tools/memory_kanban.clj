@@ -554,9 +554,10 @@
 
 (defn compact?
   "True iff a `kanban get` asks for the compact view (`verbosity` compact,
-   any case)."
+   any case, as a string or keyword). Any other value, including one that is
+   neither a string nor a keyword (true, 1), is false: the full shape."
   [{:keys [verbosity]}]
-  (boolean (and (some? verbosity)
+  (boolean (and (or (string? verbosity) (keyword? verbosity))
                 (= compact-verbosity (str/lower-case (str/trim (name verbosity)))))))
 
 (m/=> compact? [:=> [:cat [:maybe :map]] :boolean])
