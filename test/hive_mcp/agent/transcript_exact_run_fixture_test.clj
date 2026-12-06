@@ -251,16 +251,18 @@
 ;; final while its turn count spans both runs.
 ;; =============================================================================
 
+;; Real reused runs RESTART their turn counter at 0 (bb-ling :start-turn 0),
+;; so turn 0 appears twice and no turn-based split is sound.
 (def ^:private run-1
-  [{:transcript/agent-id agent-id :transcript/turn 1 :transcript/role :user
+  [{:transcript/agent-id agent-id :transcript/turn 0 :transcript/role :user
     :transcript/content "run 1: first prompt"}
-   {:transcript/agent-id agent-id :transcript/turn 2 :transcript/role :assistant
+   {:transcript/agent-id agent-id :transcript/turn 1 :transcript/role :assistant
     :transcript/content "FINAL run 1"}])
 
 (def ^:private run-2
-  [{:transcript/agent-id agent-id :transcript/turn 3 :transcript/role :user
+  [{:transcript/agent-id agent-id :transcript/turn 0 :transcript/role :user
     :transcript/content "run 2: first prompt"}
-   {:transcript/agent-id agent-id :transcript/turn 4 :transcript/role :assistant
+   {:transcript/agent-id agent-id :transcript/turn 1 :transcript/role :assistant
     :transcript/content "FINAL run 2"}])
 
 (deftest f-re-used-agent-id-is-ambiguous-and-has-no-run-selector-test
@@ -271,22 +273,99 @@
     (is (r/ok? res))
     (testing "the reader returns BOTH runs merged: one store dir, one agent id"
       (is (= 4 (count (:ok res))))
-      (is (= [1 2 3 4] (mapv :transcript/turn (:ok res))))
+      (is (= [0 1 0 1] (mapv :transcript/turn (:ok res)))
+          "a reused id RESTARTS its turn counter: turn 0 appears twice")
       (is (= ["FINAL run 1" "FINAL run 2"]
              (mapv :transcript/content (filter #(= :assistant (:transcript/role %)) (:ok res))))))
-    (testing "the persisted entry schema carries NO run/chat-point id: no exact run is selectable"
-      (is (every? #(not-any? (fn [k] (contains? #{:transcript/run-id :run-id
-                                                  :chat-point/run-id :transcript/run_id}
-                                                k))
-                             (keys %))
-                  (:ok res))
-          "entries name no run: the store is keyed by agent-id alone, so a re-used id is ambiguous"))
-    (testing "`report` answers the NEWEST run's final while its counts span BOTH runs"
-      (let [report (transcript/final-report agent-id (:ok res))]
-        (is (= "FINAL run 2" (:final-text report)))
-        (is (= 4 (:turns report))
-            "turns span both runs: the report is merged, not run-scoped")
-        (is (= 4 (:entries report)))))))
+    (testing "legacy rows carry no run id"
+      (is (not-any? #(contains? % :transcript/run-id) (:ok res))))
+    (testing "`report` on legacy rows of a reused id is an EXPLICIT ambiguous status, never the newest final passed off as THE run's"
+      (let [report (transcript/final-report agent-id (:ok res) {:known-runs ["run-A" "run-B"]})]
+        (is (= :transcript/ambiguous-runs (:status report)))
+        (is (true? (:incomplete? report)))
+        (is (= ["run-A" "run-B"] (:run-ids report)))))
+    (testing "asking for one run of legacy rows is unattributed, with no payload: never split on turn 0"
+      (let [report (transcript/final-report agent-id (:ok res)
+                                            {:run-id "run-A" :known-runs ["run-A" "run-B"]})]
+        (is (= :transcript/run-unattributed (:status report)))
+        (is (nil? (:final-text report)))
+        (is (zero? (:entries report)))))
+    (testing "through the public MCP `report`: same explicit status, run_ids listed"
+      (let [b (body (transcript/handle-transcript
+                     {:source (stub-source (:ok res))
+                      :runs   {:list-runs (constantly (r/ok [{:run-id "run-A" :agent-id agent-id}
+                                                             {:run-id "run-B" :agent-id agent-id}
+                                                             {:run-id "run-Z" :agent-id "other"}]))
+                               :run-tip   (constantly (r/ok nil))}}
+                     {:command "report" :agent_id agent-id}))]
+        (is (= "transcript/ambiguous-runs" (:status b)))
+        (is (= ["run-A" "run-B"] (:run-ids b)))))))
+
+;; =============================================================================
+;; (j) STAMPED RUNS  —  exact-run readback by :transcript/run-id
+;;
+;; Rows written after the hive-agent writer stamps :transcript/run-id (the
+;; run's chat-point id). Two runs on ONE agent id, turn 0 twice: run_id
+;; partitions them exactly; without run_id the answer is explicit.
+;; =============================================================================
+
+(defn- stamped [run turn role content]
+  {:transcript/agent-id agent-id :transcript/run-id run :transcript/turn turn
+   :transcript/role role :transcript/content content})
+
+(def ^:private two-stamped-runs
+  [(stamped "run-ONE" 0 :user "one: prompt")
+   (stamped "run-ONE" 1 :assistant "one: working")
+   (stamped "run-ONE" 2 :assistant "FINAL-ONE")
+   (stamped "run-TWO" 0 :user "two: prompt")
+   (stamped "run-TWO" 1 :assistant "FINAL-TWO")])
+
+(defn- report-call [entries params]
+  (body (transcript/handle-transcript
+         {:source (stub-source entries)
+          :runs   {:list-runs (constantly (r/ok [{:run-id "run-ONE" :agent-id agent-id}
+                                                 {:run-id "run-TWO" :agent-id agent-id}]))
+                   :run-tip   (constantly (r/ok nil))}}
+         (merge {:command "report" :agent_id agent-id} params))))
+
+(deftest j-stamped-runs-are-read-back-exactly-by-run-id-test
+  (testing "run_id selects exactly that run's rows and final"
+    (let [one (report-call two-stamped-runs {:run_id "run-ONE"})
+          two (report-call two-stamped-runs {:run_id "run-TWO"})]
+      (is (= "FINAL-ONE" (:final-text one)))
+      (is (= 3 (:entries one)))
+      (is (= 2 (:turns one)))
+      (is (= "run-ONE" (:run-id one)))
+      (is (nil? (:status one)) "a complete exact run carries no status")
+      (is (= "FINAL-TWO" (:final-text two)))
+      (is (= 2 (:entries two)))
+      (is (= 5 (+ (:entries one) (:entries two))) "the two runs partition the store")))
+  (testing "without run_id two stamped runs are an explicit ambiguity"
+    (let [b (report-call two-stamped-runs {})]
+      (is (= "transcript/ambiguous-runs" (:status b)))
+      (is (true? (:incomplete? b)))
+      (is (= ["run-ONE" "run-TWO"] (:run-ids b)))))
+  (testing "a run id nobody recorded is unknown, never the newest final"
+    (let [b (report-call two-stamped-runs {:run_id "run-NOPE"})]
+      (is (= "transcript/unknown-run" (:status b)))
+      (is (nil? (:final-text b)))))
+  (testing "stamped rows beside legacy rows are ambiguous without run_id"
+    (let [mixed (into [{:transcript/agent-id agent-id :transcript/turn 0
+                        :transcript/role :assistant :transcript/content "LEGACY"}]
+                      (take 3 two-stamped-runs))]
+      (is (= :transcript/ambiguous-runs (:status (transcript/final-report agent-id mixed))))))
+  (testing "ONE stamped run, no run_id: an ordinary report, unchanged"
+    (let [b (report-call (vec (take 3 two-stamped-runs)) {})]
+      (is (= "FINAL-ONE" (:final-text b)))
+      (is (nil? (:status b)))
+      (is (= "run-ONE" (:final-run-id b)))))
+  (testing "legacy rows of a NON-reused id (one recorded run, or none): the old report, unchanged"
+    (doseq [known [[] ["run-ONE"]]]
+      (let [b (transcript/final-report agent-id (final-entries agent-id) {:known-runs known})]
+        (is (= (transcript/final-report agent-id (final-entries agent-id)) b) (pr-str known))
+        (is (= "FINAL: the thing is done" (:final-text b)))
+        (is (not (contains? b :status)))
+        (is (not (contains? b :run-ids)))))))
 
 ;; =============================================================================
 ;; (g) EXPLICIT INCOMPLETE / LOCKED  —  the requirement
