@@ -111,34 +111,50 @@
   [caller-id]
   (spawn-impl/caller-lineage caller-id))
 
+(defn request-caller
+  "The caller id of the request in flight, or nil: the verified caller id of
+   the request first, then the transport-stamped `:_caller_id`, then the
+   request context's asserted caller. Never an argument the agent wrote, so a
+   model-supplied `agent_id` can change nothing here.
+
+   Shared by `spawner` and `effective-parent` so a spawn's recorded parent and
+   its recorded spawner are read through the SAME trust chain and cannot
+   disagree."
+  [{:keys [_caller_id]}]
+  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))]
+    (or (present (request-ctx/current-verified-caller-id))
+        (present _caller_id)
+        (present (request-ctx/current-caller-id)))))
+
 (defn effective-parent
   "The parent a spawn is attributed to. An explicit non-blank `parent` wins.
-   Otherwise the calling agent (`:_caller_id`, stamped on every MCP request by
-   the transport) is the parent, read by `caller-parent`.
+   Otherwise the caller is the parent, read by `request-caller` and reduced by
+   `caller-parent`: the verified caller id of the request in flight, else the
+   transport-stamped `:_caller_id`, else the request context's asserted caller.
+
+   Reading the request context is what makes a nested spawn ownable. A ling
+   that spawns from its own loop reaches this handler in-JVM, so no transport
+   stamps `_caller_id`; the runner binds the ling's own trusted id there (see
+   `hive-mcp.agent.executor/execute-tool`). Without it the child was recorded
+   with no parent at all.
 
    This is routing (whose window the spawn's shouts reach), not trust: an
    explicit `parent` may name any agent, so nothing that grants membership
    reads it. See `spawner`."
-  [{:keys [parent _caller_id]}]
+  [{:keys [parent] :as params}]
   (let [explicit (when-not (str/blank? (str parent)) parent)]
-    (or explicit (caller-parent _caller_id))))
+    (or explicit (caller-parent (request-caller params)))))
 
 (defn spawner
   "Who actually asked for this spawn: the request's caller, never the
-   `parent` param. The verified caller id of the request in flight wins,
-   then the transport-stamped `:_caller_id`, then the request context's
-   asserted caller, each read by `caller-parent`. The empty string when the
-   caller is unknown or root-level.
+   `parent` param. Read by `request-caller` and reduced by `caller-parent`.
+   The empty string when the caller is unknown or root-level.
 
    It is recorded as :slave/spawned-by, and enclave membership (hive-cloak's
    lineage) follows it instead of :slave/parent, so naming a member session as
    `parent` inherits nothing."
-  [{:keys [_caller_id]}]
-  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))
-        caller  (or (present (request-ctx/current-verified-caller-id))
-                    (present _caller_id)
-                    (present (request-ctx/current-caller-id)))]
-    (or (caller-parent caller) "")))
+  [params]
+  (or (caller-parent (request-caller params)) ""))
 
 (defn- normalize-tier
   "Normalize the optional economy role. cheap delegates model selection to the
@@ -714,6 +730,8 @@
 ;; tell a spawn whose spawner is known to be nobody from a row written before
 ;; :slave/spawned-by existed.
 (m/=> spawner [:=> [:cat SpawnParams] :string])
+
+(m/=> request-caller [:=> [:cat SpawnParams] [:maybe :string]])
 
 (m/=> sandbox-decision [:=> [:cat :any] [:maybe [:or :boolean [:= :refused]]]])
 
