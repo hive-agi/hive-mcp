@@ -12,8 +12,8 @@
 
    Owners this adapter cannot answer (lings, coordinators it cannot see) are
    asked of the adapter that was installed BEFORE it, so the one slot of
-   hive-spi.worktree.registry composes: the ling registry adapter of
-   hive-agent and this one each answer what they know. Never throws."
+   hive-spi.worktree.registry composes: the swarm addon's ling registry
+   adapter and this one each answer what they know. Never throws."
   (:require [hive-mcp.channel.audience :as audience]
             [hive-mcp.tools.kanban.claim :as claim]
             [hive-spi.worktree :as wt]

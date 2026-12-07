@@ -245,7 +245,7 @@
   "Install hive-mcp's coordinator adapter into the hive-spi.worktree
    IOwnerLiveness slot (hive-mcp.tools.kanban.owner-liveness). Runs in layer
    1, before the addons, so an addon that installs its own adapter later
-   (hive-agent: lings and park lineage) wraps this one. Non-fatal: without
+   (the swarm addon's ling and park-lineage adapter) wraps this one. Non-fatal: without
    it every owner reads :unknown, which removes nothing."
   []
   (result/rescue-log "install-owner-liveness!" nil
