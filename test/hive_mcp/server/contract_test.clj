@@ -47,7 +47,8 @@
    :exempt {}})
 
 (deftest the-gate-is-not-vacuous
-  (is (= 83  (count (:universe (coverage/coverage {:paths batch-paths}))))))
+  ;; 84 = 83 + HYGIENE-C6 init/install-owner-liveness!
+  (is (= 84  (count (:universe (coverage/coverage {:paths batch-paths}))))))
 
 (deftest every-server-contract-generates-both-sides
   (doseq [ns-sym '[hive-mcp.server.core hive-mcp.server.init hive-mcp.server.lifecycle

@@ -34,8 +34,10 @@
        for a refused claim, below
      * a move whose target equals the current status is NOT a transition: it
        still commits, but emits no temporal record, no movement, no hooks
-     * `:kanban/notify-done` and `:kanban/archive-external` ONLY for a
-       transition INTO `done`
+     * `:kanban/notify-done`, `:kanban/archive-external` and
+       `:kanban/card-done` ONLY for a transition INTO `done`; card-done
+       carries {:task-id :project-id} (hive-spi.kanban/CardDone) and is
+       published on hive-spi.kanban/card-done-subject
      * both carry the POST-transition entry: the archive is a record of the
        COMPLETED task, so it must not be handed the coeffect snapshot whose
        tags and content still say `todo`
@@ -73,7 +75,8 @@
                                                                 :new-status new-status}
                                                    :project-id project-id})
             done?  (assoc :kanban/notify-done      {:entry moved-entry :task-id task-id}
-                          :kanban/archive-external {:entry moved-entry :task-id task-id})))))))
+                          :kanban/archive-external {:entry moved-entry :task-id task-id}
+                          :kanban/card-done        {:task-id task-id :project-id project-id})))))))
 
 (defn claim-fx
   "Pure handler of `:kanban/claim`: record `:owner`'s claim on the card

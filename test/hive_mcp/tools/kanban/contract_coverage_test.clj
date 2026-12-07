@@ -25,7 +25,8 @@
     hive-mcp.tools.kanban.port hive-mcp.tools.kanban.predicates
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
-    hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief])
+    hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief
+    hive-mcp.tools.kanban.owner-liveness])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -40,8 +41,10 @@
     ;; 144 = 145 - filters/->instant: hive-schemas 0.2.5's scanner reads
     ;; `(defn ^:private ...)` as private (0.2.2 looked only at the head), and
     ;; ->instant is a private var. Its m/=> contract stays.
-    (is (= 144 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 144 (count (:covered report))))))
+    ;; 149 = 144 + HYGIENE-C6: effects card-done-payload; owner-liveness
+    ;; coordinator-status, adapter?, liveness, install!
+    (is (= 149 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 149 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

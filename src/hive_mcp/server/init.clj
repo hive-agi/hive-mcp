@@ -241,15 +241,32 @@
 ;; Event System Initialization
 ;; =============================================================================
 
+(defn install-owner-liveness!
+  "Install hive-mcp's coordinator adapter into the hive-spi.worktree
+   IOwnerLiveness slot (hive-mcp.tools.kanban.owner-liveness). Runs in layer
+   1, before the addons, so an addon that installs its own adapter later
+   (hive-agent: lings and park lineage) wraps this one. Non-fatal: without
+   it every owner reads :unknown, which removes nothing."
+  []
+  (result/rescue-log "install-owner-liveness!" nil
+                 (when-let [install! (requiring-resolve 'hive-mcp.tools.kanban.owner-liveness/install!)]
+                   (install!)
+                   (log/info "owner liveness: coordinator adapter installed")
+                   nil)))
+
+(m/=> install-owner-liveness! [:=> [:cat] :nil])
+
 (defn init-events!
-  "Initialize hive-events system (re-frame inspired event dispatch).
+  "Initialize hive-events system (re-frame inspired event dispatch), then
+   the owner-liveness adapter (`install-owner-liveness!`).
    EVENTS-01: Event system must init after hooks but before channel."
   []
   (result/rescue-log "init-events!" nil
                  (ev/init!)
                  (effects/register-effects!)
                  (ev-handlers/register-handlers!)
-                 (log/info "hive-events system initialized")))
+                 (log/info "hive-events system initialized"))
+  (install-owner-liveness!))
 
 (m/=> init-events! [:=> [:cat] :nil])
 

@@ -10,7 +10,8 @@
       :kanban/temporal-record    {:entry-id .. :op .. :data .. :project-id ..}
       :kanban/facade-update      {:task-id .. :payload {:content .. :tags ..}}
       :kanban/notify-done        {:entry .. :task-id ..}   ; only for done transitions
-      :kanban/archive-external   {:entry .. :task-id ..}}  ; only for done transitions
+      :kanban/archive-external   {:entry .. :task-id ..}   ; only for done transitions
+      :kanban/card-done          {:task-id .. :project-id ..}} ; only for done transitions
 
    Soft-delete invariant: there is no `:kanban/facade-delete` effect."
   (:require [clojure.string :as str]
@@ -19,6 +20,8 @@
             [hive-mcp.crystal.hooks :as crystal-hooks]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.memory.temporal :as temporal]
+            [hive-mcp.protocols.event-backbone :as eb]
+            [hive-spi.kanban :as spi-kanban]
             [hive-mcp.swarm.datascript :as ds]
             [taoensso.timbre :as log]
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
@@ -102,6 +105,25 @@
          (catch Exception e
            (log/warn "Crystal hook failed (non-fatal):" (.getMessage e))))))
 
+(defn card-done-payload
+  "Pure: the hive-spi.kanban/CardDone payload of a `:kanban/card-done` effect
+   value, or nil when it names no task."
+  [{:keys [task-id project-id]}]
+  (when (and (string? task-id) (not (str/blank? task-id)))
+    {:task-id task-id :project-id (when (string? project-id) project-id)}))
+
+(defn- card-done!
+  "Publish hive.v1.kanban.card-done on the event backbone, so a component
+   that closes a card's worktrees hears the card end without requiring
+   hive-mcp. A notification, never a commit: a backbone that is down or
+   throws leaves the move as it is. The Noop backbone drops it."
+  [effect]
+  (when-let [payload (card-done-payload effect)]
+    (try
+      (eb/publish! (eb/get-backbone) spi-kanban/card-done-subject payload)
+      (catch Exception e
+        (log/warn "card-done publish failed (non-fatal):" (:task-id payload) (.getMessage e))))))
+
 (defn- temporal-record!
   "Record a temporal mutation for audit. Non-fatal."
   [m]
@@ -134,8 +156,12 @@
   (fx/reg-fx :kanban/track-movement   track-movement!)
   (fx/reg-fx :kanban/archive-external archive-external!)
   (fx/reg-fx :kanban/notify-done      notify-done!)
+  (fx/reg-fx :kanban/card-done        card-done!)
   (fx/reg-fx :kanban/temporal-record  temporal-record!)
   (fx/reg-fx :kanban/facade-update    facade-update!))
 
 (m/=> archive-task-data [:=> [:cat ks/MaybeEntry :any] ks/ArchiveData])
 (m/=> register-all! [:=> [:cat] ks/HandlerRegistry])
+(m/=> card-done-payload [:=> [:cat [:maybe [:map [:task-id {:optional true} [:maybe :string]]
+                                                 [:project-id {:optional true} [:maybe :string]]]]]
+                         [:maybe spi-kanban/CardDone]])
