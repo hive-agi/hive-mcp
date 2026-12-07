@@ -79,9 +79,16 @@
 
 (defn resolve-provider-model
   "Resolve {:provider :model} for an agent spawn or wave.
-   Throws on an unknown provider; an unknown model only warns."
+   Throws on an unknown provider and on a bare model name no provider and no
+   alias resolves; a model outside a provider's :available-models only warns
+   (see `hive-mcp.agent.provider/resolve-provider-model`)."
   [params]
   (provider/resolve-provider-model params))
+
+(defn served-models
+  "PROVIDER's :available-models in the effective registry, or nil."
+  [provider]
+  (provider/served-models provider))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Metrics
@@ -475,6 +482,8 @@
 (m/=> validate-provider [:=> [:cat :any] [:maybe :map]])
 
 (m/=> validate-model [:=> [:cat :any :any] [:maybe :map]])
+
+(m/=> served-models [:=> [:cat :any] [:maybe [:vector :string]]])
 
 (m/=> resolve-provider-model [:=> [:cat [:maybe :map]] :map])
 

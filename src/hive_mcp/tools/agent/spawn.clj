@@ -684,9 +684,12 @@
                      :agent-type agent-type})
           seed-model (:model resolved)
           seed-provider (:provider resolved)
+          requested-model (when-not (str/blank? tier-model-id) tier-model-id)
+          available-models (llm-registry/served-models seed-provider)
           agent-id (or name (helpers/generate-agent-id agent-type))
           effective-project-id (resolve-project-scope project_id cwd parent)]
       {:params params :agent-type agent-type :parent parent
+       :requested-model requested-model :available-models available-models
        :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
        :token-budget token-budget :loop-params loop-params :brief brief
        :brief-source brief-source
@@ -742,7 +745,7 @@
       sliding_window_size (assoc :sliding-window-size sliding_window_size))))
 
 (defn- ling-construction-options
-  [{:keys [params seed-model seed-provider] :as context}
+  [{:keys [params seed-model seed-provider requested-model available-models] :as context}
    {:keys [mode presets agents]}]
   (let [{:keys [cwd project-id]} context
         base (cond-> {:cwd cwd
@@ -751,6 +754,8 @@
                       :spawn-mode mode
                       :model seed-model
                       :provider seed-provider}
+               requested-model (assoc :requested-model requested-model)
+               (seq available-models) (assoc :available-models available-models)
                agents (assoc :agents agents)
                (some? (:sandbox params))
                (assoc :sandbox (normalize-sandbox (:sandbox params))))]
@@ -784,7 +789,7 @@
 
 (defn- seed-spawn-options
   [{:keys [params parent child-depth child-grant brief mode
-           seed-model seed-provider]}]
+           seed-model seed-provider requested-model available-models]}]
   (let [{:keys [kanban_task_id max_budget_usd]} params]
     (cond-> {:task brief
              :parent parent
@@ -795,6 +800,8 @@
              :model seed-model
              :provider seed-provider
              :spawn/request params}
+      requested-model (assoc :requested-model requested-model)
+      (seq available-models) (assoc :available-models available-models)
       max_budget_usd (assoc :max-budget-usd max_budget_usd)
       child-grant (assoc :grant child-grant))))
 

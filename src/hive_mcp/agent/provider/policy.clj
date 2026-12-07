@@ -136,6 +136,75 @@
 (malli.core/=> validate-model
                [:=> [:cat model/Registry [:maybe :keyword] :any] [:maybe model/UnknownModel]])
 
+(defn exhaustive-models?
+  "True when `provider`'s entry declares its :available-models EXHAUSTIVE
+   (`:available-models-exhaustive? true`): a model outside that list is then
+   refused instead of warned about."
+  [registry provider]
+  (true? (:available-models-exhaustive? (get registry provider))))
+
+(malli.core/=> exhaustive-models? [:=> [:cat model/Registry [:maybe :keyword]] :boolean])
+
+(def max-listed-models
+  "How many valid names a refusal lists before it counts the rest, as
+   hive-agent's `hive-agent.llm.resilience/max-listed-models` does."
+  12)
+
+(declare parse-model-prefix subscription-route)
+
+(defn- known-model-name?
+  "True when some entry of `registry` names `model`: in its :available-models,
+   as its :default-model, or as a :model-aliases key or value."
+  [registry model]
+  (boolean
+   (some (fn [{:keys [available-models default-model model-aliases]}]
+           (or (some #{model} available-models)
+               (= model default-model)
+               (contains? model-aliases model)
+               (some #{model} (vals model-aliases))))
+         (vals registry))))
+
+(defn unknown-model-refusal
+  "nil unless REQUEST names a model that resolves to no provider and no
+   alias, else an error map naming the provider tried and its valid names.
+
+   The model resolves to a provider when the request names the provider
+   (:provider, or a '<provider>:<model>' prefix) or a `subscription-routes`
+   entry claims it. It is an alias, or a known name, when some entry of
+   `registry` lists it (:available-models, :default-model, :model-aliases) or
+   it is this agent-type's configured default model. Otherwise RESOLVED's
+   provider was picked by a default, the name is unknown to it, and the ling
+   would fail on its first model call. Only a provider that declares
+   :available-models can refuse: one that declares none accepts any name.
+
+   :available holds at most `max-listed-models` names; :available-more counts
+   the rest."
+  [registry {:keys [provider model type-defaults]} resolved]
+  (let [[prefix-prov _] (parse-model-prefix registry model)
+        tried           (:provider resolved)
+        names           (vec (distinct (map str (:available-models (get registry tried)))))]
+    (when (and (string? model)
+               (not (str/blank? model))
+               (nil? provider)
+               (nil? prefix-prov)
+               (nil? (subscription-route registry model))
+               (not= model (:model type-defaults))
+               (seq names)
+               (not (known-model-name? registry model)))
+      (let [more (- (count names) max-listed-models)]
+        (cond-> {:error     :unknown-model
+                 :model     model
+                 :provider  tried
+                 :available (vec (take max-listed-models names))
+                 :fix       (str "Name one of the models " (name tried) " serves, or name the "
+                                 "provider that serves " model ": the provider param, or a "
+                                 "'<provider>:<model>' prefix")}
+          (pos? more) (assoc :available-more more))))))
+
+(malli.core/=> unknown-model-refusal
+               [:=> [:cat model/Registry model/RoutingRequest model/Routing]
+                [:maybe model/UnknownModelName]])
+
 (defn model-refusal
   "nil when `provider`'s entry in `registry` permits `model`, else an error map
    naming the first refusing pattern the model matched. Patterns are regex
