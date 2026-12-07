@@ -43,8 +43,10 @@
     ;; ->instant is a private var. Its m/=> contract stays.
     ;; 149 = 144 + HYGIENE-C6: effects card-done-payload; owner-liveness
     ;; coordinator-status, adapter?, liveness, install!
-    (is (= 149 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 149 (count (:covered report))))))
+    ;; 150 = 149 + C6 fix round 2: effects publish-card-done! (the publish
+    ;; moved out of the fx runner, after the commit)
+    (is (= 150 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 150 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

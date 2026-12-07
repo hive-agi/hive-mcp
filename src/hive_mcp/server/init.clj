@@ -243,10 +243,15 @@
 
 (defn install-owner-liveness!
   "Install hive-mcp's coordinator adapter into the hive-spi.worktree
-   IOwnerLiveness slot (hive-mcp.tools.kanban.owner-liveness). Runs in layer
-   1, before the addons, so an addon that installs its own adapter later
-   (the swarm addon's ling and park-lineage adapter) wraps this one. Non-fatal: without
-   it every owner reads :unknown, which removes nothing."
+   IOwnerLiveness slot (hive-mcp.tools.kanban.owner-liveness). Called by
+   `load-extensions!` just before the extension loader mounts the addons,
+   on both boot paths (the Integrant :hive/extensions key and nrepl-init!),
+   so an addon that installs its own adapter (the swarm addon's ling and
+   park-lineage adapter) wraps this one. The answers do not depend on that
+   order: each adapter answers what it knows and asks the one below for the
+   rest, and a re-install replaces this adapter where it sits in the chain.
+   Non-fatal: without it every coordinator reads :unknown, which removes
+   nothing."
   []
   (result/rescue-log "install-owner-liveness!" nil
                  (when-let [install! (requiring-resolve 'hive-mcp.tools.kanban.owner-liveness/install!)]
@@ -257,16 +262,14 @@
 (m/=> install-owner-liveness! [:=> [:cat] :nil])
 
 (defn init-events!
-  "Initialize hive-events system (re-frame inspired event dispatch), then
-   the owner-liveness adapter (`install-owner-liveness!`).
+  "Initialize hive-events system (re-frame inspired event dispatch).
    EVENTS-01: Event system must init after hooks but before channel."
   []
   (result/rescue-log "init-events!" nil
                  (ev/init!)
                  (effects/register-effects!)
                  (ev-handlers/register-handlers!)
-                 (log/info "hive-events system initialized"))
-  (install-owner-liveness!))
+                 (log/info "hive-events system initialized")))
 
 (m/=> init-events! [:=> [:cat] :nil])
 
@@ -909,6 +912,8 @@
    Ends with the multi-dispatch coherence check over the served surface
    (claims applied), WARN-only."
   []
+  ;; before any addon mounts: see install-owner-liveness!
+  (install-owner-liveness!)
   (result/rescue-log "load-extensions!" nil
                  (require 'hive-mcp.extensions.loader)
                  (let [load-fn (resolve 'hive-mcp.extensions.loader/load-extensions!)]

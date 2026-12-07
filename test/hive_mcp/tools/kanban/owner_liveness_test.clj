@@ -57,6 +57,28 @@
         "a gone pid may be a session that moved to another process")
     (is (= :unknown (st "coordinator:aaaa1111")))))
 
+(deftest a-session-that-moved-to-a-live-process-is-live
+  ;; Review 20261207160614-7aadb009 B1: coordinator:4102 is the pid its
+  ;; session ran under; the session resumed under pid 4101 (alive) and the
+  ;; stale record of 4102 is still on disk. The owner is judged by SESSION.
+  (let [sid     "bbbb2222-0000-4000-8000-000000000002"
+        records [{:pid 4102 :session-id sid} {:pid 4101 :session-id sid}]]
+    (is (= :live (ol/coordinator-status "coordinator:4102" records #{4101})))
+    (is (= :live (ol/coordinator-status "coordinator:bbbb2222" records #{4101})))
+    (testing "dead only when no process of any session the token names runs"
+      (is (= :dead (ol/coordinator-status "coordinator:4102" records #{}))))))
+
+(deftest a-missing-pid-port-is-unknown-never-dead
+  ;; Review B2: :pid-alive? is optional in claim/LivenessPorts; a missing
+  ;; fact is :unknown.
+  (let [sid  "bbbb2222-0000-4000-8000-000000000002"
+        impl (ol/liveness {:session-records (constantly [{:pid 4101 :session-id sid}])}
+                          wreg/noop-liveness)]
+    (is (= :unknown (wt/owner-status impl "coordinator:bbbb2222")))
+    (is (= :unknown (wt/owner-status impl "coordinator:4101")))
+    (is (= :unknown (wt/owner-status (ol/liveness {} wreg/noop-liveness) "coordinator:bbbb2222"))
+        "no ports at all")))
+
 ;; ---------------------------------------------------------------------------
 ;; The adapter against the contract's cases
 ;; ---------------------------------------------------------------------------
@@ -109,6 +131,46 @@
 (deftest install-keeps-the-adapter-installed-before-it
   (wreg/set-liveness! (prev-answering {"ling-p" :parked}))
   (ol/install! ports)
+  (is (= :parked (wreg/owner-status "ling-p")))
+  (is (= :live (wreg/owner-status "coordinator:aaaa1111"))))
+
+;; ---------------------------------------------------------------------------
+;; Install order (review B4): the swarm addon's ling adapter may be installed
+;; before or after this one. The answers must not depend on the order, and a
+;; re-install under a wrapping adapter must not add a second copy.
+;; ---------------------------------------------------------------------------
+
+(defrecord ^:private FakeLing [prev]
+  wt/IOwnerLiveness
+  (owner-status [_ owner]
+    (if (= "ling-p" owner) :parked (wt/owner-status prev owner))))
+
+(defn- chain [x] (take-while some? (iterate :prev x)))
+
+(def ^:private probe-owners
+  ["ling-p" "coordinator:aaaa1111" "coordinator:bbbb2222" "coordinator:cccc3333" "ling-x" nil])
+
+(defn- answers [] (mapv wreg/owner-status probe-owners))
+
+(deftest the-answers-do-not-depend-on-the-install-order
+  (wreg/clear-liveness!)
+  (ol/install! ports)
+  (wreg/set-liveness! (->FakeLing (wreg/get-liveness)))
+  (let [coordinator-first (answers)]
+    (wreg/clear-liveness!)
+    (wreg/set-liveness! (->FakeLing wreg/noop-liveness))
+    (ol/install! ports)
+    (is (= coordinator-first (answers)))
+    (is (= [:parked :live :dead :unknown :unknown :unknown] coordinator-first))))
+
+(deftest a-reinstall-under-a-wrapping-adapter-does-not-stack
+  (wreg/clear-liveness!)
+  (ol/install! ports)
+  (wreg/set-liveness! (->FakeLing (wreg/get-liveness)))
+  (ol/install! ports)
+  (ol/install! ports)
+  (is (= 1 (count (filter ol/adapter? (chain (wreg/get-liveness)))))
+      "one coordinator adapter in the chain, whatever wraps it")
   (is (= :parked (wreg/owner-status "ling-p")))
   (is (= :live (wreg/owner-status "coordinator:aaaa1111"))))
 

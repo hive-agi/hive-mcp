@@ -214,16 +214,9 @@
     (or (get @entry-locks k)
         (get (swap! entry-locks (fn [m] (if (contains? m k) m (assoc m k (Object.))))) k))))
 
-(defn dispatch-committed!
+(defn- commit-under-lock!
   "Dispatch `event` under the per-id lock of `task-id` and lift the outcome
-   into a Result. The effect map alone is not proof of a write: the fx runner
-   drops the commit's answer and swallows its exceptions, so `facade-update!`
-   publishes the answer through `keffects/*write-outcome*`. A store refusal
-   (nil or a hive-spi failure map, see `kanban-facade/write-rejected?`) is
-   `:kanban/write-rejected`, and a commit that never answered (it threw) is
-   `:kanban/write-failed`, instead of an ok the caller reads as success.
-   Public so an event registered outside this namespace
-   (hive-mcp.tools.kanban.update) commits under the same lock and outcome."
+   into a Result (see `dispatch-committed!`)."
   [event task-id]
   (locking (entry-lock task-id)
     (let [outcome (atom nil)
@@ -251,6 +244,27 @@
                   :store-answer result}))
 
         :else res))))
+
+(defn dispatch-committed!
+  "Dispatch `event` under the per-id lock of `task-id` and lift the outcome
+   into a Result. The effect map alone is not proof of a write: the fx runner
+   drops the commit's answer and swallows its exceptions, so `facade-update!`
+   publishes the answer through `keffects/*write-outcome*`. A store refusal
+   (nil or a hive-spi failure map, see `kanban-facade/write-rejected?`) is
+   `:kanban/write-rejected`, and a commit that never answered (it threw) is
+   `:kanban/write-failed`, instead of an ok the caller reads as success.
+   Public so an event registered outside this namespace
+   (hive-mcp.tools.kanban.update) commits under the same lock and outcome.
+
+   A committed result whose effect map carries `:kanban/card-done` is
+   published (`keffects/publish-card-done!`) here, after the lock is
+   released, and only for an ok result: a refused or throwing commit ends no
+   card."
+  [event task-id]
+  (let [res (commit-under-lock! event task-id)]
+    (when (r/ok? res)
+      (some-> (:ok res) :kanban/card-done keffects/publish-card-done!))
+    res))
 
 (defn register-all!
   "Idempotent registration of cofx, fx, and event handlers."

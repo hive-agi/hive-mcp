@@ -11,7 +11,8 @@
       :kanban/facade-update      {:task-id .. :payload {:content .. :tags ..}}
       :kanban/notify-done        {:entry .. :task-id ..}   ; only for done transitions
       :kanban/archive-external   {:entry .. :task-id ..}   ; only for done transitions
-      :kanban/card-done          {:task-id .. :project-id ..}} ; only for done transitions
+      :kanban/card-done          {:task-id .. :project-id ..}} ; only for done transitions;
+                                                               ; published after the commit
 
    Soft-delete invariant: there is no `:kanban/facade-delete` effect."
   (:require [clojure.string :as str]
@@ -112,17 +113,22 @@
   (when (and (string? task-id) (not (str/blank? task-id)))
     {:task-id task-id :project-id (when (string? project-id) project-id)}))
 
-(defn- card-done!
+(defn publish-card-done!
   "Publish hive.v1.kanban.card-done on the event backbone, so a component
    that closes a card's worktrees hears the card end without requiring
-   hive-mcp. A notification, never a commit: a backbone that is down or
-   throws leaves the move as it is. The Noop backbone drops it."
+   hive-mcp. Called by the dispatch (hive-mcp.tools.kanban.events
+   dispatch-committed!) only AFTER the store accepted the commit, outside the
+   per-card lock: the fx runner runs every effect of a map independently, so
+   an effect could not tell a refused or throwing commit from a good one. A
+   notification, never a commit: a backbone that is down or throws leaves
+   the move as it is. The Noop backbone drops it. Returns nil."
   [effect]
   (when-let [payload (card-done-payload effect)]
     (try
       (eb/publish! (eb/get-backbone) spi-kanban/card-done-subject payload)
       (catch Exception e
-        (log/warn "card-done publish failed (non-fatal):" (:task-id payload) (.getMessage e))))))
+        (log/warn "card-done publish failed (non-fatal):" (:task-id payload) (.getMessage e)))))
+  nil)
 
 (defn- temporal-record!
   "Record a temporal mutation for audit. Non-fatal."
@@ -156,12 +162,15 @@
   (fx/reg-fx :kanban/track-movement   track-movement!)
   (fx/reg-fx :kanban/archive-external archive-external!)
   (fx/reg-fx :kanban/notify-done      notify-done!)
-  (fx/reg-fx :kanban/card-done        card-done!)
+  ;; declared by the pure handler, published by the dispatch after the
+  ;; commit (publish-card-done!); the fx runner must do nothing with it
+  (fx/reg-fx :kanban/card-done        (fn [_] nil))
   (fx/reg-fx :kanban/temporal-record  temporal-record!)
   (fx/reg-fx :kanban/facade-update    facade-update!))
 
 (m/=> archive-task-data [:=> [:cat ks/MaybeEntry :any] ks/ArchiveData])
 (m/=> register-all! [:=> [:cat] ks/HandlerRegistry])
+(m/=> publish-card-done! [:=> [:cat :any] :nil])
 (m/=> card-done-payload [:=> [:cat [:maybe [:map [:task-id {:optional true} [:maybe :string]]
                                                  [:project-id {:optional true} [:maybe :string]]]]]
                          [:maybe spi-kanban/CardDone]])

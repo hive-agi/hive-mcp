@@ -130,6 +130,52 @@
       (is (r/ok? (events/dispatch-move! {:task-id tid :new-status "done"})))
       (is (empty? (card-done-sends sent)) "done -> done is not a second ending"))))
 
+;; Review 20261207160614-7aadb009 B3: the event follows the COMMIT. A store
+;; that refuses the write, or throws, ends no card.
+
+(defn- failing-store [entries update-answer]
+  (reify proto/IMemoryStore
+    (connect! [_ _] true) (disconnect! [_] nil) (connected? [_] true)
+    (health-check [_] {:healthy? true}) (add-entry! [_ entry] (:id entry))
+    (get-entry [_ id] (get @entries id))
+    (update-entry! [_ _ _] (update-answer))
+    (delete-entry! [_ id] (swap! entries dissoc id) true)
+    (query-entries [_ _] []) (search-similar [_ _ _] []) (supports-semantic-search? [_] false)
+    (cleanup-expired! [_] nil) (entries-expiring-soon [_ _ _] [])
+    (find-duplicate [_ _ _ _] nil) (store-status [_] {}) (reset-store! [_] nil)))
+
+(defn- run-failed-move [update-answer]
+  (let [sent     (atom [])
+        entries  (atom {tid (card "review")})
+        previous (proto/registered-stores)
+        had-bb?  (eb/backbone-set?)
+        old-bb   (eb/get-backbone)]
+    (try
+      (proto/register-store! :default (failing-store entries update-answer))
+      (eb/set-backbone! (recording-backbone sent))
+      [(events/dispatch-move! {:task-id tid :new-status "done"}) (card-done-sends sent)]
+      (finally
+        (if had-bb? (eb/set-backbone! old-bb) (eb/clear-backbone!))
+        (proto/unregister-store! :default)
+        (when-let [old (get previous :default)] (proto/register-store! :default old))))))
+
+(deftest a-rejected-commit-publishes-no-card-done
+  (let [[res sends] (run-failed-move (constantly nil))]
+    (is (not (r/ok? res)) "the store refused the commit")
+    (is (empty? sends) "no card ended")))
+
+(deftest a-throwing-commit-publishes-no-card-done
+  (let [[res sends] (run-failed-move #(throw (ex-info "store down" {})))]
+    (is (not (r/ok? res)) "the commit threw")
+    (is (empty? sends) "no card ended")))
+
+(deftest the-update-path-publishes-after-its-commit
+  (with-world* "review" recording-backbone
+    (fn [sent _]
+      (is (r/ok? (update/dispatch-update! {:task-id tid :new-status "done"
+                                           :description "closing"})))
+      (is (= 1 (count (card-done-sends sent)))))))
+
 (deftest a-backbone-that-throws-does-not-fail-the-move
   (with-world* "doing" (constantly throwing-backbone)
     (fn [_ entries]
