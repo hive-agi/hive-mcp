@@ -27,7 +27,7 @@
     (json/read-str (:text resp) :key-fn keyword)))
 
 (defn- planner-available? []
-  (some? (try (requiring-resolve 'hive-spi.workflow.planner/GoalSpec)
+  (some? (try (requiring-resolve 'hive-contracts.workflow.planner/GoalSpec)
               (catch Throwable _ nil))))
 
 (defn- facade-available? []
