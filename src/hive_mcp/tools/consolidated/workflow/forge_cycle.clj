@@ -73,18 +73,18 @@
             preset seeds ctx_refs kg_node_ids] :as params}
     ports]
    (let [effective-spawn-mode (when spawn_mode (keyword spawn_mode))
-         survey-opts          (dissoc params :directory :max_slots :presets :spawn_mode :model
+         survey-opts          (dissoc params :directory :max_slots :presets :spawn_mode :model :effort
                                       :preset :seeds :ctx_refs :kg_node_ids)]
      {:directory directory
-      :config    {:max-slots   (or max_slots 10)
-                  :presets     (or presets ["ling" "mcp-first" "saa"])
-                  :spawn-mode  effective-spawn-mode
-                  :model       model
-                  :effort      effort
-                  :preset      preset
-                  :seeds       seeds
-                  :ctx-refs    ctx_refs
-                  :kg-node-ids kg_node_ids}
+      :config    (cond-> {:max-slots   (or max_slots 10)
+                          :presets     (or presets ["ling" "mcp-first" "saa"])
+                          :spawn-mode  effective-spawn-mode
+                          :model       model
+                          :preset      preset
+                          :seeds       seeds
+                          :ctx-refs    ctx_refs
+                          :kg-node-ids kg_node_ids}
+                   (some? effort) (assoc :effort effort))
       :agent-ops (make-agent-ops {:cleanup-scope (select-keys params [:plan_id :task_ids])
                                   :spawn-mode effective-spawn-mode :model model
                                   :preset preset :seeds seeds
