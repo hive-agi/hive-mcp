@@ -33,7 +33,9 @@
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.tools.kanban.card-brief :as card-brief]
             [hive-spi.kanban.registry :as kanban-port]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.kanban.transitions :as kt]
+            [hive-mcp.plan.status :as plan-status]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -372,72 +374,145 @@
       (concat (from id)
               ((requiring-resolve 'hive-mcp.knowledge-graph.edges/get-edges-to) id)))))
 
-(def ^:dynamic *memory-entry*
-  "1-arg port: the memory entry with ID ({:type :content ...}), or nil.
-   Read only for the cards' linked plan. Rebound by tests."
-  (fn [id] ((requiring-resolve 'hive-mcp.vectordb.facade/get-entry-by-id) id)))
+(def ^:dynamic *card-plans*
+  "2-arg port: the plan memories tagged plan-task:<CARD-ID> (the tag
+   plan-to-kanban writes on the plan for every card it creates), read in
+   PROJECT-ID, the card's own project. Rebound by tests."
+  (fn [card-id project-id]
+    ((requiring-resolve 'hive-mcp.vectordb.facade/query-entries)
+     :type "plan" :project-id project-id
+     :tags [(str plan-status/task-prefix card-id)] :limit 20)))
 
-(def ^:private max-plan-reads
-  "How many incoming depends-on sources a card brief reads looking for its plan."
-  5)
+(def ^:dynamic *brief-deadline-ms*
+  "The one deadline, in ms, every read of a card brief shares: the card, its
+   KG links and its plan. A link or plan read still running at the deadline
+   is left out and the brief says so. Rebound by tests."
+  3000)
 
 (defn- plan-entry?
   [entry]
   (= "plan" (some-> (:type entry) clojure.core/name)))
 
 (defn card-links
-  "Pure: the ids a card links in EDGES (other end of each edge touching
-   CARD-ID, in edge order, distinct) and the candidate plan ids, the sources
-   of an incoming depends-on edge (plan-to-kanban writes plan --depends-on-->
-   card)."
+  "Pure: the ids a card links in EDGES: the other end of each edge touching
+   CARD-ID, in edge order, distinct. Ids only. No edge makes a memory the
+   card's plan: the plan is the one that names the card in its own
+   plan-task tag (see `card-plan`)."
   [card-id edges]
   (let [other (fn [{:kg-edge/keys [from to]}] (if (= from card-id) to from))]
-    {:linked (->> edges (map other) (remove #(or (nil? %) (= card-id %))) distinct vec)
-     :plan-candidates (->> edges
-                           (filter #(and (= card-id (:kg-edge/to %))
-                                         (= :depends-on (keyword (clojure.core/name
-                                                                  (or (:kg-edge/relation %) ""))))))
-                           (map :kg-edge/from) distinct vec)}))
+    {:linked (->> edges (map other) (remove #(or (nil? %) (= card-id %))) distinct vec)}))
 
 (m/=> card-links [:=> [:cat :any [:maybe [:sequential :map]]]
-                  [:map [:linked [:vector :any]] [:plan-candidates [:vector :any]]]])
+                  [:map [:linked [:vector :any]]]])
+
+(defn- card-plan
+  "The plan whose rules a card brief carries: among PLANS, an entry of type
+   plan tagged plan-task:<CARD-ID> and, when PROJECT-ID is known, in that
+   project. When two qualify the greatest id wins (ids lead with their
+   creation time, so the newest plan), whatever order the store answered
+   them in. nil when none does."
+  [card-id project-id plans]
+  (let [tag (str plan-status/task-prefix card-id)]
+    (->> plans
+         (filter #(and (map? %) (plan-entry? %)
+                       (some (fn [t] (= tag (str t))) (:tags %))
+                       (or (nil? project-id) (nil? (:project-id %))
+                           (= project-id (:project-id %)))))
+         (sort-by (comp str :id) #(compare %2 %1))
+         first)))
+
+(defn- kanban-card?
+  "True when TASK, as the kanban port answered it, is a kanban card: tagged
+   `kanban` when it carries tags, else with a non-blank title. A memory id
+   that is not a card (a decision, a plan, a note) is neither."
+  [task]
+  (boolean (if (seq (:tags task))
+             (some #(= "kanban" (str %)) (:tags task))
+             (not (str/blank? (str (:title task)))))))
 
 (defn card-refusal
-  "The refusal a spawn on card CARD-ID answers when the card cannot be read,
-   as data: never a nil brief."
-  [card-id why]
-  {:success  false
-   :refused  true
-   :reason   "card-unreadable"
-   :card     card-id
-   :message  (str "Spawn refused: kanban card " card-id " cannot be read (" why "), "
-                  "so the ling would start with no brief. Check the id with "
-                  "`project kanban get task_id=" card-id "`, or pass task.")})
+  "The refusal a spawn on card CARD-ID answers when it has no card brief, as
+   data: never a nil brief. REASON is card-unreadable (the default: no such
+   entry, the store failed or did not answer in time) or not-a-card (the id
+   names a memory entry that is not a kanban card)."
+  ([card-id why] (card-refusal card-id why "card-unreadable"))
+  ([card-id why reason]
+   {:success  false
+    :refused  true
+    :reason   reason
+    :card     card-id
+    :message  (if (= "not-a-card" reason)
+                (str "Spawn refused: " card-id " is not a kanban card (" why "), "
+                     "so the ling would start with no brief. Pass the id of a kanban card "
+                     "(`project kanban get task_id=" card-id "` shows what this id is), or pass task.")
+                (str "Spawn refused: kanban card " card-id " cannot be read (" why "), "
+                     "so the ling would start with no brief. Check the id with "
+                     "`project kanban get task_id=" card-id "`, or pass task."))}))
 
-(m/=> card-refusal [:=> [:cat :any :string]
-                    [:map [:success [:= false]] [:refused [:= true]] [:reason :string]
-                     [:card :any] [:message :string]]])
+(def ^:private CardRefusal
+  [:map [:success [:= false]] [:refused [:= true]] [:reason :string]
+   [:card :any] [:message :string]])
+
+(m/=> card-refusal [:function
+                    [:=> [:cat :any :string] CardRefusal]
+                    [:=> [:cat :any :string [:enum "card-unreadable" "not-a-card"]] CardRefusal]])
+
+(defn- start-read
+  "THUNK on another thread, its throw read as nil."
+  [thunk]
+  (future (swallow/attempt (thunk))))
+
+(defn- await-read
+  "The value of READ (a `start-read` future) when it answers before DEADLINE
+   (a System/nanoTime instant), else ::late, and READ is cancelled."
+  [deadline read]
+  (let [left (max 0 (quot (- deadline (System/nanoTime)) 1000000))
+        v    (deref read left ::late)]
+    (when (= ::late v) (future-cancel read))
+    v))
 
 (defn default-card-brief
   "Core's :spawn/card-brief: {:brief text} for card CARD-ID read through the
-   kanban port, rendered by hive-mcp.tools.kanban.card-brief/render with the ids it
-   links in the KG and, when a linked plan memory has one, the plan's 'Rules
-   for every card' section. {:refused map} when the card cannot be read. A
-   KG or memory read that fails only drops the links or the rules."
+   kanban port, rendered by hive-mcp.tools.kanban.card-brief/render with the
+   ids it links in the KG and, when the card's own plan (the plan tagged
+   plan-task:<CARD-ID> in the card's project) has one, that plan's 'Rules for
+   every card' section.
+
+   Every read shares one deadline, `*brief-deadline-ms*`. {:refused map} when
+   the card cannot be read in time, does not exist, or the id is not a kanban
+   card; nothing is spawned, claimed or stamped then. A link or plan read
+   that fails only drops the links or the rules; one still running at the
+   deadline is left out, and the brief names what was left out."
   [card-id _params]
-  (let [card (swallow/attempt (kanban-port/get-task card-id))]
-    (if-not (and (map? card) (:id card) (not (contains? card :error)))
+  (let [budget   (long *brief-deadline-ms*)
+        deadline (+ (System/nanoTime) (* 1000000 budget))
+        card     (await-read deadline (start-read #(kanban-port/get-task card-id)))]
+    (cond
+      (= ::late card)
+      {:refused (card-refusal card-id (str "the kanban store did not answer within " budget " ms"))}
+
+      (not (and (map? card) (:id card) (not (contains? card :error))))
       {:refused (card-refusal card-id "no such card, or the kanban store is unreachable")}
-      (let [{:keys [linked plan-candidates]}
-            (card-links card-id (vec (or (swallow/attempt (*card-edges* card-id)) [])))
-            plan (some (fn [id]
-                         (let [e (swallow/attempt (*memory-entry* id))]
-                           (when (plan-entry? e) (assoc e :id (or (:id e) id)))))
-                       (take max-plan-reads plan-candidates))]
-        {:brief (card-brief/render card
-                                   {:linked  linked
-                                    :plan-id (:id plan)
-                                    :rules   (card-brief/rules-section (:content plan))})}))))
+
+      (not (kanban-card? card))
+      {:refused (card-refusal card-id "it is a memory entry of another kind" "not-a-card")}
+
+      :else
+      (let [project (kt/extract-project-id-from-tags card)
+            edges-r (start-read #(vec (*card-edges* card-id)))
+            plans-r (start-read #(vec (*card-plans* card-id project)))
+            edges   (await-read deadline edges-r)
+            plans   (await-read deadline plans-r)
+            plan    (when (sequential? plans) (card-plan card-id project plans))
+            omitted (cond-> []
+                      (= ::late edges) (conj "linked memories")
+                      (= ::late plans) (conj "plan rules"))]
+        {:brief (card-brief/render
+                 card
+                 (cond-> {:linked  (:linked (card-links card-id (if (sequential? edges) edges [])))
+                          :plan-id (:id plan)
+                          :rules   (card-brief/rules-section (:content plan))}
+                   (seq omitted) (assoc :omitted omitted)))}))))
 
 (m/=> default-card-brief [:=> [:cat :any :any]
                           [:or [:map [:brief :string]] [:map [:refused :map]]]])
@@ -456,6 +531,7 @@
                                                  (pr-str (if (map? out) (or (:error out) out) out))))})))
 
 (m/=> card-brief [:=> [:cat :any :any] [:or [:map [:brief :string]] [:map [:refused :map]]]])
+
 
 (defn card-of-record-line
   "The line a task given WITH a card gains: the card stays the brief of record."
@@ -608,9 +684,12 @@
                      :agent-type agent-type})
           seed-model (:model resolved)
           seed-provider (:provider resolved)
+          requested-model (when-not (str/blank? tier-model-id) tier-model-id)
+          available-models (llm-registry/served-models seed-provider)
           agent-id (or name (helpers/generate-agent-id agent-type))
           effective-project-id (resolve-project-scope project_id cwd parent)]
       {:params params :agent-type agent-type :parent parent
+       :requested-model requested-model :available-models available-models
        :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
        :token-budget token-budget :loop-params loop-params :brief brief
        :brief-source brief-source
@@ -666,7 +745,7 @@
       sliding_window_size (assoc :sliding-window-size sliding_window_size))))
 
 (defn- ling-construction-options
-  [{:keys [params seed-model seed-provider] :as context}
+  [{:keys [params seed-model seed-provider requested-model available-models] :as context}
    {:keys [mode presets agents]}]
   (let [{:keys [cwd project-id]} context
         base (cond-> {:cwd cwd
@@ -675,6 +754,8 @@
                       :spawn-mode mode
                       :model seed-model
                       :provider seed-provider}
+               requested-model (assoc :requested-model requested-model)
+               (seq available-models) (assoc :available-models available-models)
                agents (assoc :agents agents)
                (some? (:sandbox params))
                (assoc :sandbox (normalize-sandbox (:sandbox params))))]
@@ -708,7 +789,7 @@
 
 (defn- seed-spawn-options
   [{:keys [params parent child-depth child-grant brief mode
-           seed-model seed-provider]}]
+           seed-model seed-provider requested-model available-models]}]
   (let [{:keys [kanban_task_id max_budget_usd]} params]
     (cond-> {:task brief
              :parent parent
@@ -719,6 +800,8 @@
              :model seed-model
              :provider seed-provider
              :spawn/request params}
+      requested-model (assoc :requested-model requested-model)
+      (seq available-models) (assoc :available-models available-models)
       max_budget_usd (assoc :max-budget-usd max_budget_usd)
       child-grant (assoc :grant child-grant))))
 

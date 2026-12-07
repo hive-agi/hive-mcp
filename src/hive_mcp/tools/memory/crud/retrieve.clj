@@ -11,6 +11,8 @@
             [hive-mcp.vectordb.resilience :refer [with-resilience]]
             [hive-mcp.tools.memory.crud.deferred :as deferred]
             [hive-mcp.context.request :as ctx]
+            [hive-mcp.extensions.delegate :as ext]
+            [hive-mcp.extensions.registry :as ext-registry]
             [malli.core :as m]
             [hive-mcp.tools.memory.read-outcome :as read-outcome]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -52,6 +54,40 @@
   [id cause]
   (mcp-error (str "memory read of " id " FAILED (" cause "); this is not evidence the entry is absent")))
 
+(def access-extension-key
+  "Extension key a single-entry read is announced under. The host attaches no
+   behaviour to it; an addon registers a handler to act on reads."
+  :memory.entry/accessed)
+
+(defn access-announcement
+  "Pure: what a single-entry read of ENTRY announces. ACCESSING-PROJECT-ID is
+   the project the reader resolved from DIRECTORY."
+  [entry accessing-project-id directory]
+  {:id                   (:id entry)
+   :tags                 (vec (or (:tags entry) []))
+   :entry-project-id     (:project-id entry)
+   :accessing-project-id accessing-project-id
+   :directory            directory})
+
+(defn- announce-access!
+  "Tell the extension registered as `access-extension-key`, if any, that ENTRY
+   was read. Nothing is computed when no extension is registered. The host
+   writes nothing here; a failing extension is logged and never fails the
+   read."
+  [entry directory]
+  (when (ext-registry/get-extension access-extension-key)
+    (try
+      (let [directory (scope/effective-directory
+                       {:directory directory :current (ctx/current-directory)})]
+        (ext/delegate-or-noop access-extension-key nil
+                              [(access-announcement
+                                entry
+                                (when directory (scope/get-current-project-id directory))
+                                directory)]))
+      (catch Exception e
+        (log/warn e "memory.entry/accessed extension failed" (:id entry))
+        nil))))
+
 (defn handle-get-full
   "Get full content of a memory entry by ID with KG edges.
    Wraps the store read in `with-resilience` so a transient transport
@@ -63,7 +99,7 @@
    An entry whose embed failed is answered from the durable reembed outbox
    and flagged :embedding_deferred; it cannot participate in semantic search
    until reembed drains its outbox record."
-  [{:keys [id]}]
+  [{:keys [id directory]}]
   (log/info "mcp-memory-get-full:" id)
   (with-store
     (let [store (mem-proto/get-store)
@@ -71,7 +107,8 @@
       (if-let [cause (read-outcome/entry-read-failure entry)]
         (read-failed-response id cause)
         (if entry
-          (let [base-result (fmt/entry->json-alist entry)
+          (let [_ (announce-access! entry directory)
+                base-result (fmt/entry->json-alist entry)
                 {:keys [outgoing incoming]}
                 (try (get-kg-edges-for-entry id)
                      (catch Exception e
@@ -224,6 +261,13 @@
 ;; failure).
 
 (m/=> handle-get-full [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> access-announcement
+      [:=> [:cat :map [:maybe :string] [:maybe :string]]
+       [:map [:id :any] [:tags [:vector :any]] [:entry-project-id :any]
+        [:accessing-project-id [:maybe :string]] [:directory [:maybe :string]]]])
+
+(m/=> announce-access! [:=> [:cat :map [:maybe :string]] :any])
 
 (m/=> handle-get-metadata [:=> [:cat [:maybe :map]] core/McpResponse])
 

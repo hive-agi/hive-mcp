@@ -1282,6 +1282,38 @@
     (is (str/starts-with? (get-in (first @*spawned-lings) [:opts :task]) "Do B")
         "no rules, no preamble")))
 
+(deftest a-triple-card-reaches-the-dag-prompt
+  ;; RS2-F1 S1: the board list is slim (no :requires/:establishes), so the
+  ;; triple is read from the full card and travels find-ready-tasks ->
+  ;; dispatch-wave! -> the prompt the ling starts from.
+  (with-dag-mocks
+    (swap! *chroma-entries assoc "task-a"
+           (assoc task-a :requires ["task-0" {:check "schema" :sha "abc"}]
+                  :establishes [{:check "dag-waves-test"}]))
+    (with-redefs [mock-kanban-list (fn [{:keys [status]}]
+                                     (->> (vals @*chroma-entries)
+                                          (filter #(or (nil? status) (= status (:status %))))
+                                          (mapv #(dissoc % :requires :establishes))))]
+      (let [ready (dag/find-ready-tasks test-directory #{} {} #{})
+            a     (first (filter #(= "task-a" (:task-id %)) ready))]
+        (is (= ["task-0" {:check "schema" :sha "abc"}] (:requires a)))
+        (is (= [{:check "dag-waves-test"}] (:establishes a)))
+        (reset! dag/dag-state {:active true :dispatched {} :completed #{} :failed #{}
+                               :wave-log [] :opts {}})
+        (dag/dispatch-wave! [a] 1 {:cwd test-directory})
+        (let [task (get-in (first @*spawned-lings) [:opts :task])]
+          (is (str/includes? task (str "before starting.\n\nRequires:\n- task-0\n- check=schema sha=abc\n"
+                                       "Establishes:\n- check=dag-waves-test"))))))
+    (testing "a card with no triple keeps the legacy prompt"
+      (swap! *chroma-entries assoc "task-a" task-a)
+      (reset! *spawned-lings [])
+      (reset! dag/dag-state {:active true :dispatched {} :completed #{} :failed #{}
+                             :wave-log [] :opts {}})
+      (let [a (first (dag/find-ready-tasks test-directory #{} {} #{}))]
+        (is (not (contains? a :requires)))
+        (dag/dispatch-wave! [(assoc a :task-id "task-x")] 1 {:cwd test-directory})
+        (is (not (str/includes? (get-in (first @*spawned-lings) [:opts :task]) "Requires:")))))))
+
 (deftest listener-covers-every-terminal-event
   (is (= [:completed :context-death :error :truncated] (dag/terminal-event-types)))
   (is (= #{:hivemind-completed :hivemind-truncated :hivemind-error

@@ -40,8 +40,10 @@
     ;;           (parse-time, coordinator-agent, coordinator?, card-selection,
     ;;           entry-card, card-entry?, card-entries, closing-move,
     ;;           entry->card-facts, default-card-port) (RS2-I4b)
-    (is (= 192 (count (:universe report))) "every public defn of the batch")
-    (is (= 192 (count (:covered report))))))
+    ;; 193 = 192 + the public :memory.entry/accessed seam fn of
+    ;;           memory.crud.retrieve
+    (is (= 193 (count (:universe report))) "every public defn of the batch")
+    (is (= 193 (count (:covered report))))))
 
 (deftest every-m29-contract-generates-both-sides
   (let [nss (set (map (comp symbol namespace)

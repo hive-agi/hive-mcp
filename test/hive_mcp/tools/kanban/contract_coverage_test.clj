@@ -37,8 +37,11 @@
     ;; gather-board, caller-section, cached-board
     ;; 145 = 140 + RS2-I2: card-brief triple-lines, dag-prompt,
     ;; rules-section, report-line, render
-    (is (= 145 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 145 (count (:covered report))))))
+    ;; 144 = 145 - filters/->instant: hive-schemas 0.2.5's scanner reads
+    ;; `(defn ^:private ...)` as private (0.2.2 looked only at the head), and
+    ;; ->instant is a private var. Its m/=> contract stays.
+    (is (= 144 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 144 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)
