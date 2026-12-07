@@ -11,7 +11,7 @@
             [hive-mcp.agent.ling.lifecycle :as lifecycle]
             [hive-mcp.transport.spawn :as spawn-chain]
             [hive-mcp.agent.type-registry :as agent-type-registry]
-            [hive-mcp.agent.effort :as effort]
+            [hive-mcp.extensions.effort :as effort]
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
             [hive-mcp.agent.openrouter :as llm-registry]
             [hive-mcp.agent.provider.preflight :as provider-preflight]
@@ -263,7 +263,7 @@
    malformed value throws ex-info with the humanized errors.
 
    :effort is the canonical reasoning-effort level, validated against the
-   headless backend's own vocabulary (see `hive-mcp.agent.effort`): an unknown
+   headless backend's own vocabulary (see `hive-mcp.extensions.effort`): an unknown
    level throws :reasoning/invalid-effort, never silently dropped. It rides
    the ling ctx to the headless backend the way :turn-budget does.
 

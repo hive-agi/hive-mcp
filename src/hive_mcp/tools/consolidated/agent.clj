@@ -17,7 +17,7 @@
             [hive-mcp.tools.core :refer [mcp-error]]
             [malli.core :as m]
             [hive-mcp.agent.ling.spawn :as ling-spawn]
-            [hive-mcp.agent.effort :as effort]
+            [hive-mcp.extensions.effort :as effort]
             [clojure.data.json :as json]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -27,12 +27,9 @@
   {:list :status})
 
 (def ^:private effort-property
-  "The spawn `effort` inputSchema property. The enum is the headless backend's
-   own vocabulary, read at load through `hive-mcp.agent.effort` when the
-   backend is on the classpath, so it cannot drift from
-   hive-agent.llm.reasoning/effort-order. Absent a backend the property is an
-   unenumerated string and the backend refuses an unknown level on its own
-   terms; the level never becomes a second hand-written list here."
+  "The spawn `effort` inputSchema property: a string whose enum is the levels
+   `hive-mcp.extensions.effort` answers at load, or an unenumerated string
+   when none are registered."
   (cond-> {:type "string"
            :description (str "[spawn] Reasoning effort level for the ling's model requests "
                              "(the canonical levels the headless backend names). "
