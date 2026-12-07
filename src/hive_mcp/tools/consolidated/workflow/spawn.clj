@@ -127,13 +127,16 @@
       true (assoc :spawn_mode (subs (str mode) 1)))))
 
 (defn- parse-spawn-result
-  "Extract agent-id and spawn-mode from spawn handler response."
+  "Extract agent-id, spawn-mode and whether the card is the ling's brief
+   (:card-brief?, the spawn answered brief-source \"card\") from the spawn
+   handler's response."
   [spawn-result fallback-name]
   (let [spawn-text   (when (map? spawn-result) (:text spawn-result))
         spawn-parsed (when (string? spawn-text)
                        (result/rescue nil (json/read-str spawn-text :key-fn keyword)))]
-    {:agent-id   (or (:agent-id spawn-parsed) fallback-name)
-     :spawn-mode (when-let [sm (:spawn-mode spawn-parsed)] (keyword sm))}))
+    {:agent-id    (or (:agent-id spawn-parsed) fallback-name)
+     :spawn-mode  (when-let [sm (:spawn-mode spawn-parsed)] (keyword sm))
+     :card-brief? (= "card" (some-> (:brief-source spawn-parsed) name))}))
 
 (defn- try-dispatch!
   "Single dispatch attempt through send-prompt-fn. Returns its raw result map."
@@ -148,10 +151,13 @@
 (defn- dispatch-to-ling!
   "Send task prompt to a ready ling and update kanban status through `ports`.
    Returns nil on success, or {:dispatch-error <msg>} on failure.
-   Retries once after 2s on first failure."
-  [{:keys [agent-id task effective-dir ports]}]
+   Retries once after 2s on first failure. With CARD-BRIEF? (the spawn
+   answered brief-source \"card\": the ling already started on the card
+   brief) nothing is sent, so the ling gets one brief, not two; the card is
+   still marked in progress."
+  [{:keys [agent-id task effective-dir ports card-brief?]}]
   (let [{:keys [send-prompt-fn kanban-fn]} (spark-ports ports)
-        result1 (try-dispatch! send-prompt-fn agent-id task)]
+        result1 (when-not card-brief? (try-dispatch! send-prompt-fn agent-id task))]
     (if (:isError result1)
       (do
         (log/warn "DISPATCH: first attempt failed, retrying in 2s"
@@ -198,7 +204,8 @@
                 (reset! registered-id agent-id)
                 (unregister! agent-name))]
         (assoc (await-ready-fn agent-id reported-mode)
-               :agent-id agent-id :spawn-mode reported-mode))
+               :agent-id agent-id :spawn-mode reported-mode
+               :card-brief? (:card-brief? parsed)))
       (catch Exception e
         (when persona (unregister! @registered-id))
         (throw e)))))
@@ -215,12 +222,12 @@
   "Handle ling that timed out during readiness.
    Slave exists → best-effort dispatch; no slave → error result."
   [{:keys [spawn-result task effective-dir base-result title task-id route model spawn-mode ports]}]
-  (let [{:keys [agent-id slave elapsed-ms phase]} spawn-result]
+  (let [{:keys [agent-id slave elapsed-ms phase card-brief?]} spawn-result]
     (if slave
       (do
         (log/warn (str "SPARK[" (name route) "]: readiness timeout but slave exists — dispatching anyway")
                   {:agent-id agent-id :elapsed-ms elapsed-ms :phase phase})
-        (let [dr (dispatch-to-ling! {:agent-id agent-id :task task
+        (let [dr (dispatch-to-ling! {:agent-id agent-id :task task :card-brief? card-brief?
                                      :effective-dir effective-dir :ports ports})]
           (if-let [err (:dispatch-error dr)]
             (do (log/warn (str "SPARK[" (name route) "]: best-effort dispatch failed")
@@ -262,6 +269,7 @@
                  agent-id (:agent-id sw)]
              (if (:ready? sw)
                (let [dr (dispatch-to-ling! {:agent-id agent-id :task task
+                                            :card-brief? (:card-brief? sw)
                                             :effective-dir effective-dir :ports ports})]
                  (if-let [err (:dispatch-error dr)]
                    (do (log/warn (str "SPARK[" (name route) "]: dispatch failed after spawn")
