@@ -26,11 +26,21 @@
    The trade is explicit: a Full GC is stop-the-world. It is taken only
    when the heap is holding at least `min-waste-bytes` of nothing AND is
    committed to more than `min-waste-ratio` times its live set, at most
-   once per `sweep-interval-s`. A heap that is merely large is left alone."
+   once per `sweep-interval-s`. A heap that is merely large is left alone.
+
+   What the sweep did is kept in `stats` and served by one platform MBean,
+   `hive-mcp:type=Sweep,name=heap-pressure`, because the coordinator discards
+   sweep!'s return value and a log line on a tty is not something a vitals
+   report can read. Any JMX client in or outside the process reads it with no
+   dependency on hive-mcp."
   (:require [hive-mcp.protocols.lifecycle :as lifecycle]
             [hive-mcp.system.registry :as reg]
             [malli.core :as m]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log])
+  (:import [java.lang.management ManagementFactory]
+           [javax.management Attribute AttributeList AttributeNotFoundException
+            DynamicMBean InstanceNotFoundException MBeanAttributeInfo MBeanInfo
+            MBeanServer ObjectName ReflectionException]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -109,6 +119,61 @@
 
 (defn- mb [bytes] (long (/ bytes 1048576)))
 
+;; ---------------------------------------------------------------- stats
+
+(def policy
+  "The thresholds the sweep runs under, kept beside the counters so a reader
+   of `stats` can judge a heap against the same numbers the sweep used."
+  {:interval-s sweep-interval-s
+   :min-waste-mb (mb min-waste-bytes)
+   :min-waste-ratio min-waste-ratio})
+
+(def initial-stats
+  "What `stats` holds before the first sweep.
+
+   :checks            sweep! calls
+   :collections       System/gc calls (the waste test passed)
+   :noop-collections  collections after which committed did not shrink
+                      (-XX:+DisableExplicitGC, or a heap that regrew at once)
+   :errors            sweep! calls that threw
+   :returned-mb-total committed MB given back, summed over collections
+   :last-collection   nil, or {:at epoch-ms :committed-mb-before
+                      :committed-mb-after :used-mb-before :returned-mb}"
+  (merge {:checks 0 :collections 0 :noop-collections 0 :errors 0
+          :returned-mb-total 0 :last-collection nil}
+         policy))
+
+(defonce ^{:doc "What this sweep has done since the process started.
+
+   `defonce` so a hot reload keeps the counts; only sweep! swaps it. The
+   policy keys are refreshed at every load (see below), so a reload that
+   changes a threshold is reflected at once."}
+  stats
+  (atom initial-stats))
+
+(swap! stats merge policy)
+
+(defn- note-check [s] (update s :checks inc))
+
+(defn- note-error [s] (update s :errors inc))
+
+(defn- note-collection
+  "`s` after a collection that took the heap from `before` to `after` at
+   epoch ms `now`."
+  [s before after now]
+  (let [returned-mb (max 0 (mb (- (:committed before) (:committed after))))]
+    (-> s
+        (update :collections inc)
+        (cond-> (zero? returned-mb) (update :noop-collections inc))
+        (update :returned-mb-total + returned-mb)
+        (assoc :last-collection {:at now
+                                 :committed-mb-before (mb (:committed before))
+                                 :committed-mb-after (mb (:committed after))
+                                 :used-mb-before (mb (:used before))
+                                 :returned-mb returned-mb}))))
+
+;; ---------------------------------------------------------------- sweep
+
 (defrecord HeapPressureSweep [snapshot-fn collect-fn]
   lifecycle/ISweepable
   (sweep-interval-s [_] sweep-interval-s)
@@ -119,6 +184,7 @@
     ;; running a real GC (20260726172005-562432b9).
     (let [snapshot (or snapshot-fn heap-snapshot)
           collect (or collect-fn #(System/gc))]
+      (swap! stats note-check)
       (try
         (let [before (snapshot)]
           (if-not (worth-collecting? before)
@@ -127,6 +193,7 @@
               (collect)
               (let [after (snapshot)
                     returned (- (:committed before) (:committed after))]
+                (swap! stats note-collection before after (System/currentTimeMillis))
                 (if (pos? returned)
                   (log/info "heap-pressure: returned" (mb returned) "MB to the OS"
                             {:committed-mb-before (mb (:committed before))
@@ -147,8 +214,92 @@
           ;; heartbeat alive but discards the outcome, and a silent zero is
           ;; indistinguishable from a sweep that had nothing to do.
           (log/error t "heap-pressure sweep threw")
+          (swap! stats note-error)
           {:swept 0 :errors [{:sweep "system/heap-pressure"
                               :error (str (.getName (class t)) ": " (.getMessage t))}]})))))
+
+;; ---------------------------------------------------------------- MBean
+
+(def mbean-name
+  "Where `stats` is served on the platform MBeanServer.
+
+   hive-observability's vitals finds it by querying `*:type=Sweep,*`, so the
+   domain may change but `type=Sweep` may not."
+  (ObjectName. "hive-mcp:type=Sweep,name=heap-pressure"))
+
+(def ^:private mbean-attributes
+  "Attribute name, JMX type and reader over a `stats` value, one per attribute.
+
+   Flat names with plain JDK types (java.lang.Long, java.lang.Double) and no
+   CompositeData, so every JMX client, jconsole included, reads them without
+   any hive class. The last-collection-* attributes are null until the first
+   collection."
+  (let [lng (fn [k] (fn [s] (some-> (get s k) long)))
+        lc (fn [k] (fn [s] (some-> (get-in s [:last-collection k]) long)))]
+    [["checks" Long (lng :checks)]
+     ["collections" Long (lng :collections)]
+     ["noop-collections" Long (lng :noop-collections)]
+     ["errors" Long (lng :errors)]
+     ["returned-mb-total" Long (lng :returned-mb-total)]
+     ["interval-s" Long (lng :interval-s)]
+     ["min-waste-mb" Long (lng :min-waste-mb)]
+     ["min-waste-ratio" Double (fn [s] (some-> (:min-waste-ratio s) double))]
+     ["last-collection-at" Long (lc :at)]
+     ["last-collection-committed-mb-before" Long (lc :committed-mb-before)]
+     ["last-collection-committed-mb-after" Long (lc :committed-mb-after)]
+     ["last-collection-used-mb-before" Long (lc :used-mb-before)]
+     ["last-collection-returned-mb" Long (lc :returned-mb)]]))
+
+(defn- stats-mbean
+  "A read-only DynamicMBean reading `stats-atom` at every attribute read."
+  ^DynamicMBean [stats-atom]
+  (let [readers (into {} (map (fn [[n _ f]] [n f])) mbean-attributes)
+        read-attr (fn [attr]
+                    (if-let [f (get readers attr)]
+                      (f @stats-atom)
+                      (throw (AttributeNotFoundException. (str attr)))))
+        info (MBeanInfo.
+              "hive-mcp.system.sweepers.heap-pressure"
+              "What the heap-pressure sweep has done since the process started."
+              ^"[Ljavax.management.MBeanAttributeInfo;"
+              (into-array MBeanAttributeInfo
+                          (for [[n ^Class t _] mbean-attributes]
+                            (MBeanAttributeInfo. ^String n (.getName t) ^String n true false false)))
+              nil nil nil)]
+    (reify DynamicMBean
+      (getAttribute [_ attr] (read-attr attr))
+      (getAttributes [_ attrs]
+        (let [out (AttributeList.)]
+          (doseq [a attrs :when (contains? readers a)]
+            (.add out (Attribute. ^String a (read-attr a))))
+          out))
+      (setAttribute [_ attr]
+        (throw (AttributeNotFoundException.
+                (str (.getName ^Attribute attr) " is read-only"))))
+      (setAttributes [_ _] (AttributeList.))
+      (invoke [_ op _ _]
+        (throw (ReflectionException. (NoSuchMethodException. (str op)))))
+      (getMBeanInfo [_] info))))
+
+(defn- register-mbean!
+  "Serve `stats` on `server` under `mbean-name`, replacing a bean already
+   there, so that loading this namespace again (a hot reload) leaves exactly
+   one bean, serving the new code."
+  [^MBeanServer server]
+  (when (.isRegistered server mbean-name)
+    (try (.unregisterMBean server mbean-name)
+         (catch InstanceNotFoundException _ nil)))
+  (.registerMBean server (stats-mbean stats) mbean-name)
+  true)
+
+(def ^:private -mbean-registered?
+  "Registration at load. A JVM that refuses the bean still gets the sweep:
+   failing here would fail the namespace, and with it the sweep registration
+   below."
+  (try (register-mbean! (ManagementFactory/getPlatformMBeanServer))
+       (catch Throwable t
+         (log/warn t "heap-pressure: sweep stats MBean not registered" (str mbean-name))
+         false)))
 
 (def ^:private -registered?
   "Auto-registration. `def`, deliberately NOT `defonce`.
