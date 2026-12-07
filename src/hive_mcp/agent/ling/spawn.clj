@@ -45,7 +45,8 @@
    [:model [:maybe :string]]
    [:token-budget :any]
    [:turn-budget {:optional true} :any]
-   [:time-budget-ms {:optional true} :any]])
+   [:time-budget-ms {:optional true} :any]
+   [:effort {:optional true} [:maybe :keyword]]])
 
 (def LingValue
   "A Ling record, as `->ling` builds it. The six identity fields are always
@@ -56,7 +57,8 @@
    [:presets [:maybe [:or [:sequential :string] [:set :string]]]]
    [:project-id [:maybe :string]]
    [:spawn-mode :keyword]
-   [:model [:maybe :string]]])
+   [:model [:maybe :string]]
+   [:effort {:optional true} [:maybe :keyword]]])
 
 (defn slave->ling-opts
   "Extract ling construction opts from a DataScript slave entity."
@@ -68,7 +70,8 @@
            :model (:ling/model slave)
            :token-budget (:ling/token-budget slave)}
     (:ling/turn-budget slave) (assoc :turn-budget (:ling/turn-budget slave))
-    (:ling/time-budget-ms slave) (assoc :time-budget-ms (:ling/time-budget-ms slave))))
+    (:ling/time-budget-ms slave) (assoc :time-budget-ms (:ling/time-budget-ms slave))
+    (:ling/effort slave) (assoc :effort (:ling/effort slave))))
 
 (m/=> slave->ling-opts [:=> [:cat [:maybe :map]] LingOpts])
 
@@ -190,6 +193,7 @@
      :token-budget (:token-budget ling)
      :turn-budget (:turn-budget ling)
      :time-budget-ms (:time-budget-ms ling)
+     :effort (:effort ling)
      :max-budget-usd (or (:max-budget-usd opts) (:max-budget-usd ling))
      :grant (:grant opts)
      :task (:task opts)}))
@@ -416,7 +420,7 @@
       :else nil)))
 
 (defn- stamp-spawn-metadata!
-  [{:keys [mode effective-model token-budget turn-budget time-budget-ms] :as plan} slave-id headless?]
+  [{:keys [mode effective-model token-budget turn-budget time-budget-ms effort] :as plan} slave-id headless?]
   (let [now (System/currentTimeMillis)
         provider (provider-name plan)]
     (spawn-store/update-slave! (spawn-store/get-store)
@@ -432,6 +436,8 @@
                                  (assoc :ling/turn-budget turn-budget)
                                  (some? time-budget-ms)
                                  (assoc :ling/time-budget-ms time-budget-ms)
+                                 (some? effort)
+                                 (assoc :ling/effort effort)
                                  provider
                                  (assoc :ling/provider provider)
                                  headless?
@@ -749,7 +755,7 @@
                      :current (:slave/status (ds-queries/get-slave id))
                      :reason (ex-message t)}))))))
 
-(defrecord Ling [id cwd presets project-id spawn-mode model provider token-budget kg-compress? sliding-window-size agents max-budget-usd]
+(defrecord Ling [id cwd presets project-id spawn-mode model provider token-budget kg-compress? sliding-window-size agents max-budget-usd effort]
   IAgent
 
   (spawn! [this opts]
@@ -945,6 +951,7 @@
                  (:token-budget opts)       (assoc :token-budget (:token-budget opts))
                  (:turn-budget opts)        (assoc :turn-budget (:turn-budget opts))
                  (:time-budget-ms opts)     (assoc :time-budget-ms (:time-budget-ms opts))
+                 (:effort opts)             (assoc :effort (:effort opts))
                  (some? (:kg-compress? opts)) (assoc :kg-compress? (:kg-compress? opts))
                  (some? (:verbose? opts))   (assoc :verbose? (:verbose? opts))
                  (:llm-retries opts)        (assoc :llm-retries (:llm-retries opts))

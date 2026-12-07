@@ -35,6 +35,7 @@
         (:slave/liveness agent-data) (assoc :liveness (:slave/liveness agent-data))
         (:slave/orphan-reason agent-data) (assoc :reason (:slave/orphan-reason agent-data))
         (:slave/last-event-at agent-data) (assoc :last-event-at (:slave/last-event-at agent-data))
+        (:ling/effort agent-data) (assoc :effort (:ling/effort agent-data))
         (some? (:slave/liveness-age-ms agent-data)) (assoc :liveness-age-ms (:slave/liveness-age-ms agent-data))))))
 
 (defn format-agents
@@ -120,6 +121,7 @@
    [:liveness {:optional true} [:or :keyword :string]]
    [:reason {:optional true} :string]
    [:last-event-at {:optional true} :string]
+   [:effort {:optional true} [:maybe :keyword]]
    [:liveness-age-ms {:optional true} number?]])
 
 (def AgentRows

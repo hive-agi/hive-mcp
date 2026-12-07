@@ -39,6 +39,7 @@
                                        :token-budget (:ling/token-budget agent-data)
                                        :turn-budget (:ling/turn-budget agent-data)
                                        :time-budget-ms (:ling/time-budget-ms agent-data)
+                                       :effort (:ling/effort agent-data)
                                        :spawn-mode (or (:ling/spawn-mode agent-data) :claude)})
           ctx (build-dispatch-context prompt ctx_refs kg_node_ids
                                       (or scope (:slave/project-id agent-data)))
