@@ -69,7 +69,7 @@
    `ports` {:spark spark!-ports :smite smite!-ports} reaches the agent-ops effects;
    the 1-arity passes {} so every effect uses its default."
   ([params] (build-fsm-resources params {}))
-  ([{:keys [directory max_slots presets spawn_mode model
+  ([{:keys [directory max_slots presets spawn_mode model effort
             preset seeds ctx_refs kg_node_ids] :as params}
     ports]
    (let [effective-spawn-mode (when spawn_mode (keyword spawn_mode))
@@ -80,6 +80,7 @@
                   :presets     (or presets ["ling" "mcp-first" "saa"])
                   :spawn-mode  effective-spawn-mode
                   :model       model
+                  :effort      effort
                   :preset      preset
                   :seeds       seeds
                   :ctx-refs    ctx_refs

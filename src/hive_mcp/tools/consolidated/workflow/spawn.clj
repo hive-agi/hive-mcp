@@ -98,7 +98,7 @@
 
 (defn- make-spawn-params
   "Build spawn params, preserving each task's execution overrides."
-  [{:keys [agent-name effective-dir default-presets model provider task spawn-mode-kw task-id]}]
+  [{:keys [agent-name effective-dir default-presets model provider task spawn-mode-kw task-id effort]}]
   (let [execution (get-in task [:context :execution])
         model (or (:model execution) model)
         provider (or (:provider execution) provider)
@@ -124,6 +124,7 @@
       task-id (assoc :kanban_task_id task-id)
       model (assoc :model model)
       provider (assoc :provider provider)
+      effort (assoc :effort effort)
       true (assoc :spawn_mode (subs (str mode) 1)))))
 
 (defn- parse-spawn-result
@@ -247,7 +248,7 @@
 (defn- spawn-one!
   "Spawn and dispatch a single ling. Unified from spawn-one-vterm! and
    spawn-one-headless! — route determined by :route parameter."
-  [{:keys [task effective-dir default-presets model route spawn-mode-kw ports]}]
+  [{:keys [task effective-dir default-presets model route spawn-mode-kw ports effort]}]
   (let [title       (or (:title task) (:id task) "untitled")
         task-id     (:id task)
         agent-name  (str (if (= :claude route) "forja-cl-" "forja-hl-")
@@ -265,6 +266,7 @@
                                             :spawn-mode-kw   ready-mode
                                             :task-id         task-id
                                             :task            task
+                                            :effort          effort
                                             :ports           ports})
                  agent-id (:agent-id sw)]
              (if (:ready? sw)
@@ -345,13 +347,14 @@
    Headless spawns run in parallel (futures) since they're independent subprocesses.
    Vterm spawns run sequentially to avoid overwhelming Emacs."
   [{:keys [vterm-tasks headless-tasks effective-dir default-presets model
-           headless-spawn-mode ports]}]
+           headless-spawn-mode ports effort]}]
   (let [;; Headless: spawn all in parallel via futures, then deref
         hl-futures (doall (for [task headless-tasks]
                             (future
                               (spawn-one! {:task task :effective-dir effective-dir
                                            :default-presets default-presets :model model
                                            :route :headless :spawn-mode-kw headless-spawn-mode
+                                           :effort effort
                                            :ports ports}))))
         ;; Vterm: sequential to avoid Emacs contention
         vt-results (doall (for [task vterm-tasks]
@@ -434,18 +437,19 @@
 (defn- spawn-orchestrator!
   "Spawn a single orchestrator ling with all tasks bundled.
    The orchestrator uses Task subagents for parallelism. Effects go through `ports`."
-  [{:keys [tasks directory model context-result ports]}]
+  [{:keys [tasks directory model context-result ports effort]}]
   (let [{:keys [spawn-agent-fn await-ready-fn send-prompt-fn kanban-fn]} (spark-ports ports)
         effective-dir  (or directory (ctx/current-directory) (System/getProperty "user.dir"))
         agent-name     (str "forja-orch-" (System/currentTimeMillis))
         prompt         (build-orchestrator-prompt tasks context-result effective-dir)]
     (log/info "SPARK[orchestrator]: spawning 1 orchestrator for" (count tasks) "tasks")
     (let [spawn-result (spawn-agent-fn
-                        {:type    "ling"
-                         :name    agent-name
-                         :cwd     effective-dir
-                         :presets ["orchestrator" "ling" "mcp-first"]
-                         :model   model})
+                        (cond-> {:type    "ling"
+                                 :name    agent-name
+                                 :cwd     effective-dir
+                                 :presets ["orchestrator" "ling" "mcp-first"]
+                                 :model   model}
+                          effort (assoc :effort effort)))
           parsed       (parse-spawn-result spawn-result agent-name)
           agent-id     (:agent-id parsed)
           ready-mode   (or (:spawn-mode parsed) (lifecycle/default-spawn-mode))
@@ -490,7 +494,7 @@
    resolution go through `ports` (keys of default-spark-ports); the 1-arity uses the defaults.
    The :dispatch-fn, :wait-ready-fn and :update-fn keys of `opts` are not ports and are ignored."
   ([opts] (spark! opts {}))
-  ([{:keys [directory max_slots presets tasks spawn_mode spawn-mode model context-result]}
+  ([{:keys [directory max_slots presets tasks spawn_mode spawn-mode model context-result effort]}
     ports]
    (let [ports                (spark-ports ports)
          model                (budget-route-model model)
@@ -506,7 +510,7 @@
          (update (if (and (seq rejected) (empty? accepted))
                    {:spawned [] :failed [] :count 0 :mode :orchestrator}
                    (spawn-orchestrator! {:tasks accepted :directory directory :model model
-                                         :context-result context-result :ports ports}))
+                                         :context-result context-result :effort effort :ports ports}))
                  :failed (fnil into []) rejected))
        (let [ling-tasks      (vec tasks)
              effective-dir   (or directory (ctx/current-directory) (System/getProperty "user.dir"))
@@ -527,6 +531,7 @@
                                 {:vterm-tasks vterm-tasks :headless-tasks headless-tasks
                                  :effective-dir effective-dir :default-presets default-presets
                                  :model model :headless-spawn-mode headless-spawn-mode
+                                 :effort effort
                                  :ports ports})]
              (build-spark-response (assoc batch-results
                                           :active-counts active-counts
