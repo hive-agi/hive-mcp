@@ -14,6 +14,7 @@
    - Uncle Bob: Functional Design Ch10 (spec = best of static + dynamic)
    - clojure.org/guides/spec"
   (:require [clojure.spec.alpha :as s]
+            [hive-dsl.result.spec]
             [hive-mcp.dns.result :as r]
             [hive-mcp.dns.result.taxonomy :as tax]
             [malli.core :as m]))
@@ -32,10 +33,9 @@
 ;; Sum Type: Result = Ok | Err
 ;; =============================================================================
 
-;; Ok result: map with :ok key (value can be anything, including nil)
-(s/def ::ok-result (s/and map?
-                          #(contains? % :ok)
-                          #(not (contains? % :error))))
+;; Ok result: map with :ok key (value can be anything, including nil).
+;; Alias of the canonical hive-dsl spec (single source of truth).
+(s/def ::ok-result :hive-dsl.result.spec/ok-result)
 
 ;; Err result: map with :error key (value is a keyword category)
 (s/def ::err-result (s/and map?

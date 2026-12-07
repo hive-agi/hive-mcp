@@ -31,6 +31,49 @@
       (throw (ex-info "Unknown query template revision"
                       {:template revision :role :query})))))
 
+(def default-intent
+  "Retrieval intent used when a search names none."
+  :memory/recall)
+
+(def intent-instructions
+  "Qwen3 query-side task descriptions keyed by RETRIEVAL INTENT (what the
+   search call is for), never by the stored entry's type. English only.
+   They describe the task; none prescribes a ranking."
+  {:memory/recall
+   (str "Given a software engineer's question about a system they maintain, "
+        "retrieve engineering memories - incidents, decisions, conventions, "
+        "principles, postmortems - that answer it.")
+   :memory/incident
+   (str "Given an error message, stack trace, or symptom, retrieve prior incident "
+        "reports and diagnostic recipes describing the same failure and its fix.")
+   :memory/convention
+   (str "Given a description of a coding task, retrieve the team's conventions, "
+        "axioms, and principles that constrain how it must be done.")
+   :memory/decision
+   "Given a design question, retrieve prior architectural decisions and their rationale."})
+
+(defn intent-instruction
+  "The instruction for INTENT (keyword or \"ns/name\" string); nil selects
+   `default-intent`. An unknown intent fails closed."
+  [intent]
+  (let [k (cond (nil? intent)    default-intent
+                (keyword? intent) intent
+                :else            (keyword intent))]
+    (or (get intent-instructions k)
+        (throw (ex-info "Unknown retrieval intent"
+                        {:intent intent :known (vec (keys intent-instructions))})))))
+
+(defn shape-query-for-intent
+  "Shape query TEXT with the Qwen3 instruction for INTENT:
+   \"Instruct: <task>\\nQuery: <text>\". Query side only; documents are
+   embedded raw through `shape-document`, which takes no intent."
+  [intent text]
+  (str "Instruct: " (intent-instruction intent) "\nQuery: " text))
+
+(m/=> intent-instruction [:=> [:cat [:maybe [:or :keyword :string]]] :string])
+
+(m/=> shape-query-for-intent [:=> [:cat [:maybe [:or :keyword :string]] :string] :string])
+
 (m/=> shape-query [:=> [:cat TemplateSpec :string] :string])
 
 (defn shape-document

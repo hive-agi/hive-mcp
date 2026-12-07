@@ -147,13 +147,40 @@
     (when-let [count-fn (swallow/attempt (requiring-resolve 'hive-agent.loop.transcript.datalevin-store/open-handle-count))]
       (fn [dir] (long (count-fn (str dir)))))))
 
+(def ^:private terminal-statuses
+  "Slave statuses whose agent no longer writes. Mirrors
+   `hive-mcp.swarm.datascript.lings/dead-statuses` (the one liveness rule for
+   claim holders); kept as a literal here because that var is private and this
+   namespace must not hard-require the swarm store."
+  #{:terminated :dead :killed :zombie})
+
+(defn terminal-writer?
+  "True when the swarm registry ROW describes an agent that has ENDED, so it
+   no longer writes its transcript store.
+
+   Deliberately CONSERVATIVE: only an explicit member of
+   `terminal-statuses`, or a row whose `:slave/alive?` is explicitly false,
+   counts. A nil, unknown or missing status is NOT terminal, so an
+   unprovable row still answers :busy and the read stays fail-closed. A
+   terminal status never overrides an outstanding handle: `store-decision`
+   asks the hold probes first."
+  [row]
+  (boolean
+   (or (contains? terminal-statuses (:slave/status row))
+       (false? (:slave/alive? row)))))
+
+(m/=> terminal-writer? [:=> [:cat [:maybe [:map-of :any :any]]] :boolean])
+
 (defn- live-writers-fn
   "(fn [agent-id]) -> the swarm registry rows of this process whose agent
    writes the store of `agent-id` (hive-agent names a store dir
    <root>/<project-id>/<agent-id>, so the dir's last segment is its writer),
-   or nil when the swarm registry cannot be read. Every row the registry
-   still returns counts as a writer, finished or not: a false 'busy' only
-   hides a row, a false 'free' crashes the server."
+   or nil when the swarm registry cannot be read.
+
+   Every row the registry returns is a CANDIDATE writer; `store-decision`
+   then drops the ones `terminal-writer?` proves ended. A row that cannot be
+   proven ended still counts as a writer: a false 'busy' only hides a row,
+   while a false 'free' crashes the server."
   []
   (fn [agent-id]
     (when-let [slaves (swallow/attempt
@@ -178,23 +205,112 @@
    old writers outside it) is not trusted: :busy."
   [{:keys [registry-holds legacy-holds live-writers]} dir]
   (let [agent-id (.getName (io/file (str dir)))
-        writers  (when live-writers (live-writers agent-id))]
+        writers  (when live-writers (live-writers agent-id))
+        ;; A terminal status is evidence that the RUN ended, not that no
+        ;; HANDLE is outstanding: `kill!` can mark a row terminal while the
+        ;; loop is still draining its last turn. So the ended-row relaxation
+        ;; is allowed ONLY when a handle-truth probe is actually there to
+        ;; consult. With both probes absent this read is blind to holds, and
+        ;; a provably-ended row must still answer :busy.
+        blind?   (and (nil? registry-holds) (nil? legacy-holds))
+        running  (when writers
+                   (filterv #(or (not (terminal-writer? %)) blind?) writers))]
     (cond
       ;; A pre-registry count outranks the registry: after a hot reload an
       ;; old writer may sit in it beside a fresh registry entry.
       (and legacy-holds (pos? (long (legacy-holds dir))))     :busy
       (and registry-holds (pos? (long (registry-holds dir)))) :shared
       (nil? writers)                                          :unknown
-      (seq writers)                                           :busy
+      ;; A row whose agent ENDED is not a writer: its run is closed and its
+      ;; writer released the handle. Counting it pinned the store to :busy for
+      ;; as long as the row stayed visible (the 30 min stale window), which is
+      ;; the reported symptom. An outstanding handle still outranks this (both
+      ;; hold probes answer above), and an unproven status is not terminal, so
+      ;; an unknown row stays :busy and the read stays fail-closed.
+      (seq running)                                           :busy
       :else                                                   :free)))
+
+(defn store-dir-of
+  "The LMDB dir a registered store writes, when it exposes one: a Datalevin
+   store's :dir, or the :dir of a split store's :structural half. nil when
+   the store exposes none (a JSONL or a stub store)."
+  [store]
+  (when (map? store)
+    (some-> (or (:dir store)
+                (let [s (:structural store)] (when (map? s) (:dir s))))
+            str)))
+
+(m/=> store-dir-of [:=> [:cat :any] [:maybe :string]])
+
+(def ^:private store-classes
+  "The agent addon's store records by class name, so the check loads no addon code."
+  {"hive_agent.loop.transcript.datalevin_store.DatalevinTranscriptStore" :datalevin
+   "hive_agent.loop.transcript.split_store.SplitTranscriptStore"         :split})
+
+(defn store-kind
+  "What a registered store is: :datalevin (the agent addon's structural
+   Datalevin store), :split (its SplitTranscriptStore), or nil for anything else: a
+   sealing wrapper, a JSONL fallback, a stub or an unknown record."
+  [store]
+  (when (some? store) (get store-classes (.getName (class store)))))
+
+(m/=> store-kind [:=> [:cat :any] [:maybe [:enum :datalevin :split]]])
+
+(defn admitted-store
+  "The structural Datalevin store a registered `store` may be read through
+   for `dir`, or nil. Admitted: a structural Datalevin store, or the
+   structural half of a split store when that half is one, AND its :dir is
+   `dir` (canonical paths). Never admitted: a store with no dir, a sealing
+   wrapper (it decrypts, so the read would hand plaintext to any caller), a
+   JSONL fallback, any unknown record. `kind` is `store-kind` (a stub in
+   tests)."
+  [kind store dir]
+  (let [s (case (kind store)
+            :datalevin store
+            :split     (let [st (when (map? store) (:structural store))]
+                         (when (= :datalevin (kind st)) st))
+            nil)
+        d (when (map? s) (some-> (:dir s) str))]
+    (when (and d (= (canonical d) (canonical dir))) s)))
+
+(m/=> admitted-store [:=> [:cat ifn? :any :any] :any])
+
+(defn- registered-read
+  "Result<[entry]> read through the writer's OWN registered store for
+   `agent-id` (`:registered`, (fn [agent-id]) -> store|nil) when
+   `admitted-store` admits it for `dir`: no open and no close, so a live
+   ling is read while it writes. nil when no registered store is admitted,
+   or when its read fails (it was closed between the lookup and the query):
+   the caller then falls back to `store-decision`. `:store-kind` overrides
+   `store-kind` (tests)."
+  [{:keys [registered query] :as ops} dir agent-id]
+  (when registered
+    (when-let [store (swallow/attempt (registered agent-id))]
+      (when-let [s (admitted-store (or (:store-kind ops) store-kind) store dir)]
+        (let [res (swallow/attempt (query s agent-id))]
+          (when (and (map? res) (r/ok? res)) res))))))
+
+(declare read-dir-decided)
 
 (defn read-dir-with
   "Read one store dir with hive-agent's store fns `ops` {:make :query :close}
-   plus the probes of `store-decision`. Opens ONLY on :shared or :free,
-   decided twice, the second time right before the open; otherwise answers
-   (err :transcript/store-busy) or (err :transcript/store-unknown) and opens
-   nothing. The window between that last check and the open stays until a
-   hive-agent with the shared registry is loaded."
+   plus the probes of `store-decision` and the registry lookup :registered
+   ((fn [agent-id]) -> the writer's registered store, or nil).
+
+   When :registered holds a store for `agent-id` that writes `dir`, the
+   entries are read through THAT store: nothing is opened, nothing closed,
+   so a live ling answers its entries. Only otherwise does `store-decision`
+   run: it opens ONLY on :shared or :free, decided twice, the second time
+   right before the open; otherwise it answers (err :transcript/store-busy)
+   or (err :transcript/store-unknown) and opens nothing. The window between
+   that last check and the open stays until a hive-agent with the shared
+   registry is loaded."
+  [ops dir agent-id]
+  (or (registered-read ops dir agent-id)
+      (read-dir-decided ops dir agent-id)))
+
+(defn- read-dir-decided
+  "The `store-decision` arm of `read-dir-with`."
   [{:keys [make query close] :as ops} dir agent-id]
   (let [refuse  (fn [d]
                   (r/err (if (= d :busy) :transcript/store-busy :transcript/store-unknown)
@@ -216,20 +332,37 @@
                 (try (query store agent-id)
                      (finally (close store)))))))))))
 
+(defn registered-store-fn
+  "(fn [agent-id]) -> the transcript store the agent addon's registry holds
+   for that agent (its handlers' `get-store`, resolved softly), or nil when
+   the addon is not loaded. The lookup only reads the registry: it never
+   opens or registers a store."
+  []
+  (when-let [get-store (swallow/attempt
+                        (requiring-resolve 'hive-agent.loop.transcript.handlers/get-store))]
+    (fn [agent-id] (get-store agent-id))))
+
+(m/=> registered-store-fn [:=> [:cat] [:maybe ifn?]])
+
 (defn hive-agent-read-dir
   "Read one hive-agent Datalevin store dir through hive-agent's own store.
-   Result<[entry]>; an err when hive-agent is not on the classpath, and
-   :transcript/store-busy or :transcript/store-unknown when the dir is not
-   safe to open (see `store-decision`)."
+   Result<[entry]>; an err when hive-agent is not on the classpath. A live
+   ling is read through the store its writer registered (no open, no
+   close); any other dir answers :transcript/store-busy or
+   :transcript/store-unknown when it is not safe to open (see
+   `store-decision`)."
   [dir agent-id]
   (if-let [make (swallow/attempt (requiring-resolve 'hive-agent.loop.transcript.datalevin-store/make-store))]
-    (read-dir-with {:make           make
-                    :query          (requiring-resolve 'hive-agent.loop.transcript.store/query-by-agent)
-                    :close          (requiring-resolve 'hive-agent.loop.transcript.store/close!)
-                    :registry-holds (registry-holds-fn)
-                    :legacy-holds   (legacy-holds-fn)
-                    :live-writers   (live-writers-fn)}
-                   dir agent-id)
+    (let [query (requiring-resolve 'hive-agent.loop.transcript.store/query-by-agent)]
+      ;; close! sits in the same store-port namespace as query-by-agent.
+      (read-dir-with {:make           make
+                      :query          query
+                      :close          (ns-resolve (.ns ^clojure.lang.Var query) 'close!)
+                      :registered     (registered-store-fn)
+                      :registry-holds (registry-holds-fn)
+                      :legacy-holds   (legacy-holds-fn)
+                      :live-writers   (live-writers-fn)}
+                     dir agent-id))
     (r/err :transcript/hive-agent-absent
            {:message "hive-agent is not on the classpath; Datalevin transcripts are unreadable"})))
 

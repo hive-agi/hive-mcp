@@ -15,7 +15,9 @@
             [hive-mcp.tools.swarm.batch :as swarm-batch]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.tools.core :refer [mcp-error]]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.agent.ling.spawn :as ling-spawn]
+            [clojure.data.json :as json]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -53,13 +55,35 @@
 (m/=> spawn-gate-refusal
       [:=> [:cat [:enum :spawn :batch-spawn] [:maybe :map]] [:maybe :string]])
 
+(defn with-preset-report
+  "RESPONSE with REPORT (hive-mcp.presets.resolve/spawn-report: the preset
+   names that resolved to nothing and the places searched) merged into its
+   JSON payload. RESPONSE unchanged when REPORT is nil, when it is an error,
+   or when its text is not a JSON object."
+  [response report]
+  (if (or (nil? report) (:isError response) (not (string? (:text response))))
+    response
+    (let [payload (try (json/read-str (:text response)) (catch Exception _ nil))]
+      (if (map? payload)
+        (assoc response :text (json/write-str
+                               (merge payload {"presets-missing" (:presets-missing report)
+                                               "preset-dirs-searched" (:preset-dirs-searched report)})))
+        response))))
+
+(m/=> with-preset-report [:=> [:cat :map [:maybe :map]] :map])
+
 (defn handle-gated-spawn
   "`agent spawn`: refused with the gate's message, nothing spawned, when
-   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn."
+   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn. A
+   headless spawn that named a preset found nowhere answers
+   :presets-missing and :preset-dirs-searched beside its usual keys."
   [params]
   (if-let [refusal (spawn-gate-refusal :spawn params)]
     (mcp-error refusal)
-    (spawn/handle-spawn params)))
+    (let [report (atom nil)
+          response (binding [ling-spawn/*preset-report* report]
+                     (spawn/handle-spawn params))]
+      (with-preset-report response @report))))
 
 (m/=> handle-gated-spawn [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
 
@@ -153,7 +177,17 @@
                               "token_budget" {:type "integer"
                                                :description "[spawn] Context-reconstruction token ceiling for this ling."}
                               "turn_budget" {:type "object"
-                                             :description "[spawn] Turn lease for the ling (hive-agent headless backend): {initial, hard_cap?, max_extensions?, judge? (policy|llm|hivemind), wrap_up?, judge_model?, warn_pct?, escalation_ladder?, escalate_after?, ask_timeout_ms?}. snake or kebab keys. Omitted = the backend default (50 turns, policy judge, cap 4x initial). judge hivemind routes request_turns to the parent as an ask answered by `ss reply`."}
+                                             :properties {"initial"        {:type "integer" :description "First grant of turns (default 50)."}
+                                                          "hard_cap"       {:type "integer" :description "Ceiling for policy/llm grants (default 4x initial). The vitals judge grows the lease past it, up to ceiling, while the run reads live."}
+                                                          "ceiling"        {:type "integer" :description "Absolute turn limit even for a live run under the vitals judge (default 20x initial)."}
+                                                          "max_extensions" {:type "integer" :description "How many grants may be recorded (default 3)."}
+                                                          "judge"          {:type "string" :enum ["vitals" "policy" "llm" "hivemind"]
+                                                                            :description "Who decides. vitals (default): read the run's vitals; grant a live one, send a stuck or unclear one to the parent hivemind (TURN BUDGET REQUEST ask; silence is a deny). policy: rule chain, denies unasked extensions. llm: a second agent reads the transcript tail. hivemind: always ask the parent coordinator."}
+                                                          "judge_to"       {:type "array" :items {:type "string"}
+                                                                            :description "Coordinator ids to ask, in order, instead of the parent (one id as a plain string is accepted too); an asked hivemind may defer to another (at most 4 hops)."}
+                                                          "wrap_up"        {:type "boolean" :description "One tool-less report turn when finally exhausted (default true)."}
+                                                          "judge_model"    {:type "string" :description "Model the llm judge uses (default: the router's default)."}}
+                                             :description "[spawn] Turn lease for the ling (hive-agent headless backend). Also read: warn_pct, escalation_ladder, escalate_after, ask_timeout_ms. snake or kebab keys. Omitted = the backend default (50 turns, vitals judge). A vitals or hivemind judge routes request_turns to the parent (or judge_to) as an ask answered by `ss reply`."}
                               "time_budget_ms" {:type "integer"
                                                 :description "[spawn] Wall-clock budget in ms for the ling's run (hive-agent headless backend), counted from the run's start. Once it passes, the run gets one tool-less wrap-up turn and ends with termination time-budget (announced truncated, collectable). Must be a positive integer; omitted, 0 or negative = no deadline."}
                               "provider" {:type "string"

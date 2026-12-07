@@ -397,7 +397,7 @@
                               "sandbox"    {:type "boolean" :description "[await create] Run the successor sandboxed (inherit the parked ling's value)"}
                               "grant"      {:type "object" :description "[await create] Grant of the successor (inherit the parked ling's attenuated grant)"}
                               "presets"    {:type "array" :items {:type "string"} :description "[await create] Presets of the successor"}
-                              "turn_budget" {:type "object" :description "[await create] Turn lease of the successor"}
+                              "turn_budget" {:type "object" :description "[await create] Turn lease of the successor: the spawn turn_budget shape (initial, hard_cap, ceiling, max_extensions, judge vitals|policy|llm|hivemind, judge_to, wrap_up, judge_model)"}
                               "token_budget" {:type "integer" :description "[await create] Context-reconstruction budget of the successor"}
                               "time_budget_ms" {:type "integer" :description "[await create] Wall-clock budget of the successor"}
                               "max_budget_usd" {:type "number" :description "[await create] Spend cap of the successor"}
