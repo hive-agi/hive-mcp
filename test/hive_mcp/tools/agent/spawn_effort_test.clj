@@ -168,6 +168,24 @@
     (is (= "high" (:effort (first @ops))))
     (is (= "low" (:effort (second @ops))) "the op's own level wins")))
 
+(deftest a-mode-with-no-effort-control-refuses-effort
+  (testing "a terminal mode (no headless capabilities) refuses a level, naming the mode"
+    (is (string? (spawn/effort-refusal :claude {:effort :high} nil)))
+    (is (re-find #":vterm" (spawn/effort-refusal :vterm {:effort :high} nil))))
+  (testing "a registered headless backend carries it; absent effort refuses nothing"
+    (is (nil? (spawn/effort-refusal :recording {:effort :high} #{:cap/multi-turn})))
+    (is (nil? (spawn/effort-refusal :claude {} nil))))
+  (testing "the spawn preflight refuses claude and vterm with an effort, Emacs reachable"
+    (binding [spawn/*editor-reachable?* (constantly true)]
+      (doseq [mode [:claude :vterm]]
+        (let [e (try (#'spawn/ensure-ling-preflight! {:mode mode :loop-params {:effort :high}}) nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+          (is (some? e) (str mode " never accepts an effort silently"))
+          (is (= :reasoning/effort-unsupported (:error (ex-data e))))
+          (is (= :high (:effort (ex-data e))))))
+      (is (nil? (#'spawn/ensure-ling-preflight! {:mode :claude :loop-params {}}))
+          "without effort a terminal mode passes the preflight as before"))))
+
 (deftest the-tool-schemas-declare-effort
   (testing "the agent tool advertises the spawn effort property"
     (let [prop (get-in c-agent/tool-def [:inputSchema :properties "effort"])]

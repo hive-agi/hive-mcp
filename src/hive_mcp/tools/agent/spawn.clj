@@ -299,6 +299,20 @@
   [v]
   (:resume (loop-opts {:resume v})))
 
+(defn effort-refusal
+  "Pure: an error message when OPTS carry an :effort that the resolved spawn
+   MODE cannot carry, else nil. CAPABILITIES is the set MODE's headless
+   backend declared at registration, nil when MODE is no registered headless
+   backend (a terminal mode such as claude or vterm), which has no reasoning
+   effort control."
+  [mode opts capabilities]
+  (when (and (some? (:effort opts)) (nil? capabilities))
+    (str "effort needs a headless backend; this spawn resolved to " (pr-str mode)
+         ", which has no reasoning effort control and would drop it. Retry with "
+         "spawn_mode=\"headless\" or omit effort.")))
+
+(m/=> effort-refusal [:=> [:cat :any [:maybe :map] [:maybe set?]] [:maybe :string]])
+
 (defn chat-point-refusal
   "Pure: an error message when OPTS carry chat-point params that the
    resolved spawn MODE would silently drop, else nil. CAPABILITIES is the
@@ -788,6 +802,10 @@
   (when-let [refusal (chat-point-refusal mode loop-params
                                          (headless-registry/headless-capabilities mode))]
     (throw (ex-info refusal {:spawn-mode mode})))
+  (when-let [refusal (effort-refusal mode loop-params
+                                     (headless-registry/headless-capabilities mode))]
+    (throw (ex-info refusal {:spawn-mode mode :error :reasoning/effort-unsupported
+                             :effort (:effort loop-params)})))
   (when-let [refusal (editor-preflight-refusal mode *editor-reachable?*)]
     (throw (ex-info refusal {:spawn-mode mode :fallback "headless"}))))
 
