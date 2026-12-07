@@ -18,7 +18,12 @@
 
 (defprotocol TranscriptSource
   (list-transcripts [this] "Result<[{:agent-id :source ...}]>.")
-  (read-entries [this agent-id] "Result<[entry]> ordered by turn."))
+  (read-entries
+    "Result<[entry]> ordered by turn. `run-id` (optional) restricts to one
+     chat-point run; legacy entries recorded without :transcript/run-id are
+     answered as :transcript/incomplete, never silently filtered or mixed."
+    [this agent-id]
+    [this agent-id run-id]))
 
 (defn entry-turn
   "Turn of a JSONL (:turn) or hive-agent (:transcript/turn) entry, 0 when absent."
