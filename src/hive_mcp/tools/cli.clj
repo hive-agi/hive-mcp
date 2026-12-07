@@ -776,6 +776,71 @@
           (with-subtree-listing (unknown-command-error cmd-str handlers)
             handlers (vec (take (count prefix) path-used))))))))
 
+(defn- coercing-runner
+  "A fn of [handler params] that calls HANDLER with PARAMS, first coerced by
+   COERCE-SCHEMA (`hive-dsl.coerce/coerce-map`) when there is one. A param
+   that fails coercion answers `Parameter error: <message>` and the handler
+   is not called."
+  [coerce-schema]
+  (let [coerce-fn (when coerce-schema
+                    (requiring-resolve 'hive-dsl.coerce/coerce-map))]
+    (fn [handler params]
+      (if coerce-fn
+        (let [coerced (coerce-fn coerce-schema params)]
+          (if (:ok coerced)
+            (handler (:ok coerced))
+            (mcp-error (str "Parameter error: " (:message coerced)))))
+        (handler params)))))
+
+(defn- route-unresolved
+  "The answer to a command no handler of the tree resolves: run it under the
+   ONE root that can own it (`auto-qualified-command`), with the qualified
+   :command, else the unknown-command error with the subtree at PATH-USED
+   listed."
+  [{:keys [handlers command cmd-str run]} params path-used]
+  (let [qualified (auto-qualified-command (str/trim cmd-str) handlers)
+        owner     (when qualified
+                    (:handler (resolve-handler handlers (parse-command qualified))))]
+    (if owner
+      (run owner (assoc params :command qualified))
+      (with-degraded-notice
+        (with-subtree-listing (unknown-command-error command handlers)
+          handlers path-used)))))
+
+(defn- help-before-walk
+  "The help answer PATH gets before the tree is walked, or nil to walk it:
+   root `help`; `help <command>` for a documented leaf on a tree that routes
+   no `help` of its own; `<command> help` below the root when `trailing-help`
+   answers it."
+  [handlers path cmd-str]
+  (or (when (= [:help] path)
+        (with-degraded-notice {:type "text" :text (documented-root-help handlers)}))
+      (when (and (= 2 (count path)) (= :help (first path)) (not (contains? handlers :help)))
+        (leaf-command-help handlers (name (second path))))
+      (when (and (< 1 (count path)) (= :help (peek path)))
+        (some-> (trailing-help handlers path cmd-str (resolve-handler handlers path))
+                with-degraded-notice))))
+
+(defn- walk-and-dispatch
+  "Walk the tree along PATH (`resolve-handler`) and answer: the subdomain's
+   own `help` leaf, else its listing, for a bare subdomain or
+   `<subdomain> help`; a root leaf's documented help for `<leaf> help`; the
+   resolved handler; else `route-unresolved`."
+  [{:keys [handlers run] :as ctx} params path]
+  (let [{:keys [handler tree path-used remaining]} (resolve-handler handlers path)
+        help?    (and (seq path-used) (= [:help] remaining))
+        sub?     (and (seq path-used) (or (and (not handler) tree) help?))
+        sub-help (when sub? (subdomain-help-handler handlers path-used))
+        listing  (when (and sub? (not sub-help)) (subtree-listing-help handlers path-used))
+        cmd-help (when (and help? handler (= 1 (count path-used)))
+                   (leaf-command-help handlers (name (first path-used))))]
+    (cond
+      sub-help (run sub-help params)
+      listing  (with-degraded-notice listing)
+      cmd-help cmd-help
+      handler  (run handler params)
+      :else    (route-unresolved ctx params path-used))))
+
 (defn make-cli-handler
   "Create a CLI-style handler that dispatches on :command param.
 
@@ -820,64 +885,17 @@
    Returns: fn that dispatches to appropriate handler"
   ([handlers] (make-cli-handler handlers nil))
   ([handlers coerce-schema]
-   (let [coerce-fn (when coerce-schema
-                     (requiring-resolve 'hive-dsl.coerce/coerce-map))
-         run       (fn [handler params]
-                     (if coerce-fn
-                       (let [coerced (coerce-fn coerce-schema params)]
-                         (if (:ok coerced)
-                           (handler (:ok coerced))
-                           (mcp-error (str "Parameter error: " (:message coerced)))))
-                       (handler params)))]
+   (let [run (coercing-runner coerce-schema)]
      (fn [{:keys [command] :as params}]
        (let [handlers (verbs/effective-tree (dispatch/current handlers))
              cmd-str  (normalize-command command)
              path     (parse-command cmd-str)]
-         (cond
-           ;; No command or empty -> error
-           (nil? path)
+         (if (nil? path)
            (with-degraded-notice (unknown-command-error command handlers))
-
-           ;; Help at root level
-           (= [:help] path)
-           (with-degraded-notice {:type "text" :text (documented-root-help handlers)})
-
-           ;; `help <command>` on a tree that routes no `help` of its own
-           (and (= 2 (count path)) (= :help (first path)) (not (contains? handlers :help))
-                (leaf-command-help handlers (name (second path))))
-           (leaf-command-help handlers (name (second path)))
-
-           ;; `<command> help` below the root
-           (and (< 1 (count path)) (= :help (peek path))
-                (trailing-help handlers path cmd-str (resolve-handler handlers path)))
-           (with-degraded-notice
-             (trailing-help handlers path cmd-str (resolve-handler handlers path)))
-
-           ;; Normal dispatch via n-depth resolve-handler
-           :else
-           (let [{:keys [handler tree path-used remaining]} (resolve-handler handlers path)
-                 help?    (and (seq path-used) (= [:help] remaining))
-                 sub-help (when (and (seq path-used) (or (and (not handler) tree) help?))
-                            (subdomain-help-handler handlers path-used))
-                 listing  (when (and (not sub-help) (seq path-used)
-                                     (or (and (not handler) tree) help?))
-                            (subtree-listing-help handlers path-used))
-                 cmd-help (when (and help? handler (= 1 (count path-used)))
-                            (leaf-command-help handlers (name (first path-used))))]
-             (cond
-               sub-help (run sub-help params)
-               listing  (with-degraded-notice listing)
-               cmd-help cmd-help
-               handler  (run handler params)
-               :else
-               (let [qualified (auto-qualified-command (str/trim cmd-str) handlers)
-                     owner     (when qualified
-                                 (:handler (resolve-handler handlers (parse-command qualified))))]
-                 (if owner
-                   (run owner (assoc params :command qualified))
-                   (with-degraded-notice
-                     (with-subtree-listing (unknown-command-error command handlers)
-                       handlers path-used))))))))))))
+           (or (help-before-walk handlers path cmd-str)
+               (walk-and-dispatch {:handlers handlers :command command
+                                   :cmd-str cmd-str :run run}
+                                  params path))))))))
 
 ;; =============================================================================
 ;; Batch Handler Factory (generic batch middleware)
