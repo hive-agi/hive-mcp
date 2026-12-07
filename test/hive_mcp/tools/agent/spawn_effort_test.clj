@@ -8,7 +8,8 @@
   (:require [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]]
             [hive-spi.addon.headless :as headless]
-            [hive-mcp.agent.effort :as effort]
+            [hive-mcp.extensions.effort :as effort]
+            [hive-mcp.extensions.registry :as ext]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
             [hive-mcp.agent.ling.lifecycle :as lifecycle]
             [hive-mcp.agent.ling.spawn :as ling-spawn]
@@ -58,6 +59,32 @@
     (is (= :high (effort/validate nil :high))))
   (testing "absent is absent"
     (is (nil? (effort/validate backend-order nil)))))
+
+(deftest the-levels-are-read-from-the-registered-extension
+  (let [k effort/levels-key
+        prior (ext/get-extension k)]
+    (try
+      (testing "nothing registered: no enum, nothing refused at the host"
+        (ext/deregister! k)
+        (is (nil? (effort/order)))
+        (is (nil? (effort/enum)))
+        (is (= {:effort :whatever} (spawn/loop-opts {:effort "whatever"} nil))))
+      (testing "a registered vector is the enum, and an unknown level is refused"
+        (ext/register! k (constantly backend-order))
+        (is (= backend-order (effort/order)))
+        (is (= (mapv name backend-order) (effort/enum)))
+        (is (= {:effort :xhigh} (spawn/loop-opts {:effort "xhigh"} nil)))
+        (is (= :reasoning/invalid-effort
+               (try (spawn/loop-opts {:effort "bogus"} nil) nil
+                    (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))))
+      (testing "a registered var holding the levels is read through"
+        (ext/register! k #'backend-order)
+        (is (= backend-order (effort/order))))
+      (testing "a registration that answers no keyword vector counts as none"
+        (ext/register! k (constantly "not-levels"))
+        (is (nil? (effort/order))))
+      (finally
+        (if prior (ext/register! k prior) (ext/deregister! k))))))
 
 (deftest loop-opts-threads-effort-and-refuses-an-unknown-level
   (testing "a present level reaches the loop opts as a canonical keyword"
