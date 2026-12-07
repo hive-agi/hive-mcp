@@ -146,8 +146,8 @@
 (malli.core/=> exhaustive-models? [:=> [:cat model/Registry [:maybe :keyword]] :boolean])
 
 (def max-listed-models
-  "How many valid names a refusal lists before it counts the rest, as
-   hive-agent's `hive-agent.llm.resilience/max-listed-models` does."
+  "How many valid names a refusal lists before it counts the rest: the same
+   cap the agent runtime uses when it names a model a provider rejected."
   12)
 
 (declare parse-model-prefix subscription-route)
