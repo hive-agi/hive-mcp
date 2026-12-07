@@ -942,6 +942,8 @@
                         :spawn-mode effective-spawn-mode
                         :model model-val}
                  (:provider opts)           (assoc :provider (:provider opts))
+                 (:requested-model opts)    (assoc :requested-model (:requested-model opts))
+                 (seq (:available-models opts)) (assoc :available-models (vec (:available-models opts)))
                  (:token-budget opts)       (assoc :token-budget (:token-budget opts))
                  (:turn-budget opts)        (assoc :turn-budget (:turn-budget opts))
                  (:time-budget-ms opts)     (assoc :time-budget-ms (:time-budget-ms opts))

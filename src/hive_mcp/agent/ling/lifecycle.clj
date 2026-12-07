@@ -122,6 +122,8 @@
            :spawn-mode (:spawn-mode ling)
            :model (:model ling)}
     (:provider ling) (assoc :provider (:provider ling))
+    (:requested-model ling) (assoc :requested-model (:requested-model ling))
+    (seq (:available-models ling)) (assoc :available-models (vec (:available-models ling)))
     (some? (:kg-compress? ling)) (assoc :kg-compress? (:kg-compress? ling))
     (some? (:verbose? ling)) (assoc :verbose? (:verbose? ling))
     (:llm-retries ling) (assoc :llm-retries (:llm-retries ling))
