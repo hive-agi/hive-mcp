@@ -1,7 +1,7 @@
 [[["notifications/progress" {:n 1, :total 2}]
   "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\/progress\",\"params\":{\"n\":1,\"total\":2}}"]
  [["notifications/tools/list_changed" nil]
-  "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\/tools\\/list_changed\",\"params\":null}"]
+  "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\/tools\\/list_changed\"}"]
  [["swarm/taskCompleted" {:task-id "123", :status "done"}]
   "{\"jsonrpc\":\"2.0\",\"method\":\"swarm\\/taskCompleted\",\"params\":{\"task-id\":\"123\",\"status\":\"done\"}}"]
  [["x" [1 "two"]]
