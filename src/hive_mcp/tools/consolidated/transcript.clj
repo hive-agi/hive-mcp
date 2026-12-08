@@ -375,27 +375,32 @@
    :status (subs (str (:error res)) 1)
    :run_id (get latest (:agent-id row))})
 
+(defn- find-step
+  "One reduce step of `run-find` over the accumulator {:hits :scanned
+   :skipped}: reads `row` through `source` and adds its hits up to `limit`,
+   or lists it under :skipped when its store was not opened. Reduced once
+   `limit` hits are held, before reading the row."
+  [source needle {:keys [limit role tool]} {:keys [hits] :as acc} row]
+  (if (>= (count hits) limit)
+    (reduced acc)
+    (let [res (src/read-entries source (:agent-id row))
+          acc (update acc :scanned inc)]
+      (if (src/unopened? res)
+        (update acc :skipped conj [row res])
+        (let [found (ti/find-hits {:agent (:agent-id row) :run (:project-id row)}
+                                  (if (r/ok? res) (:ok res) []) needle {:role role :tool tool})]
+          (assoc acc :hits (into hits (take (- limit (count hits))) found)))))))
+
 (defn- run-find
   "Result<{:hits :runs-scanned :skipped}>: `needle-text` searched across the
    runs of `(:selection ctx)`, newest first, stopping at `(:limit ctx)` hits.
    A run whose store was not opened (busy/unknown) is listed under :skipped."
-  [source needle-text {:keys [selection limit role tool latest-fn]}]
+  [source needle-text {:keys [selection latest-fn] :as ctx}]
   (let [needle (ti/compile-needle needle-text)]
     (if (:error needle)
       (r/err :transcript/bad-query {:message (:error needle)})
-      (let [[hits scanned skipped]
-            (reduce (fn [[hits n skipped] row]
-                      (if (>= (count hits) limit)
-                        (reduced [hits n skipped])
-                        (let [res (src/read-entries source (:agent-id row))]
-                          (if (src/unopened? res)
-                            [hits (inc n) (conj skipped [row res])]
-                            (let [es    (if (r/ok? res) (:ok res) [])
-                                  found (ti/find-hits {:agent (:agent-id row) :run (:project-id row)}
-                                                      es needle {:role role :tool tool})]
-                              [(into hits (take (- limit (count hits))) found) (inc n) skipped])))))
-                    [[] 0 []]
-                    selection)
+      (let [{:keys [hits scanned skipped]}
+            (reduce #(find-step source needle ctx %1 %2) {:hits [] :scanned 0 :skipped []} selection)
             latest (if (and (seq skipped) latest-fn) (latest-fn) {})]
         (r/ok (cond-> {:hits hits :count (count hits) :runs-scanned scanned}
                 (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped))))))))
