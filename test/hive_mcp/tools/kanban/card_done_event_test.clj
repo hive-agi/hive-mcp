@@ -9,6 +9,7 @@
             [hive-dsl.result :as r]
             [hive-mcp.protocols.event-backbone :as eb]
             [hive-mcp.protocols.memory :as proto]
+            [hive-mcp.tools.kanban.effects :as keffects]
             [hive-mcp.tools.kanban.events :as events]
             [hive-mcp.tools.kanban.update :as update]
             [hive-spi.kanban :as spi-kanban]
@@ -44,6 +45,16 @@
                      ["done" "todo"] ["done" "done"]]]
     (is (not (contains? (move-fx from to) :kanban/card-done))
         (str from " -> " to " is not a card ending"))))
+
+(deftest the-payload-keeps-a-named-project-id
+  ;; review 20261207231541-2fb95b52 N4: a keyword or symbol project id was
+  ;; dropped without a word
+  (is (= {:task-id tid :project-id "hive"} (keffects/card-done-payload {:task-id tid :project-id :hive})))
+  (is (= {:task-id tid :project-id "hive"} (keffects/card-done-payload {:task-id tid :project-id 'hive})))
+  (is (= {:task-id tid :project-id "hive"} (keffects/card-done-payload {:task-id tid :project-id "hive"})))
+  (is (= {:task-id tid :project-id nil} (keffects/card-done-payload {:task-id tid :project-id 42}))
+      "a value that names no project is left out, the event still goes")
+  (is (nil? (keffects/card-done-payload {:task-id " " :project-id "hive"})) "no task, no event"))
 
 (deftest update-into-done-keeps-the-card-done-effect
   (let [fx (update/update-fx {:kanban/entry (card "review") :kanban/project-id "hive"}

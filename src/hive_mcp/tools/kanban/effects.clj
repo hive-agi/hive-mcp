@@ -108,10 +108,13 @@
 
 (defn card-done-payload
   "Pure: the hive-spi.kanban/CardDone payload of a `:kanban/card-done` effect
-   value, or nil when it names no task."
+   value, or nil when it names no task. A keyword or symbol project id is
+   named by its name; any other non-string project id is left out (nil)."
   [{:keys [task-id project-id]}]
   (when (and (string? task-id) (not (str/blank? task-id)))
-    {:task-id task-id :project-id (when (string? project-id) project-id)}))
+    {:task-id    task-id
+     :project-id (cond (string? project-id) project-id
+                       (ident? project-id)  (name project-id))}))
 
 (defn publish-card-done!
   "Publish hive.v1.kanban.card-done on the event backbone, so a component
@@ -172,5 +175,5 @@
 (m/=> register-all! [:=> [:cat] ks/HandlerRegistry])
 (m/=> publish-card-done! [:=> [:cat :any] :nil])
 (m/=> card-done-payload [:=> [:cat [:maybe [:map [:task-id {:optional true} [:maybe :string]]
-                                                 [:project-id {:optional true} [:maybe :string]]]]]
+                                                 [:project-id {:optional true} :any]]]]
                          [:maybe spi-kanban/CardDone]])
