@@ -362,23 +362,28 @@
      :tip          (when tip (select-keys tip [:seq :turn]))
      :ended        (boolean (:ended? tip))}))
 
+(defn- runs-body
+  "The wire body of a runs page: the chat-point run summaries `rows`
+   filtered by `opts` (parent-annotated when a parent filter asks for it,
+   created standing in for modified), the first `limit` with their tips."
+  [runs parents rows opts limit]
+  (let [rows    (map #(cond-> (assoc % :modified (:created %))
+                        (:parent opts)
+                        (assoc :parent (some->> (:agent-id %) (src/parent-of parents))))
+                     rows)
+        matched (ti/select-listing rows opts)
+        page    (take limit matched)]
+    {:runs    (mapv #(run-wire runs parents %) page)
+     :count   (count page)
+     :matched (count matched)}))
+
 (defn- runs-response [runs parents params now-ms]
-  (with-filters params now-ms
-    (fn [opts]
-      (with-limit (:limit params) :limit default-list-limit
-        (fn [limit]
-          (let [res ((:list-runs runs))]
-            (if-not (r/ok? res)
-              (tcore/mcp-error (str "transcript runs: chat-point store unreadable: " (err-message res)))
-              (let [rows    (map #(cond-> (assoc % :modified (:created %))
-                                    (:parent opts)
-                                    (assoc :parent (some->> (:agent-id %) (src/parent-of parents))))
-                                 (:ok res))
-                    matched (ti/select-listing rows opts)
-                    page    (take limit matched)]
-                (tcore/mcp-json {:runs    (mapv #(run-wire runs parents %) page)
-                                 :count   (count page)
-                                 :matched (count matched)})))))))))
+  (with-listing params now-ms
+    (fn [opts limit]
+      (let [res ((:list-runs runs))]
+        (if (r/ok? res)
+          (tcore/mcp-json (runs-body runs parents (:ok res) opts limit))
+          (tcore/mcp-error (str "transcript runs: chat-point store unreadable: " (err-message res))))))))
 
 ;; =============================================================================
 ;; find: cross-run full-text search
