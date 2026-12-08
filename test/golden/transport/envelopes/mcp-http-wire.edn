@@ -1,0 +1,118 @@
+{:replies
+ [[:request-int-id
+   {:status 200, :body "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"}]
+  [:request-string-id
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo\"}]}}"}]
+  [:request-zero-id
+   {:status 200, :body "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{}}"}]
+  [:request-negative-id
+   {:status 200,
+    :body "{\"jsonrpc\":\"2.0\",\"id\":-7,\"result\":{}}"}]
+  [:request-big-id
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"result\":{}}"}]
+  [:params-object
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"params\":{\"text\":\"hi\",\"n\":[1,2]}}}"}]
+  [:params-array
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"params\":[1,\"two\",null]}}"}]
+  [:params-null
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"params\":null}}"}]
+  [:params-string
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:result-null
+   {:status 200,
+    :body "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":null}"}]
+  [:reserved-rpc-method
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"reserved\":true}}"}]
+  [:unknown-method
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"Unknown method: no\\/such\"}}"}]
+  [:handler-throws
+   {:status 200,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32603,\"message\":\"Request handler failed\"}}"}]
+  [:notification {:status 202}]
+  [:notification-params {:status 202}]
+  [:notification-params-null {:status 202}]
+  [:not-json
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Body is not JSON\"}}"}]
+  [:empty-body
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Body is not JSON\"}}"}]
+  [:json-string
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:json-number
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:batch
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:empty-batch
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:wrong-version
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:missing-version
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:missing-method
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:response-posted
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:method-not-string
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:null-id
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:float-id
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:object-id
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:array-id
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":[1],\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+  [:bool-id
+   {:status 400,
+    :body
+    "{\"jsonrpc\":\"2.0\",\"id\":true,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]],
+ :delivered
+ [["notifications/initialized" nil]
+  ["notifications/progress" {:n 1}]
+  ["notifications/x" nil]]}
