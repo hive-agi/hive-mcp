@@ -23,6 +23,7 @@
             [hive-mcp.tools.kanban.events :as kanban-events]
             [hive-mcp.tools.kanban.predicates :as kp]
             [hive-mcp.tools.kanban.transitions :as kt]
+            [hive-mcp.tools.kanban.triple :as triple]
             [hive-mcp.tools.memory.core :refer [with-store]]
             [hive-mcp.tools.memory.crud :as mem-crud]
             [hive-mcp.tools.memory.format :as fmt]
@@ -194,14 +195,21 @@
 
 (defn create-card-content
   "The kanban card payload map (serialized to JSON as the entry content).
-   `now` is the creation timestamp, injected so the stage stays pure."
-  [{:keys [title status priority context description now]}]
+   `now` is the creation timestamp, injected so the stage stays pure. A card
+   triple (:requires, :establishes, :sha) is carried only when given."
+  [{:keys [title status priority context description now requires establishes sha]}]
   (cond-> {:task-type "kanban" :title title :status status
            :priority priority :created now
            :started nil :context context}
-    description (assoc :description description)))
+    description       (assoc :description description)
+    (seq requires)    (assoc :requires (vec requires))
+    (seq establishes) (assoc :establishes (vec establishes))
+    (and (string? sha) (not (str/blank? sha))) (assoc :sha sha)))
 
 (m/=> create-card-content [:=> [:cat :map] :map])
+(m/=> create-triple-refusal [:function
+                             [:=> [:cat :map :map] [:maybe :map]]
+                             [:=> [:cat :map :map [:maybe :map]] [:maybe :map]]])
 
 (defn create-card-tags
   "Full tag vector of a new card: standard kanban tags, caller extras, and the
@@ -233,6 +241,23 @@
      ;; making `b+` safe to re-run in a partially-failed wrap-ceremony batch.
      :existing-id (find-by-idempotency-key idem-key project-id)}))
 
+(defn create-triple-refusal
+  "The card-triple guard on a create with an initial status: a card created
+   into doing needs its :requires met, one created into done needs evidence
+   for every check it :establishes, exactly as a move there would. nil when
+   allowed (always when the guards are off). `ports` defaults to the live
+   reads."
+  ([params cctx] (create-triple-refusal params cctx nil))
+  ([{:keys [requires establishes sha]} {:keys [status]} ports]
+   (let [entry {:content (cond-> {:task-type "kanban" :status "todo"}
+                           (seq requires)    (assoc :requires (vec requires))
+                           (seq establishes) (assoc :establishes (vec establishes))
+                           sha               (assoc :sha sha))
+                :tags  []}
+         event [:kanban/move {:new-status status :sha sha}]
+         ctx   (if ports (triple/ctx-for entry event ports) (triple/ctx-for entry event))]
+     (triple/refusal {:task-id "(new card)" :path :create :new-status status :ctx ctx}))))
+
 (defn- persist-card!
   "Boundary stage: write the card through the generic memory-add pipeline
    (embedding + duplicate detection + KG edges stay on `mem-crud/handle-add`;
@@ -244,6 +269,9 @@
                      {:title title :status status :priority priority
                       :context (:context params)
                       :description (create-description params)
+                      :requires (:requires params)
+                      :establishes (:establishes params)
+                      :sha (:sha params)
                       :now (kt/kanban-timestamp)})
         tags        (create-card-tags status priority project-id
                                       (create-extra-tags (:tags params))
@@ -264,7 +292,9 @@
 
 (defn- create*
   "Create a kanban card: validate -> collect context -> (idempotency hit |
-   persist). Each stage is a small named fn; this is the pipeline."
+   card-triple guard | persist). Each stage is a small named fn; this is the
+   pipeline. A card created straight into doing or done passes the same
+   guard as a move there (`create-triple-refusal`)."
   [params]
   (validate-create-params! params)
   (let [{:keys [existing-id idem-key] :as cctx} (resolve-create-context params)]
@@ -273,7 +303,9 @@
         (log/info "kanban-create idempotency hit — returning existing id"
                   {:idempotency-key idem-key :id existing-id})
         {:type "text" :text existing-id})
-      (persist-card! params cctx))))
+      (if-let [refused (create-triple-refusal params cctx)]
+        (mcp-error (:message refused))
+        (persist-card! params cctx)))))
 
 (defn- live-child-deps
   "Production reads for `children/open-children`: the KG edge queries and a
@@ -330,11 +362,11 @@
    backends are read-after-write eventual here, so reading the entry
    back can echo the old status even though the write succeeded.
    A move to done also lists the card's open KG children."
-  [{:keys [task_id new_status status id directory] :as params}]
+  [{:keys [task_id new_status status id directory sha] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
         result (kanban-events/dispatch-move!
-                (merge {:task-id task-id :new-status new-status :directory directory}
+                (merge {:task-id task-id :new-status new-status :directory directory :sha sha}
                        (claim-params params)))]
     (if (r/ok? result)
       (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
@@ -365,7 +397,8 @@
                  :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
                  :directory directory}
         result (if new-status
-                 (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status)
+                 (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status
+                                                               :sha (:sha params))
                                                         (claim-params params)))
                  (kanban-events/dispatch-edit! payload))]
     (if (r/ok? result)
