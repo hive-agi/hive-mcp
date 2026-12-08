@@ -229,6 +229,11 @@
 (def ^:private default-list-limit 25)
 (def ^:private default-find-runs 50)
 
+(defn- trimmed-param
+  "The param `k` of `params` as trimmed non-blank text, or nil."
+  [params k]
+  (some-> (get params k) str str/trim not-empty))
+
 (defn- with-limit
   "Coerce `limit` (default `default`) to a positive int, then call `f`."
   [value param default f]
@@ -428,23 +433,25 @@
         (r/ok (cond-> {:hits hits :count (count hits) :runs-scanned scanned}
                 (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped))))))))
 
+(defn- find-ctx
+  "The run-find context of a find call: the selected listing rows, the hit
+   limit, the role and tool filters and the newest-run lookup."
+  [runs-port params selection limit]
+  {:selection selection :limit limit
+   :latest-fn #(latest-runs runs-port)
+   :role      (trimmed-param params :role)
+   :tool      (trimmed-param params :tool)})
+
 (defn- find-response [source parents runs-port params now-ms]
-  (with-filters params now-ms
-    (fn [opts]
-      (with-limit (:limit params) :limit default-list-limit
-        (fn [limit]
-          (with-limit (:runs params) :runs default-find-runs
-            (fn [runs]
-              (let [sel (select-runs source parents (assoc opts :limit runs))]
-                (if-not (r/ok? sel)
-                  (tcore/mcp-error (err-message sel))
-                  (run-query source
-                             (tq/transcript-query :query/find {:query (str (:query params))})
-                             {:selection (:ok sel) :limit limit
-                              :latest-fn #(latest-runs runs-port)
-                              :role (some-> (:role params) str str/trim not-empty)
-                              :tool (some-> (:tool params) str str/trim not-empty)}
-                             tcore/mcp-json))))))))))
+  (with-listing params now-ms
+    (fn [opts limit]
+      (with-limit (:runs params) :runs default-find-runs
+        (fn [runs]
+          (result->json
+           (r/bind (select-runs source parents (assoc opts :limit runs))
+                   #(execute-query source
+                                   (tq/transcript-query :query/find {:query (str (:query params))})
+                                   (find-ctx runs-port params % limit)))))))))
 
 ;; =============================================================================
 ;; card: the exchanges of one kanban card (list|find card=<id>)
@@ -527,11 +534,6 @@
     (when (and (or (nil? role) (= role (ti/entry-role e)))
                (or (nil? tool) (some #{tool} (ti/entry-tool-names e))))
       [])))
-
-(defn- trimmed-param
-  "The param `k` of `params` as trimmed non-blank text, or nil."
-  [params k]
-  (some-> (get params k) str str/trim not-empty))
 
 (defn- card-hits
   "Pure: {:aid :e :hits} of every card entry the filters `f`
