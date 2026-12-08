@@ -605,36 +605,52 @@
   (or (not (str/blank? (str parent)))
       (boolean (re-find #"[*?]" (str (or agent id))))))
 
+(defn- single-digest
+  "The full digest of the one ling `params` names."
+  [source params]
+  (with-agent-id (or (:agent params) (:agent_id params) (:id params))
+    (fn [aid]
+      (run-query source (tq/transcript-query :query/digest {:agent-id aid})
+                 (comp tcore/mcp-json digest-projection)))))
+
+(defn- digest-results
+  "[[row digest-result] ...]: one digest query per selected row."
+  [source rows]
+  (mapv (fn [row]
+          [row (execute-query source (tq/transcript-query :query/digest {:agent-id (:agent-id row)}))])
+        rows))
+
+(defn- digest-body
+  "Pure: the wire body of a many-ling digest from its `results`. A run whose
+   store was not opened is listed under :skipped with its reason (run ids
+   from `latest-fn`, called only then); it never fails the whole digest."
+  [results latest-fn]
+  (let [rows    (vec (keep (fn [[row res]]
+                             (when (r/ok? res)
+                               (assoc (ti/digest-row (:ok res)) :project (:project-id row))))
+                           results))
+        skipped (filterv (fn [[_ res]] (src/unopened? res)) results)
+        latest  (if (seq skipped) (latest-fn) {})]
+    (cond-> {:lings rows :count (count rows)}
+      (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped)))))
+
+(defn- multi-digest
+  "One compact digest row per ling the listing filters of `params` select."
+  [source parents runs params now-ms]
+  (with-filters params now-ms
+    (fn [opts]
+      (with-limit (:limit params) :limit default-list-limit
+        (fn [limit]
+          (let [sel (r/map-ok (select-runs source parents (assoc opts :limit limit))
+                              #(digest-body (digest-results source %) (fn [] (latest-runs runs))))]
+            (if (r/ok? sel)
+              (tcore/mcp-json (:ok sel))
+              (tcore/mcp-error (err-message sel)))))))))
+
 (defn- digest-response [source parents runs params now-ms]
-  (if-not (multi-digest? params)
-    (with-agent-id (or (:agent params) (:agent_id params) (:id params))
-      (fn [aid]
-        (run-query source (tq/transcript-query :query/digest {:agent-id aid})
-                   (comp tcore/mcp-json digest-projection))))
-    (with-filters params now-ms
-      (fn [opts]
-        (with-limit (:limit params) :limit default-list-limit
-          (fn [limit]
-            (let [sel (select-runs source parents (assoc opts :limit limit))]
-              (if-not (r/ok? sel)
-                (tcore/mcp-error (err-message sel))
-                ;; A run whose store was not opened is listed under :skipped
-                ;; with its reason; it never fails the whole digest.
-                (let [results (mapv (fn [row]
-                                      [row (execute-query source
-                                                          (tq/transcript-query :query/digest
-                                                                               {:agent-id (:agent-id row)}))])
-                                    (:ok sel))
-                      rows    (vec (keep (fn [[row res]]
-                                           (when (r/ok? res)
-                                             (assoc (ti/digest-row (:ok res)) :project (:project-id row))))
-                                         results))
-                      skipped (filterv (fn [[_ res]] (src/unopened? res)) results)
-                      latest  (if (seq skipped) (latest-runs runs) {})]
-                  (tcore/mcp-json (cond-> {:lings rows :count (count rows)}
-                                    (seq skipped)
-                                    (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res))
-                                                          skipped)))))))))))))
+  (if (multi-digest? params)
+    (multi-digest source parents runs params now-ms)
+    (single-digest source params)))
 
 ;; =============================================================================
 ;; Verbs: one handler per command, (fn [ports params]) -> MCP envelope
