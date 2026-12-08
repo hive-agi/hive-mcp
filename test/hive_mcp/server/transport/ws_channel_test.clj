@@ -143,7 +143,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (def ^:private transport-nss
-  '[hive-mcp.server.transport.a2a-gateway hive-mcp.server.transport.legacy
+  '[hive-mcp.server.transport.a2a-mount hive-mcp.server.transport.legacy
     hive-mcp.server.transport.mcp-http hive-mcp.server.transport.nrepl
     hive-mcp.server.transport.olympus-ws hive-mcp.server.transport.websocket-mcp
     hive-mcp.server.transport.ws-channel])
@@ -155,10 +155,11 @@
 
 (deftest server-transport-gate-is-not-vacuous
   (let [report (coverage/coverage {:paths ["src/hive_mcp/server/transport"]})]
-    ;; 14 = 10 + nrepl's STD-04 socket API (socket-path-for, admit-socket-path,
-    ;; start-socket-nrepl!, stop-socket-nrepl!), each with an m/=> contract
-    (is (= 14 (count (:universe report))))
-    (is (= 14 (count (:covered report))))))
+    ;; 15 = 10 + nrepl's STD-04 socket API (socket-path-for, admit-socket-path,
+    ;; start-socket-nrepl!, stop-socket-nrepl!), minus the retired A2A
+    ;; gateway starter, plus a2a-mount's status-of and a2a-status
+    (is (= 15 (count (:universe report))))
+    (is (= 15 (count (:covered report))))))
 
 (deftest every-transport-contract-generates-both-sides
   (doseq [ns-sym transport-nss

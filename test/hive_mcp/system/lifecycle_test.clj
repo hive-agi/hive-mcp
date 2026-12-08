@@ -87,7 +87,6 @@
                  ;; ── Layer 4 ──────────────────────────────────────────────
                  transport/start-ws-channel-with-healing! stub-ws-channel!
                  transport/start-olympus-ws!        stub-olympus!
-                 transport/start-a2a-gateway!       stub-noop
                  transport/start-legacy-channel!    stub-noop
                  init/init-channel-bridge!          stub-noop
                  init/start-swarm-sync!             stub-noop

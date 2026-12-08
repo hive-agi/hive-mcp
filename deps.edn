@@ -401,6 +401,19 @@
    :exec-args {:host "http://localhost:11434"
                :model "qwen3-embedding:4b"}}
 
+  ;; The A2A v1 server is the hive.a2a addon (propolis modules/hive-a2a), never
+  ;; a dependency of hive-mcp. This alias puts it on a TEST classpath so
+  ;; hive-mcp.server.transport.a2a-mount-test also runs its port conformance
+  ;; and agent-card cases against the real addon:
+  ;;   clojure -M:test:a2a-module --namespace hive-mcp.server.transport.a2a-mount-test
+  ;; Pinned to the propolis commit that merged the module (PR #6) until
+  ;; io.github.hive-agi/hive-a2a is released.
+  :a2a-module
+  {:extra-deps {io.github.hive-agi/hive-a2a
+                {:git/url "https://github.com/hive-agi/propolis.git"
+                 :git/sha "ff5fa308b1f312fbfad9d4bcadc2d6544652fe8d"
+                 :deps/root "modules/hive-a2a"}}}
+
   :test
   {:extra-paths ["test" "test/resources"]
    :extra-deps {io.github.cognitect-labs/test-runner
