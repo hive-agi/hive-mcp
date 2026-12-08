@@ -14,14 +14,15 @@
             [malli.core :as m]
             [taoensso.timbre :as log]
             [hive-mcp.dns.result :as result]
-            [hive-mcp.transport.exposure :as exposure])
+            [hive-mcp.transport.exposure :as exposure]
+            [propolis.core.jsonrpc :as jsonrpc])
   (:import [java.net InetSocketAddress]))
 
 ;; ── Schemas ──────────────────────────────────────────────────────────────
 
 (def RpcMessage
   [:map
-   [:jsonrpc [:= "2.0"]]
+   [:jsonrpc [:= jsonrpc/version]]
    [:method :string]
    [:id {:optional true} [:or :string :int]]
    [:params {:optional true} [:maybe [:or [:map-of :any :any] [:sequential :any]]]]])
@@ -36,10 +37,10 @@
    [:body {:optional true} :any]])
 
 (def error-codes
-  {:parse-error      -32700
-   :invalid-request  -32600
-   :method-not-found -32601
-   :internal-error   -32603})
+  "The JSON-RPC codes this transport answers, read from propolis.core.jsonrpc."
+  (into {}
+        (map (fn [k] [k (:code (jsonrpc/standard-errors (keyword "jsonrpc" (name k))))]))
+        [:parse-error :invalid-request :method-not-found :internal-error]))
 
 (def ErrorKind
   "A key of `error-codes`."
@@ -118,12 +119,12 @@
 (m/=> bearer-ok? [:=> [:cat exposure/Secret [:maybe :string]] :boolean])
 
 (defn rpc-error [id kind message]
-  {:jsonrpc "2.0" :id id :error {:code (error-codes kind) :message message}})
+  (jsonrpc/error-response id (jsonrpc/error-object (error-codes kind) message)))
 
 (m/=> rpc-error [:=> [:cat RpcId ErrorKind [:maybe :string]] RpcErrorBody])
 
 (defn rpc-result [id value]
-  {:jsonrpc "2.0" :id id :result value})
+  (jsonrpc/result id value))
 
 (m/=> rpc-result [:=> [:cat RpcId :any] RpcResultBody])
 
