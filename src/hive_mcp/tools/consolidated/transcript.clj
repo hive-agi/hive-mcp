@@ -308,22 +308,40 @@
              :run_id   (get latest (:agent-id row))}
       status (assoc :status (subs (str status) 1)))))
 
-(defn- list-response [source parents runs params now-ms]
+(defn- with-listing
+  "Coerce the listing filters and `limit` (default 25) of `params`, then
+   call `f` with the filter opts and the limit. A bad param is an MCP error
+   naming it."
+  [params now-ms f]
   (with-filters params now-ms
     (fn [opts]
       (with-limit (:limit params) :limit default-list-limit
-        (fn [limit]
-          (let [res (select-runs source parents opts)]
-            (if-not (r/ok? res)
-              (tcore/mcp-error (err-message res))
-              (let [matched (:ok res)
-                    page    (take limit matched)
-                    latest  (if (seq page) (latest-runs runs) {})
-                    ;; one read per agent per call: a store is never opened twice
-                    summary (memoize #(run-summary source %))]
-                (tcore/mcp-json {:transcripts (mapv #(list-row summary parents latest %) page)
-                                 :count       (count page)
-                                 :matched     (count matched)})))))))))
+        (fn [limit] (f opts limit))))))
+
+(defn- result->json
+  "The MCP envelope of a Result: its ok value as JSON, its error as text."
+  [res]
+  (if (r/ok? res)
+    (tcore/mcp-json (:ok res))
+    (tcore/mcp-error (err-message res))))
+
+(defn- list-body
+  "The wire body of a listing page: each of the first `limit` `matched` rows
+   with its run summary, read once per agent so a store is never opened
+   twice, and its newest run id."
+  [source parents runs matched limit]
+  (let [page    (take limit matched)
+        latest  (if (seq page) (latest-runs runs) {})
+        summary (memoize #(run-summary source %))]
+    {:transcripts (mapv #(list-row summary parents latest %) page)
+     :count       (count page)
+     :matched     (count matched)}))
+
+(defn- list-response [source parents runs params now-ms]
+  (with-listing params now-ms
+    (fn [opts limit]
+      (result->json (r/map-ok (select-runs source parents opts)
+                              #(list-body source parents runs % limit))))))
 
 ;; =============================================================================
 ;; runs: chat-point runs a spawn's resume can continue
