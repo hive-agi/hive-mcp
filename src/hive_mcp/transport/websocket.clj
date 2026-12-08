@@ -121,9 +121,12 @@
 (m/=> stop-server! [:=> [:cat] :nil])
 
 (defn notify!
-  "Send JSON-RPC 2.0 notification to all connected WebSocket clients."
+  "Send JSON-RPC 2.0 notification to all connected WebSocket clients. Nil
+   params are omitted from the frame."
   [method params]
-  (let [msg (json/write-str (jsonrpc/notification method params))]
+  (let [msg (json/write-str (if (nil? params)
+                              (jsonrpc/notification method)
+                              (jsonrpc/notification method params)))]
     (doseq [client @clients]
       (when (s/stream? client)
         @(s/put! client msg)))))

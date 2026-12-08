@@ -50,6 +50,10 @@
   "A JSON-RPC id as the message carried it, or nil when it carried none."
   [:maybe [:or :string :int]])
 
+(def ^:private rpc-id?
+  "Compiled once: parse-message checks the id of every refused message."
+  (m/validator RpcId))
+
 (def RpcErrorBody
   [:map [:jsonrpc [:= "2.0"]] [:id RpcId]
    [:error [:map [:code [:maybe :int]] [:message [:maybe :string]]]]])
@@ -129,7 +133,9 @@
 (m/=> rpc-result [:=> [:cat RpcId :any] RpcResultBody])
 
 (defn parse-message
-  "BODY string to {:ok msg} or {:error reply-map}."
+  "BODY string to {:ok msg} or {:error reply-map}. A refused message's id is
+   echoed only when it is a JSON-RPC id this transport accepts (string or
+   integer); any other id is answered with null."
   [body]
   (let [parsed (result/rescue ::unreadable (json/read-str body :key-fn keyword))]
     (cond
@@ -138,7 +144,8 @@
 
       (not (rpc-message? parsed))
       {:error {:status 400
-               :body (rpc-error (when (map? parsed) (:id parsed))
+               :body (rpc-error (let [id (when (map? parsed) (:id parsed))]
+                                  (when (rpc-id? id) id))
                                 :invalid-request
                                 "Expected one JSON-RPC 2.0 message")}}
 

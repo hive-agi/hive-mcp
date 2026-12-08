@@ -99,19 +99,19 @@
   [:float-id
    {:status 400,
     :body
-    "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
   [:object-id
    {:status 400,
     :body
-    "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
   [:array-id
    {:status 400,
     :body
-    "{\"jsonrpc\":\"2.0\",\"id\":[1],\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]
   [:bool-id
    {:status 400,
     :body
-    "{\"jsonrpc\":\"2.0\",\"id\":true,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]],
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Expected one JSON-RPC 2.0 message\"}}"}]],
  :delivered
  [["notifications/initialized" nil]
   ["notifications/progress" {:n 1}]

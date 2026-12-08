@@ -124,3 +124,22 @@
 (deftest every-body-is-answered
   (is (= (count bodies) (count (:replies (mcp-http-wire)))))
   (is (not-any? #(= ::timeout (second %)) (ws-notify-wire))))
+
+(deftest wire-fix-refused-message-echoes-only-a-valid-id
+  ;; JSON-RPC 2.0 ids are a string, a number or null, and RpcErrorBody pins
+  ;; string or integer; before propolis the refusal echoed any id verbatim.
+  (let [h (mh/make-handler (->EchoDispatch (atom [])) nil)
+        id-of #(get (json/read-str (:body (post h %)) :key-fn keyword) :id ::absent)]
+    (doseq [bad ["{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}"
+                 "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"ping\"}"
+                 "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}"
+                 "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}"]]
+      (is (nil? (id-of bad)) bad))
+    (is (= 2 (id-of "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}")))
+    (is (= "s" (id-of "{\"jsonrpc\":\"1.0\",\"id\":\"s\",\"method\":\"ping\"}")))))
+
+(deftest wire-fix-notify-omits-nil-params
+  ;; JSON-RPC 2.0 params, when present, is a structured value; null is not one.
+  (let [frames (into {} (ws-notify-wire))]
+    (is (= "{\"jsonrpc\":\"2.0\",\"method\":\"notifications\\/tools\\/list_changed\"}"
+           (frames ["notifications/tools/list_changed" nil])))))
