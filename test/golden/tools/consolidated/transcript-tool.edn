@@ -1,0 +1,2049 @@
+{:digest-agent-id
+ {:answer
+  {:type "text",
+   :body
+   {:started "1970-01-01T00:00:00Z",
+    :errors {:count 0, :samples []},
+    :report
+    {:final-text nil,
+     :turns 1,
+     :agent-id "ss-b",
+     :entries 2,
+     :total-cost 0.0,
+     :status "incomplete",
+     :final-turn nil,
+     :incomplete? true,
+     :last-tool-result {:turn 1, :preview "ok", :tool "file_write"},
+     :ending "tool-calls"},
+    :turns 1,
+    :ended "1970-01-01T00:00:01Z",
+    :agent-id "ss-b",
+    :entries 2,
+    :tests [],
+    :tools {:file_write 1},
+    :idle-gap {:ms 1000, :after-turn 0},
+    :commands {},
+    :wall-ms 1000,
+    :commits [],
+    :files ["README.md"],
+    :shell [],
+    :ending "tool-calls"}},
+  :opened ["ss-b"]},
+ :digest-busy
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "Store is held by a live writer; not opened"},
+  :opened []},
+ :digest-ghost
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "No transcript for agent ghost"},
+  :opened []},
+ :digest-glob
+ {:answer
+  {:type "text",
+   :body
+   {:lings
+    [{:errors 0,
+      :turns 1,
+      :tools "",
+      :wall_s 1,
+      :final "second run done",
+      :agent "rs-1",
+      :project "dirge",
+      :commits 0,
+      :files 0,
+      :ending "text"}],
+    :count 1,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id "r-b1"}
+     {:agent "unk-1",
+      :project "dirge",
+      :status "transcript/store-unknown",
+      :run_id nil}]}},
+  :opened ["bad-1" "rs-1"]},
+ :digest-glob-down
+ {:answer
+  {:type "text",
+   :body
+   {:lings
+    [{:errors 0,
+      :turns 1,
+      :tools "",
+      :wall_s 1,
+      :final "second run done",
+      :agent "rs-1",
+      :project "dirge",
+      :commits 0,
+      :files 0,
+      :ending "text"}],
+    :count 1,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id nil}
+     {:agent "unk-1",
+      :project "dirge",
+      :status "transcript/store-unknown",
+      :run_id nil}]}},
+  :opened ["bad-1" "rs-1"]},
+ :digest-glob-limit
+ {:answer
+  {:type "text",
+   :body
+   {:lings
+    [{:errors 0,
+      :turns 13,
+      :tools "bash:1",
+      :wall_s 13,
+      :final
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 findi",
+      :agent "ss-a",
+      :project "hive-mcp",
+      :commits 1,
+      :files 0,
+      :ending "text"}],
+    :count 1,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id "r-b1"}]}},
+  :opened ["ss-a"]},
+ :digest-no-agent
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `agent_id` is required"},
+  :opened []},
+ :digest-one
+ {:answer
+  {:type "text",
+   :body
+   {:started "1970-01-01T00:00:00Z",
+    :errors {:count 0, :samples []},
+    :report
+    {:agent-id "ss-a",
+     :final-text
+     "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 finding 15 finding 16 finding 17 finding 18 finding 19 finding 20 finding 21 finding 22 finding 23 finding 24 finding 25 finding 26 finding 27 finding 28 finding 29 finding 30 finding 31 finding 32 finding 33 finding 34 finding 35 finding 36 finding 37 finding 38 finding 39",
+     :final-turn 13,
+     :turns 13,
+     :entries 14,
+     :ending "text",
+     :last-tool-result {:turn 2, :preview "file contents here"},
+     :total-cost 0.0},
+    :turns 13,
+    :ended "1970-01-01T00:00:13Z",
+    :agent-id "ss-a",
+    :entries 14,
+    :tests [],
+    :tools {:bash 1},
+    :idle-gap {:ms 1000, :after-turn 12},
+    :commands {:git 1},
+    :wall-ms 13000,
+    :commits
+    [{:branch "feat/a",
+      :sha "abcdef1",
+      :subject "fix: the bug",
+      :turn 1}],
+    :files [],
+    :shell [{:turn 1, :class "git", :command "git commit -m x"}],
+    :ending "text"}},
+  :opened ["ss-a"]},
+ :digest-parent
+ {:answer
+  {:type "text",
+   :body
+   {:lings
+    [{:errors 0,
+      :turns 13,
+      :tools "bash:1",
+      :wall_s 13,
+      :final
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 findi",
+      :agent "ss-a",
+      :project "hive-mcp",
+      :commits 1,
+      :files 0,
+      :ending "text"}
+     {:errors 0,
+      :turns 1,
+      :tools "file_write:1",
+      :wall_s 1,
+      :agent "ss-b",
+      :project "hive-mcp",
+      :commits 0,
+      :files 1,
+      :ending "tool-calls"}],
+    :count 2}},
+  :opened ["ss-a" "ss-b"]},
+ :find
+ {:answer
+  {:type "text",
+   :body
+   {:hits
+    [{:agent "ss-a",
+      :run "hive-mcp",
+      :turn 0,
+      :role "user",
+      :snippet "find the bug"}
+     {:agent "ss-a",
+      :run "hive-mcp",
+      :turn 1,
+      :role "tool",
+      :snippet "[feat/a abcdef1] fix: the bug",
+      :tool "bash"}
+     {:agent "ss-a",
+      :run "hive-mcp",
+      :turn 13,
+      :role "assistant",
+      :snippet
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 fin…"}
+     {:agent "e3-c",
+      :run "dirge",
+      :turn 0,
+      :role "user",
+      :snippet "nothing about bugs here"}
+     {:agent "j-old",
+      :run nil,
+      :turn 3,
+      :role "assistant",
+      :snippet "jsonl done, no bug"}],
+    :count 5,
+    :runs-scanned 8,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id "r-b1"}
+     {:agent "unk-1",
+      :project "dirge",
+      :status "transcript/store-unknown",
+      :run_id nil}]}},
+  :opened ["ss-a" "bad-1" "e3-c" "rs-1" "ss-b"]},
+ :find-bad-regex
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "find: bad regex: Unclosed group near index 1\n("},
+  :opened []},
+ :find-card
+ {:answer
+  {:type "text",
+   :body
+   {:matched 15,
+    :entries
+    [{:role "user",
+      :turn 0,
+      :preview "find the bug",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "user",
+      :turn 0,
+      :preview "write docs",
+      :agent "ss-b",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "assistant",
+      :turn 1,
+      :preview "",
+      :tool_calls ["bash"],
+      :agent "ss-a",
+      :at "1970-01-01T00:00:01Z"}
+     {:role "assistant",
+      :turn 1,
+      :preview "",
+      :tool_calls ["file_write"],
+      :agent "ss-b",
+      :at "1970-01-01T00:00:01Z"}
+     {:role "tool",
+      :turn 2,
+      :preview "file contents here",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:02Z"}
+     {:role "assistant",
+      :turn 4,
+      :preview "step 4",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:04Z"}
+     {:role "assistant",
+      :turn 5,
+      :preview "step 5",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:05Z"}
+     {:role "assistant",
+      :turn 6,
+      :preview "step 6",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:06Z"}
+     {:role "assistant",
+      :turn 7,
+      :preview "step 7",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:07Z"}
+     {:role "assistant",
+      :turn 8,
+      :preview "step 8",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:08Z"}
+     {:role "assistant",
+      :turn 9,
+      :preview "step 9",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:09Z"}
+     {:role "assistant",
+      :turn 10,
+      :preview "step 10",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:10Z"}
+     {:role "assistant",
+      :turn 11,
+      :preview "step 11",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:11Z"}
+     {:role "assistant",
+      :turn 12,
+      :preview "",
+      :empty true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:12Z"}
+     {:role "assistant",
+      :turn 13,
+      :preview
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 findi",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:13Z"}],
+    :skipped
+    [{:agent "busy-1",
+      :status "transcript/store-busy",
+      :run_ids ["r-b1"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :card "card-1",
+    :count 15,
+    :missing
+    [{:agent "coordinator:s2",
+      :status "transcript/not-found",
+      :run_ids []}
+     {:agent "ghost", :status "transcript/not-found", :run_ids []}],
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :agents ["busy-1" "coordinator:s2" "ghost" "ss-a" "ss-b"]}},
+  :opened ["ss-a" "ss-b"]},
+ :find-card-bad-regex
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "find: bad regex: Unclosed group near index 1\n("},
+  :opened []},
+ :find-card-dash-key
+ {:answer
+  {:type "text",
+   :body
+   {:matched 15,
+    :entries
+    [{:role "user",
+      :turn 0,
+      :preview "find the bug",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "user",
+      :turn 0,
+      :preview "write docs",
+      :agent "ss-b",
+      :at "1970-01-01T00:00:00Z"}],
+    :skipped
+    [{:agent "busy-1",
+      :status "transcript/store-busy",
+      :run_ids ["r-b1"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :card "card-1",
+    :count 2,
+    :missing
+    [{:agent "coordinator:s2",
+      :status "transcript/not-found",
+      :run_ids []}
+     {:agent "ghost", :status "transcript/not-found", :run_ids []}],
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :agents ["busy-1" "coordinator:s2" "ghost" "ss-a" "ss-b"]}},
+  :opened ["ss-a" "ss-b"]},
+ :find-card-full
+ {:answer
+  {:type "text",
+   :body
+   {:matched 15,
+    :entries
+    [{:role "user",
+      :turn 0,
+      :content "find the bug",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "user",
+      :turn 0,
+      :content "write docs",
+      :agent "ss-b",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "assistant",
+      :turn 1,
+      :content "",
+      :tool_calls ["bash"],
+      :agent "ss-a",
+      :at "1970-01-01T00:00:01Z"}
+     {:role "assistant",
+      :turn 1,
+      :content "",
+      :tool_calls ["file_write"],
+      :agent "ss-b",
+      :at "1970-01-01T00:00:01Z"}
+     {:role "tool",
+      :turn 2,
+      :content "file contents here",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:02Z"}
+     {:role "assistant",
+      :turn 4,
+      :content "step 4",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:04Z"}
+     {:role "assistant",
+      :turn 5,
+      :content "step 5",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:05Z"}
+     {:role "assistant",
+      :turn 6,
+      :content "step 6",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:06Z"}
+     {:role "assistant",
+      :turn 7,
+      :content "step 7",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:07Z"}
+     {:role "assistant",
+      :turn 8,
+      :content "step 8",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:08Z"}
+     {:role "assistant",
+      :turn 9,
+      :content "step 9",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:09Z"}
+     {:role "assistant",
+      :turn 10,
+      :content "step 10",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:10Z"}
+     {:role "assistant",
+      :turn 11,
+      :content "step 11",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:11Z"}
+     {:role "assistant",
+      :turn 12,
+      :content "",
+      :empty true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:12Z"}
+     {:role "assistant",
+      :turn 13,
+      :content
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 finding 15 finding 16 finding 17 finding 18 finding 19 finding 20 finding 21 finding 22 finding 23 finding 24 finding 25 finding 26 finding 27 finding 28 finding 29 finding 30 finding 31 finding 32 finding 33 finding 34 finding 35 finding 36 finding 37 finding 38 finding 39",
+      :agent "ss-a",
+      :at "1970-01-01T00:00:13Z"}],
+    :skipped
+    [{:agent "busy-1",
+      :status "transcript/store-busy",
+      :run_ids ["r-b1"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :card "card-1",
+    :count 15,
+    :missing
+    [{:agent "coordinator:s2",
+      :status "transcript/not-found",
+      :run_ids []}
+     {:agent "ghost", :status "transcript/not-found", :run_ids []}],
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :agents ["busy-1" "coordinator:s2" "ghost" "ss-a" "ss-b"]}},
+  :opened ["ss-a" "ss-b"]},
+ :find-card-limit-zero
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `limit` must be positive"},
+  :opened []},
+ :find-card-max-chars
+ {:answer
+  {:type "text",
+   :body
+   {:matched 15,
+    :entries
+    [{:role "user",
+      :turn 0,
+      :content "find ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "user",
+      :turn 0,
+      :content "write",
+      :truncated true,
+      :agent "ss-b",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "assistant",
+      :turn 1,
+      :content "",
+      :tool_calls ["bash"],
+      :agent "ss-a",
+      :at "1970-01-01T00:00:01Z"}
+     {:role "assistant",
+      :turn 1,
+      :content "",
+      :tool_calls ["file_write"],
+      :agent "ss-b",
+      :at "1970-01-01T00:00:01Z"}
+     {:role "tool",
+      :turn 2,
+      :content "file ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:02Z"}
+     {:role "assistant",
+      :turn 4,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:04Z"}
+     {:role "assistant",
+      :turn 5,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:05Z"}
+     {:role "assistant",
+      :turn 6,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:06Z"}
+     {:role "assistant",
+      :turn 7,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:07Z"}
+     {:role "assistant",
+      :turn 8,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:08Z"}
+     {:role "assistant",
+      :turn 9,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:09Z"}
+     {:role "assistant",
+      :turn 10,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:10Z"}
+     {:role "assistant",
+      :turn 11,
+      :content "step ",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:11Z"}
+     {:role "assistant",
+      :turn 12,
+      :content "",
+      :empty true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:12Z"}
+     {:role "assistant",
+      :turn 13,
+      :content "Fixed",
+      :truncated true,
+      :agent "ss-a",
+      :at "1970-01-01T00:00:13Z"}],
+    :skipped
+    [{:agent "busy-1",
+      :status "transcript/store-busy",
+      :run_ids ["r-b1"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :card "card-1",
+    :count 15,
+    :missing
+    [{:agent "coordinator:s2",
+      :status "transcript/not-found",
+      :run_ids []}
+     {:agent "ghost", :status "transcript/not-found", :run_ids []}],
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :agents ["busy-1" "coordinator:s2" "ghost" "ss-a" "ss-b"]}},
+  :opened ["ss-a" "ss-b"]},
+ :find-card-max-chars-zero
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `max_chars` must be a positive integer"},
+  :opened []},
+ :find-card-query
+ {:answer
+  {:type "text",
+   :body
+   {:matched 1,
+    :entries
+    [{:role "user",
+      :turn 0,
+      :preview "write docs",
+      :agent "ss-b",
+      :at "1970-01-01T00:00:00Z",
+      :snippets ["write docs"]}],
+    :skipped
+    [{:agent "busy-1",
+      :status "transcript/store-busy",
+      :run_ids ["r-b1"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :card "card-1",
+    :count 1,
+    :missing
+    [{:agent "coordinator:s2",
+      :status "transcript/not-found",
+      :run_ids []}
+     {:agent "ghost", :status "transcript/not-found", :run_ids []}],
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :query "docs",
+    :agents ["busy-1" "coordinator:s2" "ghost" "ss-a" "ss-b"]}},
+  :opened ["ss-a" "ss-b"]},
+ :find-card-role-tool
+ {:answer
+  {:type "text",
+   :body
+   {:matched 1,
+    :entries
+    [{:role "assistant",
+      :turn 1,
+      :preview "",
+      :tool_calls ["file_write"],
+      :agent "ss-b",
+      :at "1970-01-01T00:00:01Z"}],
+    :skipped
+    [{:agent "busy-1",
+      :status "transcript/store-busy",
+      :run_ids ["r-b1"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :card "card-1",
+    :count 1,
+    :missing
+    [{:agent "coordinator:s2",
+      :status "transcript/not-found",
+      :run_ids []}
+     {:agent "ghost", :status "transcript/not-found", :run_ids []}],
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :agents ["busy-1" "coordinator:s2" "ghost" "ss-a" "ss-b"]}},
+  :opened ["ss-a" "ss-b"]},
+ :find-card-runs-down
+ {:answer
+  {:type "text",
+   :body
+   {:card "card-1",
+    :runs [{:run_id "r-a2", :agent nil, :via ["tag"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :agents ["coordinator:s2" "ghost" "ss-b"],
+    :entries
+    [{:role "user",
+      :turn 0,
+      :preview "write docs",
+      :agent "ss-b",
+      :at "1970-01-01T00:00:00Z"}
+     {:role "assistant",
+      :turn 1,
+      :preview "",
+      :tool_calls ["file_write"],
+      :agent "ss-b",
+      :at "1970-01-01T00:00:01Z"}],
+    :count 2,
+    :matched 2,
+    :missing
+    [{:agent "coordinator:s2",
+      :status "transcript/not-found",
+      :run_ids []}
+     {:agent "ghost", :status "transcript/not-found", :run_ids []}]}},
+  :opened ["ss-b"]},
+ :find-card-throwing
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript find failed: disk gone"},
+  :opened []},
+ :find-card-unknown
+ {:answer
+  {:type "text", :isError true, :error-text "No kanban card card-x"},
+  :opened []},
+ :find-no-query
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "find: `query` is required"},
+  :opened []},
+ :find-project
+ {:answer
+  {:type "text",
+   :body
+   {:hits
+    [{:agent "e3-c",
+      :run "dirge",
+      :turn 0,
+      :role "user",
+      :snippet "nothing about bugs here"}],
+    :count 1,
+    :runs-scanned 4,
+    :skipped
+    [{:agent "unk-1",
+      :project "dirge",
+      :status "transcript/store-unknown",
+      :run_id nil}]}},
+  :opened ["bad-1" "e3-c" "rs-1"]},
+ :find-regex-role
+ {:answer
+  {:type "text",
+   :body
+   {:hits
+    [{:agent "ss-a",
+      :run "hive-mcp",
+      :turn 1,
+      :role "tool",
+      :snippet "[feat/a abcdef1] fix: the bug",
+      :tool "bash"}],
+    :count 1,
+    :runs-scanned 8,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id "r-b1"}
+     {:agent "unk-1",
+      :project "dirge",
+      :status "transcript/store-unknown",
+      :run_id nil}]}},
+  :opened ["ss-a" "bad-1" "e3-c" "rs-1" "ss-b"]},
+ :find-runs-cap
+ {:answer
+  {:type "text",
+   :body
+   {:hits
+    [{:agent "ss-a",
+      :run "hive-mcp",
+      :turn 0,
+      :role "user",
+      :snippet "find the bug"}
+     {:agent "ss-a",
+      :run "hive-mcp",
+      :turn 1,
+      :role "tool",
+      :snippet "[feat/a abcdef1] fix: the bug",
+      :tool "bash"}
+     {:agent "ss-a",
+      :run "hive-mcp",
+      :turn 13,
+      :role "assistant",
+      :snippet
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 fin…"}],
+    :count 3,
+    :runs-scanned 2,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id "r-b1"}]}},
+  :opened ["ss-a"]},
+ :find-runs-down
+ {:answer
+  {:type "text",
+   :body
+   {:hits
+    [{:agent "ss-a",
+      :run "hive-mcp",
+      :turn 0,
+      :role "user",
+      :snippet "find the bug"}
+     {:agent "ss-a",
+      :run "hive-mcp",
+      :turn 1,
+      :role "tool",
+      :snippet "[feat/a abcdef1] fix: the bug",
+      :tool "bash"}
+     {:agent "ss-a",
+      :run "hive-mcp",
+      :turn 13,
+      :role "assistant",
+      :snippet
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 fin…"}
+     {:agent "e3-c",
+      :run "dirge",
+      :turn 0,
+      :role "user",
+      :snippet "nothing about bugs here"}
+     {:agent "j-old",
+      :run nil,
+      :turn 3,
+      :role "assistant",
+      :snippet "jsonl done, no bug"}],
+    :count 5,
+    :runs-scanned 8,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id nil}
+     {:agent "unk-1",
+      :project "dirge",
+      :status "transcript/store-unknown",
+      :run_id nil}]}},
+  :opened ["ss-a" "bad-1" "e3-c" "rs-1" "ss-b"]},
+ :find-runs-zero
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `runs` must be positive"},
+  :opened []},
+ :find-search-alias
+ {:answer
+  {:type "text",
+   :body
+   {:hits
+    [{:agent "ss-a",
+      :run "hive-mcp",
+      :turn 0,
+      :role "user",
+      :snippet "find the bug"}
+     {:agent "ss-a",
+      :run "hive-mcp",
+      :turn 1,
+      :role "tool",
+      :snippet "[feat/a abcdef1] fix: the bug",
+      :tool "bash"}],
+    :count 2,
+    :runs-scanned 1}},
+  :opened ["ss-a"]},
+ :find-tool
+ {:answer
+  {:type "text",
+   :body
+   {:hits
+    [{:agent "ss-b",
+      :run "hive-mcp",
+      :turn 1,
+      :role "assistant",
+      :snippet "{\"file_path\":\"README.md\"}",
+      :tool "file_write"}],
+    :count 1,
+    :runs-scanned 8,
+    :skipped
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :status "transcript/store-busy",
+      :run_id "r-b1"}
+     {:agent "unk-1",
+      :project "dirge",
+      :status "transcript/store-unknown",
+      :run_id nil}]}},
+  :opened ["ss-a" "bad-1" "e3-c" "rs-1" "ss-b"]},
+ :help
+ {:answer
+  {:type "text",
+   :body
+   {:tool "transcript",
+    :entry-shape
+    "Each entry: role, turn, preview (first 120 chars) or content (with full/max_chars), tool_calls [names] when it called tools, empty true when it has neither text nor tool calls.",
+    :options
+    {:full
+     "true: return each entry's whole content instead of the 120-char preview",
+     :max_chars
+     "N: return up to N chars of content (truncated true when cut)"},
+    :filters
+    {:agent "agent id prefix, or a glob with * / ?",
+     :project "project id (exact)",
+     :parent "spawning coordinator/ling id (exact)",
+     :since "30m, 2h, 1d, or an ISO-8601 instant",
+     :limit "max rows/hits (default 25; 100 entries with card)",
+     :card
+     "kanban card id: list/find select exactly the card's exchanges: the agents and runs its tags name (ling:<agent-id>, chat-run:<uuid>, agent-session:coordinator:<8hex>), its claim owner, and the chat-point runs spawned on it; entries recorded on another card are left out, and a coordinator's entries are clipped to claim.since .. the card's move to review or done"},
+    :commands
+    [{:command "list",
+      :params ["agent" "project" "parent" "since" "limit" "card"],
+      :description
+      "Transcripts, newest first: agent project parent turns modified ending run_id (the agent's newest chat-point run, null when none; matched = total before limit). With card: the card's agents only, each with its card entries count, turns, ending and the card's run_ids; plus runs and window"}
+     {:command "runs",
+      :params ["agent" "project" "parent" "since" "limit"],
+      :description
+      "Chat-point runs, newest first: run_id agent project parent parent_point {run_id seq turn} model created tip {seq turn} ended. agent spawn resume={run_id} continues any of them, dead lings included"}
+     {:command "find",
+      :params
+      ["query"
+       "role"
+       "tool"
+       "agent"
+       "project"
+       "parent"
+       "since"
+       "limit"
+       "runs"
+       "card"
+       "full"
+       "max_chars"],
+      :description
+      "Cross-run search. query: substring (case-insensitive) or /regex/[i]; role assistant|tool|user; tool: tool name; runs: newest runs scanned (default 50). Hits: agent run turn role tool snippet. With card: query is optional; answers the card's entries in time order (agent role turn at, a preview, or content with full/max_chars, and snippets when a query is given), plus agents, runs, window, skipped (store not opened) and missing (no transcript)"}
+     {:command "digest",
+      :params ["agent" "parent" "project" "since" "limit"],
+      :description
+      "What a ling did: tools, files written, shell commands by class, commits, test runs, errors, idle gap, final report. With parent or an agent glob: one compact row per ling"}
+     {:command "query",
+      :params ["agent_id" "full" "max_chars"],
+      :description "Full conversation entries"}
+     {:command "tail",
+      :params ["agent_id" "n" "full" "max_chars"],
+      :description "Last N entries (default 10)"}
+     {:command "since",
+      :params ["agent_id" "turn" "full" "max_chars"],
+      :description "Entries after turn"}
+     {:command "report",
+      :params ["agent_id" "run_id"],
+      :description
+      "A finished ling's final report: last assistant text in full, turns, ending (text|tool-calls|error|unknown), last tool result preview. run_id selects one run of a reused agent id; without it, entries spanning several runs answer status transcript/ambiguous-runs with run_ids"}
+     {:command "stats",
+      :params ["agent_id"],
+      :description "Turn count, cost, role breakdown"}
+     {:command "replay",
+      :params ["agent_id"],
+      :description "Formatted markdown conversation"}]}},
+  :opened []},
+ :list
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id "r-a2"}
+     {:agent "busy-1",
+      :project "hive-mcp",
+      :parent "coordinator:s2",
+      :turns nil,
+      :modified "1970-01-02T03:46:38Z",
+      :ending nil,
+      :run_id "r-b1",
+      :status "transcript/store-busy"}
+     {:agent "unk-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:37Z",
+      :ending nil,
+      :run_id nil,
+      :status "transcript/store-unknown"}
+     {:agent "bad-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:36Z",
+      :ending nil,
+      :run_id nil}
+     {:agent "e3-c",
+      :project "dirge",
+      :parent "coordinator:s2",
+      :turns 1,
+      :modified "1970-01-02T03:38:20Z",
+      :ending "error",
+      :run_id "r-c"}
+     {:agent "rs-1",
+      :project "dirge",
+      :parent nil,
+      :turns 1,
+      :modified "1970-01-02T03:36:40Z",
+      :ending "text",
+      :run_id "r-s2"}
+     {:agent "ss-b",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 1,
+      :modified "1970-01-02T01:46:40Z",
+      :ending "tool-calls",
+      :run_id nil}
+     {:agent "j-old",
+      :project nil,
+      :parent nil,
+      :turns 3,
+      :modified "1970-01-01T00:16:40Z",
+      :ending "text",
+      :run_id nil}],
+    :count 8,
+    :matched 8}},
+  :opened ["ss-a" "bad-1" "e3-c" "rs-1" "ss-b"]},
+ :list-agent-glob
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "busy-1",
+      :project "hive-mcp",
+      :parent "coordinator:s2",
+      :turns nil,
+      :modified "1970-01-02T03:46:38Z",
+      :ending nil,
+      :run_id "r-b1",
+      :status "transcript/store-busy"}
+     {:agent "unk-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:37Z",
+      :ending nil,
+      :run_id nil,
+      :status "transcript/store-unknown"}
+     {:agent "bad-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:36Z",
+      :ending nil,
+      :run_id nil}
+     {:agent "rs-1",
+      :project "dirge",
+      :parent nil,
+      :turns 1,
+      :modified "1970-01-02T03:36:40Z",
+      :ending "text",
+      :run_id "r-s2"}],
+    :count 4,
+    :matched 4}},
+  :opened ["bad-1" "rs-1"]},
+ :list-agent-prefix
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id "r-a2"}
+     {:agent "ss-b",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 1,
+      :modified "1970-01-02T01:46:40Z",
+      :ending "tool-calls",
+      :run_id nil}],
+    :count 2,
+    :matched 2}},
+  :opened ["ss-a" "ss-b"]},
+ :list-card
+ {:answer
+  {:type "text",
+   :body
+   {:card "card-1",
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :transcripts
+    [{:agent "busy-1",
+      :run_ids ["r-b1"],
+      :status "transcript/store-busy"}
+     {:agent "coordinator:s2",
+      :run_ids [],
+      :status "transcript/not-found"}
+     {:agent "ghost", :run_ids [], :status "transcript/not-found"}
+     {:agent "ss-a",
+      :run_ids ["r-a2"],
+      :entries 13,
+      :turns 13,
+      :ending "text"}
+     {:agent "ss-b",
+      :run_ids [],
+      :entries 2,
+      :turns 1,
+      :ending "tool-calls"}],
+    :count 5}},
+  :opened ["ss-a" "ss-b"]},
+ :list-card-id-key
+ {:answer
+  {:type "text",
+   :body
+   {:card "card-1",
+    :runs
+    [{:run_id "r-a2", :agent "ss-a", :via ["tag"]}
+     {:run_id "r-b1", :agent "busy-1", :via ["meta"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :transcripts
+    [{:agent "busy-1",
+      :run_ids ["r-b1"],
+      :status "transcript/store-busy"}
+     {:agent "coordinator:s2",
+      :run_ids [],
+      :status "transcript/not-found"}
+     {:agent "ghost", :run_ids [], :status "transcript/not-found"}
+     {:agent "ss-a",
+      :run_ids ["r-a2"],
+      :entries 13,
+      :turns 13,
+      :ending "text"}
+     {:agent "ss-b",
+      :run_ids [],
+      :entries 2,
+      :turns 1,
+      :ending "tool-calls"}],
+    :count 5}},
+  :opened ["ss-a" "ss-b"]},
+ :list-card-runs-down
+ {:answer
+  {:type "text",
+   :body
+   {:card "card-1",
+    :runs [{:run_id "r-a2", :agent nil, :via ["tag"]}],
+    :window {:from "2026-12-06T18:39:40Z", :to "1970-01-02T03:46:40Z"},
+    :transcripts
+    [{:agent "coordinator:s2",
+      :run_ids [],
+      :status "transcript/not-found"}
+     {:agent "ghost", :run_ids [], :status "transcript/not-found"}
+     {:agent "ss-b",
+      :run_ids [],
+      :entries 2,
+      :turns 1,
+      :ending "tool-calls"}],
+    :count 3}},
+  :opened ["ss-b"]},
+ :list-card-unknown
+ {:answer
+  {:type "text", :isError true, :error-text "No kanban card card-x"},
+  :opened []},
+ :list-id-alias
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "e3-c",
+      :project "dirge",
+      :parent "coordinator:s2",
+      :turns 1,
+      :modified "1970-01-02T03:38:20Z",
+      :ending "error",
+      :run_id "r-c"}],
+    :count 1,
+    :matched 1}},
+  :opened ["e3-c"]},
+ :list-injected-caller
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id "r-a2"}
+     {:agent "busy-1",
+      :project "hive-mcp",
+      :parent "coordinator:s2",
+      :turns nil,
+      :modified "1970-01-02T03:46:38Z",
+      :ending nil,
+      :run_id "r-b1",
+      :status "transcript/store-busy"}
+     {:agent "unk-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:37Z",
+      :ending nil,
+      :run_id nil,
+      :status "transcript/store-unknown"}],
+    :count 3,
+    :matched 8}},
+  :opened ["ss-a"]},
+ :list-limit-string
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id "r-a2"}
+     {:agent "busy-1",
+      :project "hive-mcp",
+      :parent "coordinator:s2",
+      :turns nil,
+      :modified "1970-01-02T03:46:38Z",
+      :ending nil,
+      :run_id "r-b1",
+      :status "transcript/store-busy"}],
+    :count 2,
+    :matched 8}},
+  :opened ["ss-a"]},
+ :list-limit-word
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "I was expecting a number for `limit` but got the string \"many\".\n\nThis looks like a string that isn't a valid number.\n\nHINT: Pass an integer, not a string:\n\n    WRONG:  limit: \"many\"\n    RIGHT:  limit: 25"},
+  :opened []},
+ :list-limit-zero
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `limit` must be positive"},
+  :opened []},
+ :list-parent
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id "r-a2"}
+     {:agent "ss-b",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 1,
+      :modified "1970-01-02T01:46:40Z",
+      :ending "tool-calls",
+      :run_id nil}],
+    :count 2,
+    :matched 2}},
+  :opened ["ss-a" "ss-b"]},
+ :list-project
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "unk-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:37Z",
+      :ending nil,
+      :run_id nil,
+      :status "transcript/store-unknown"}
+     {:agent "bad-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:36Z",
+      :ending nil,
+      :run_id nil}
+     {:agent "e3-c",
+      :project "dirge",
+      :parent "coordinator:s2",
+      :turns 1,
+      :modified "1970-01-02T03:38:20Z",
+      :ending "error",
+      :run_id "r-c"}
+     {:agent "rs-1",
+      :project "dirge",
+      :parent nil,
+      :turns 1,
+      :modified "1970-01-02T03:36:40Z",
+      :ending "text",
+      :run_id "r-s2"}],
+    :count 4,
+    :matched 4}},
+  :opened ["bad-1" "e3-c" "rs-1"]},
+ :list-project-id
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id "r-a2"}
+     {:agent "busy-1",
+      :project "hive-mcp",
+      :parent "coordinator:s2",
+      :turns nil,
+      :modified "1970-01-02T03:46:38Z",
+      :ending nil,
+      :run_id "r-b1",
+      :status "transcript/store-busy"}
+     {:agent "ss-b",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 1,
+      :modified "1970-01-02T01:46:40Z",
+      :ending "tool-calls",
+      :run_id nil}],
+    :count 3,
+    :matched 3}},
+  :opened ["ss-a" "ss-b"]},
+ :list-runs-down
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id nil}
+     {:agent "busy-1",
+      :project "hive-mcp",
+      :parent "coordinator:s2",
+      :turns nil,
+      :modified "1970-01-02T03:46:38Z",
+      :ending nil,
+      :run_id nil,
+      :status "transcript/store-busy"}],
+    :count 2,
+    :matched 8}},
+  :opened ["ss-a"]},
+ :list-since
+ {:answer
+  {:type "text",
+   :body
+   {:transcripts
+    [{:agent "ss-a",
+      :project "hive-mcp",
+      :parent "coordinator:s1",
+      :turns 13,
+      :modified "1970-01-02T03:46:39Z",
+      :ending "text",
+      :run_id "r-a2"}
+     {:agent "busy-1",
+      :project "hive-mcp",
+      :parent "coordinator:s2",
+      :turns nil,
+      :modified "1970-01-02T03:46:38Z",
+      :ending nil,
+      :run_id "r-b1",
+      :status "transcript/store-busy"}
+     {:agent "unk-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:37Z",
+      :ending nil,
+      :run_id nil,
+      :status "transcript/store-unknown"}
+     {:agent "bad-1",
+      :project "dirge",
+      :parent nil,
+      :turns nil,
+      :modified "1970-01-02T03:46:36Z",
+      :ending nil,
+      :run_id nil}
+     {:agent "e3-c",
+      :project "dirge",
+      :parent "coordinator:s2",
+      :turns 1,
+      :modified "1970-01-02T03:38:20Z",
+      :ending "error",
+      :run_id "r-c"}
+     {:agent "rs-1",
+      :project "dirge",
+      :parent nil,
+      :turns 1,
+      :modified "1970-01-02T03:36:40Z",
+      :ending "text",
+      :run_id "r-s2"}],
+    :count 6,
+    :matched 6}},
+  :opened ["ss-a" "bad-1" "e3-c" "rs-1"]},
+ :list-since-bad
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "since: cannot read \"soonish\" (use 30m, 2h, 1d or an ISO-8601 instant)"},
+  :opened []},
+ :list-throwing
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript list failed: disk gone"},
+  :opened []},
+ :no-verb
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "Unknown transcript command: "},
+  :opened []},
+ :query
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "user", :turn 0, :preview "write docs"}
+     {:role "assistant",
+      :turn 1,
+      :preview "",
+      :tool_calls ["file_write"]}],
+    :count 2,
+    :agent-id "ss-b"}},
+  :opened ["ss-b"]},
+ :query-agent-id-key
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "user", :turn 0, :preview "write docs"}
+     {:role "assistant",
+      :turn 1,
+      :preview "",
+      :tool_calls ["file_write"]}],
+    :count 2,
+    :agent-id "ss-b"}},
+  :opened ["ss-b"]},
+ :query-busy
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "Store is held by a live writer; not opened"},
+  :opened []},
+ :query-full
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "user", :turn 0, :content "find the bug"}
+     {:role "assistant", :turn 1, :content "", :tool_calls ["bash"]}
+     {:role "tool", :turn 2, :content "file contents here"}
+     {:role "assistant", :turn 3, :content "step 3 on another card"}
+     {:role "assistant", :turn 4, :content "step 4"}
+     {:role "assistant", :turn 5, :content "step 5"}
+     {:role "assistant", :turn 6, :content "step 6"}
+     {:role "assistant", :turn 7, :content "step 7"}
+     {:role "assistant", :turn 8, :content "step 8"}
+     {:role "assistant", :turn 9, :content "step 9"}
+     {:role "assistant", :turn 10, :content "step 10"}
+     {:role "assistant", :turn 11, :content "step 11"}
+     {:role "assistant", :turn 12, :content "", :empty true}
+     {:role "assistant",
+      :turn 13,
+      :content
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 finding 15 finding 16 finding 17 finding 18 finding 19 finding 20 finding 21 finding 22 finding 23 finding 24 finding 25 finding 26 finding 27 finding 28 finding 29 finding 30 finding 31 finding 32 finding 33 finding 34 finding 35 finding 36 finding 37 finding 38 finding 39"}],
+    :count 14,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :query-jsonl
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "user", :turn 1, :preview "hello from jsonl"}
+     {:role "assistant", :turn 2, :preview "", :tool_calls ["bash"]}
+     {:role "assistant", :turn 3, :preview "jsonl done, no bug"}],
+    :count 3,
+    :agent-id "j-old"}},
+  :opened []},
+ :query-max-chars
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "user", :turn 0, :content "find the bug"}
+     {:role "assistant", :turn 1, :content "", :tool_calls ["bash"]}
+     {:role "tool", :turn 2, :content "file contents here"}
+     {:role "assistant",
+      :turn 3,
+      :content "step 3 on another ca",
+      :truncated true}
+     {:role "assistant", :turn 4, :content "step 4"}
+     {:role "assistant", :turn 5, :content "step 5"}
+     {:role "assistant", :turn 6, :content "step 6"}
+     {:role "assistant", :turn 7, :content "step 7"}
+     {:role "assistant", :turn 8, :content "step 8"}
+     {:role "assistant", :turn 9, :content "step 9"}
+     {:role "assistant", :turn 10, :content "step 10"}
+     {:role "assistant", :turn 11, :content "step 11"}
+     {:role "assistant", :turn 12, :content "", :empty true}
+     {:role "assistant",
+      :turn 13,
+      :content "Fixed the bug. findi",
+      :truncated true}],
+    :count 14,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :query-max-chars-kw
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "user", :turn 0, :content "find the bug"}
+     {:role "assistant", :turn 1, :content "", :tool_calls ["bash"]}
+     {:role "tool", :turn 2, :content "file contents here"}
+     {:role "assistant", :turn 3, :content "step 3 on another card"}
+     {:role "assistant", :turn 4, :content "step 4"}
+     {:role "assistant", :turn 5, :content "step 5"}
+     {:role "assistant", :turn 6, :content "step 6"}
+     {:role "assistant", :turn 7, :content "step 7"}
+     {:role "assistant", :turn 8, :content "step 8"}
+     {:role "assistant", :turn 9, :content "step 9"}
+     {:role "assistant", :turn 10, :content "step 10"}
+     {:role "assistant", :turn 11, :content "step 11"}
+     {:role "assistant", :turn 12, :content "", :empty true}
+     {:role "assistant",
+      :turn 13,
+      :content
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 finding 15 finding 16 finding 17 finding 18 finding 19 finding 20 finding 21 finding 22 finding 23 finding 24 finding 25 finding 26 finding 27 finding 28 finding 29 finding 30 finding 31 finding 32 finding 33 finding 34 finding 35 finding 36 finding 37 finding 38 finding 39"}],
+    :count 14,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :query-max-chars-word
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "I was expecting a number for `max_chars` but got the string \"lots\".\n\nThis looks like a string that isn't a valid number.\n\nHINT: Pass an integer, not a string:\n\n    WRONG:  max_chars: \"lots\"\n    RIGHT:  max_chars: 10"},
+  :opened []},
+ :query-max-chars-zero
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `max_chars` must be a positive integer"},
+  :opened []},
+ :query-no-agent
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `agent_id` is required"},
+  :opened []},
+ :query-nobody
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "No transcript for agent nobody"},
+  :opened []},
+ :query-open-fails
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "Datalevin read failed: {:error :transcript-store/exception, :msg \"lock file unreadable\"}"},
+  :opened ["bad-1"]},
+ :query-unknown-store
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "Cannot establish that no writer holds this store; not opened"},
+  :opened []},
+ :replay
+ {:answer
+  {:type "text",
+   :body
+   {:markdown
+    "## Transcript: j-old (3 entries)\n\n**[user]** hello from jsonl\n\n**[assistant]** \n\n**[assistant]** jsonl done, no bug\n",
+    :agent-id "j-old"}},
+  :opened []},
+ :replay-system
+ {:answer
+  {:type "text",
+   :body
+   {:markdown
+    "## Transcript: e3-c (2 entries)\n\n**[user]** nothing about bugs here\n\n**[system]** LLM error: 529 overloaded\n",
+    :agent-id "e3-c"}},
+  :opened ["e3-c"]},
+ :report
+ {:answer
+  {:type "text",
+   :body
+   {:final-text
+    "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 finding 15 finding 16 finding 17 finding 18 finding 19 finding 20 finding 21 finding 22 finding 23 finding 24 finding 25 finding 26 finding 27 finding 28 finding 29 finding 30 finding 31 finding 32 finding 33 finding 34 finding 35 finding 36 finding 37 finding 38 finding 39",
+    :turns 13,
+    :agent-id "ss-a",
+    :entries 14,
+    :total-cost 0.0,
+    :run-ids ["r-a1" "r-a2"],
+    :status "transcript/ambiguous-runs",
+    :final-turn 13,
+    :incomplete? true,
+    :last-tool-result {:turn 2, :preview "file contents here"},
+    :ending "text"}},
+  :opened ["ss-a"]},
+ :report-ambiguous
+ {:answer
+  {:type "text",
+   :body
+   {:final-text "second run done",
+    :turns 1,
+    :agent-id "rs-1",
+    :entries 4,
+    :total-cost 0.0,
+    :run-ids ["r-s1" "r-s2"],
+    :status "transcript/ambiguous-runs",
+    :final-turn 1,
+    :incomplete? true,
+    :final-run-id "r-s2",
+    :ending "text"}},
+  :opened ["rs-1"]},
+ :report-final-alias
+ {:answer
+  {:type "text",
+   :body
+   {:final-text nil,
+    :turns 1,
+    :agent-id "e3-c",
+    :entries 2,
+    :total-cost 0.0,
+    :status "transcript/incomplete",
+    :final-turn nil,
+    :incomplete? true,
+    :ending "error"}},
+  :opened ["e3-c"]},
+ :report-jsonl
+ {:answer
+  {:type "text",
+   :body
+   {:agent-id "j-old",
+    :final-text "jsonl done, no bug",
+    :final-turn 3,
+    :turns 3,
+    :entries 3,
+    :ending "text",
+    :total-cost 0.75}},
+  :opened []},
+ :report-no-agent
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `agent_id` is required"},
+  :opened []},
+ :report-nobody
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "No transcript for agent nobody"},
+  :opened []},
+ :report-run-id
+ {:answer
+  {:type "text",
+   :body
+   {:final-text "first run done",
+    :turns 1,
+    :agent-id "rs-1",
+    :entries 2,
+    :total-cost 0.0,
+    :final-turn 1,
+    :final-run-id "r-s1",
+    :run-id "r-s1",
+    :ending "text"}},
+  :opened ["rs-1"]},
+ :report-run-id-dash
+ {:answer
+  {:type "text",
+   :body
+   {:final-text "second run done",
+    :turns 1,
+    :agent-id "rs-1",
+    :entries 2,
+    :total-cost 0.0,
+    :final-turn 1,
+    :final-run-id "r-s2",
+    :run-id "r-s2",
+    :ending "text"}},
+  :opened ["rs-1"]},
+ :report-runs-down
+ {:answer
+  {:type "text",
+   :body
+   {:agent-id "ss-a",
+    :final-text
+    "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 finding 15 finding 16 finding 17 finding 18 finding 19 finding 20 finding 21 finding 22 finding 23 finding 24 finding 25 finding 26 finding 27 finding 28 finding 29 finding 30 finding 31 finding 32 finding 33 finding 34 finding 35 finding 36 finding 37 finding 38 finding 39",
+    :final-turn 13,
+    :turns 13,
+    :entries 14,
+    :ending "text",
+    :last-tool-result {:turn 2, :preview "file contents here"},
+    :total-cost 0.0}},
+  :opened ["ss-a"]},
+ :report-throwing
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript report failed: disk gone"},
+  :opened []},
+ :report-unknown-run
+ {:answer
+  {:type "text",
+   :body
+   {:final-text nil,
+    :turns 0,
+    :agent-id "rs-1",
+    :entries 0,
+    :run-ids ["r-s1" "r-s2"],
+    :status "transcript/unknown-run",
+    :final-turn nil,
+    :incomplete? true,
+    :run-id "r-zz",
+    :ending "unknown"}},
+  :opened ["rs-1"]},
+ :runs
+ {:answer
+  {:type "text",
+   :body
+   {:runs
+    [{:parent "coordinator:s2",
+      :ended false,
+      :run_id "r-c",
+      :created "1970-01-02T03:46:39.700Z",
+      :tip nil,
+      :agent "e3-c",
+      :project "dirge",
+      :parent_point nil,
+      :model "m2"}
+     {:parent "coordinator:s1",
+      :ended false,
+      :run_id "r-a2",
+      :created "1970-01-02T03:46:39Z",
+      :tip {:seq 6, :turn 3},
+      :agent "ss-a",
+      :project "hive-mcp",
+      :parent_point {:run_id "r-a1", :seq 4, :turn 2},
+      :model "m1"}
+     {:parent "coordinator:s2",
+      :ended false,
+      :run_id "r-b1",
+      :created "1970-01-02T03:46:38Z",
+      :tip {:seq 1, :turn 0},
+      :agent "busy-1",
+      :project "hive-mcp",
+      :parent_point nil,
+      :model "m1"}
+     {:parent "coordinator:s1",
+      :ended true,
+      :run_id "r-a1",
+      :created "1970-01-02T03:46:35Z",
+      :tip {:seq 4, :turn 2},
+      :agent "ss-a",
+      :project "hive-mcp",
+      :parent_point nil,
+      :model "m1"}
+     {:parent nil,
+      :ended true,
+      :run_id "r-s2",
+      :created "1970-01-02T03:35:50Z",
+      :tip {:seq 2, :turn 1},
+      :agent "rs-1",
+      :project "dirge",
+      :parent_point nil,
+      :model "m2"}
+     {:parent nil,
+      :ended true,
+      :run_id "r-s1",
+      :created "1970-01-02T03:35:00Z",
+      :tip {:seq 2, :turn 1},
+      :agent "rs-1",
+      :project "dirge",
+      :parent_point nil,
+      :model "m2"}
+     {:parent nil,
+      :ended false,
+      :run_id "r-x",
+      :created nil,
+      :tip nil,
+      :agent nil,
+      :project "global",
+      :parent_point nil,
+      :model "m3"}],
+    :count 7,
+    :matched 7}},
+  :opened []},
+ :runs-agent
+ {:answer
+  {:type "text",
+   :body
+   {:runs
+    [{:parent "coordinator:s1",
+      :ended false,
+      :run_id "r-a2",
+      :created "1970-01-02T03:46:39Z",
+      :tip {:seq 6, :turn 3},
+      :agent "ss-a",
+      :project "hive-mcp",
+      :parent_point {:run_id "r-a1", :seq 4, :turn 2},
+      :model "m1"}
+     {:parent "coordinator:s1",
+      :ended true,
+      :run_id "r-a1",
+      :created "1970-01-02T03:46:35Z",
+      :tip {:seq 4, :turn 2},
+      :agent "ss-a",
+      :project "hive-mcp",
+      :parent_point nil,
+      :model "m1"}],
+    :count 2,
+    :matched 2}},
+  :opened []},
+ :runs-down
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "transcript runs: chat-point store unreadable: store down"},
+  :opened []},
+ :runs-limit
+ {:answer
+  {:type "text",
+   :body
+   {:runs
+    [{:parent "coordinator:s2",
+      :ended false,
+      :run_id "r-c",
+      :created "1970-01-02T03:46:39.700Z",
+      :tip nil,
+      :agent "e3-c",
+      :project "dirge",
+      :parent_point nil,
+      :model "m2"}],
+    :count 1,
+    :matched 7}},
+  :opened []},
+ :runs-limit-negative
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript: `limit` must be positive"},
+  :opened []},
+ :runs-parent
+ {:answer
+  {:type "text",
+   :body
+   {:runs
+    [{:parent "coordinator:s2",
+      :ended false,
+      :run_id "r-c",
+      :created "1970-01-02T03:46:39.700Z",
+      :tip nil,
+      :agent "e3-c",
+      :project "dirge",
+      :parent_point nil,
+      :model "m2"}
+     {:parent "coordinator:s2",
+      :ended false,
+      :run_id "r-b1",
+      :created "1970-01-02T03:46:38Z",
+      :tip {:seq 1, :turn 0},
+      :agent "busy-1",
+      :project "hive-mcp",
+      :parent_point nil,
+      :model "m1"}],
+    :count 2,
+    :matched 2}},
+  :opened []},
+ :runs-since
+ {:answer
+  {:type "text",
+   :body
+   {:runs
+    [{:parent "coordinator:s2",
+      :ended false,
+      :run_id "r-c",
+      :created "1970-01-02T03:46:39.700Z",
+      :tip nil,
+      :agent "e3-c",
+      :project "dirge",
+      :parent_point nil,
+      :model "m2"}
+     {:parent "coordinator:s1",
+      :ended false,
+      :run_id "r-a2",
+      :created "1970-01-02T03:46:39Z",
+      :tip {:seq 6, :turn 3},
+      :agent "ss-a",
+      :project "hive-mcp",
+      :parent_point {:run_id "r-a1", :seq 4, :turn 2},
+      :model "m1"}
+     {:parent "coordinator:s2",
+      :ended false,
+      :run_id "r-b1",
+      :created "1970-01-02T03:46:38Z",
+      :tip {:seq 1, :turn 0},
+      :agent "busy-1",
+      :project "hive-mcp",
+      :parent_point nil,
+      :model "m1"}],
+    :count 3,
+    :matched 3}},
+  :opened []},
+ :since
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "assistant", :turn 12, :preview "", :empty true}
+     {:role "assistant",
+      :turn 13,
+      :preview
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 findi"}],
+    :count 2,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :since-default
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "user", :turn 1, :preview "hello from jsonl"}
+     {:role "assistant", :turn 2, :preview "", :tool_calls ["bash"]}
+     {:role "assistant", :turn 3, :preview "jsonl done, no bug"}],
+    :count 3,
+    :agent-id "j-old"}},
+  :opened []},
+ :since-max-chars
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "assistant", :turn 13, :content "Fixe", :truncated true}],
+    :count 1,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :since-turn-word
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "I was expecting a number for `turn` but got the string \"x\".\n\nThis looks like a string that isn't a valid number.\n\nHINT: Pass an integer, not a string:\n\n    WRONG:  turn: \"x\"\n    RIGHT:  turn: 0"},
+  :opened []},
+ :stats
+ {:answer
+  {:type "text",
+   :body
+   {:agent-id "ss-a",
+    :total 14,
+    :by-role {:user 1, :assistant 12, :tool 1},
+    :turns 13,
+    :total-cost 0.0,
+    :cost-note
+    "total-cost sums the cost-usd stored on each entry. hive-agent's bb loop (hive-agent.loop.bb-agentic/record-entry!) writes 0.0 there and never meters usage, so headless lings read 0.0 here whatever they spent."}},
+  :opened ["ss-a"]},
+ :stats-jsonl
+ {:answer
+  {:type "text",
+   :body
+   {:agent-id "j-old",
+    :total 3,
+    :by-role {:user 1, :assistant 2},
+    :turns 3,
+    :total-cost 0.75,
+    :cost-note
+    "total-cost sums the cost-usd stored on each entry. hive-agent's bb loop (hive-agent.loop.bb-agentic/record-entry!) writes 0.0 there and never meters usage, so headless lings read 0.0 here whatever they spent."}},
+  :opened []},
+ :tail
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "assistant", :turn 4, :preview "step 4"}
+     {:role "assistant", :turn 5, :preview "step 5"}
+     {:role "assistant", :turn 6, :preview "step 6"}
+     {:role "assistant", :turn 7, :preview "step 7"}
+     {:role "assistant", :turn 8, :preview "step 8"}
+     {:role "assistant", :turn 9, :preview "step 9"}
+     {:role "assistant", :turn 10, :preview "step 10"}
+     {:role "assistant", :turn 11, :preview "step 11"}
+     {:role "assistant", :turn 12, :preview "", :empty true}
+     {:role "assistant",
+      :turn 13,
+      :preview
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 findi"}],
+    :count 10,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :tail-full
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "assistant",
+      :turn 13,
+      :content
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 finding 10 finding 11 finding 12 finding 13 finding 14 finding 15 finding 16 finding 17 finding 18 finding 19 finding 20 finding 21 finding 22 finding 23 finding 24 finding 25 finding 26 finding 27 finding 28 finding 29 finding 30 finding 31 finding 32 finding 33 finding 34 finding 35 finding 36 finding 37 finding 38 finding 39"}],
+    :count 1,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :tail-n
+ {:answer
+  {:type "text",
+   :body
+   {:entries
+    [{:role "assistant", :turn 11, :preview "step 11"}
+     {:role "assistant", :turn 12, :preview "", :empty true}
+     {:role "assistant",
+      :turn 13,
+      :preview
+      "Fixed the bug. finding 0 finding 1 finding 2 finding 3 finding 4 finding 5 finding 6 finding 7 finding 8 finding 9 findi"}],
+    :count 3,
+    :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :tail-n-float
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "I was expecting a number for `n` but got a Double: 2.5\n\nHINT: Pass an integer value:\n\n    n: 10    ← example valid value"},
+  :opened []},
+ :tail-n-word
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text
+   "I was expecting a number for `n` but got the string \"eight\".\n\nThis looks like a string that isn't a valid number.\n\nHINT: Pass an integer, not a string:\n\n    WRONG:  n: \"eight\"\n    RIGHT:  n: 10"},
+  :opened []},
+ :tail-n-zero
+ {:answer
+  {:type "text", :body {:entries [], :count 0, :agent-id "ss-a"}},
+  :opened ["ss-a"]},
+ :tail-throwing
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "transcript tail failed: disk gone"},
+  :opened []},
+ :unknown-verb
+ {:answer
+  {:type "text",
+   :isError true,
+   :error-text "Unknown transcript command: bogus"},
+  :opened []}}
