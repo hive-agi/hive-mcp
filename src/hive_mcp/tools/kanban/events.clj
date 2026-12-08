@@ -15,6 +15,7 @@
             [hive-mcp.tools.kanban.fx-builders :as fxb]
             [hive-mcp.tools.kanban.predicates :as pred]
             [hive-mcp.tools.kanban.transitions :as kt]
+            [hive-mcp.tools.kanban.triple :as triple]
             [clojure.string :as str]
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
             [hive-mcp.tools.kanban.schema :as ks]
@@ -31,7 +32,7 @@
 
    Effect map invariants:
      * `:kanban/facade-update` is ALWAYS present (the soft commit), except
-       for a refused claim, below
+       for a refused claim or a refused card-triple guard, below
      * a move whose target equals the current status is NOT a transition: it
        still commits, but emits no temporal record, no movement, no hooks
      * `:kanban/notify-done`, `:kanban/archive-external` and
@@ -45,8 +46,13 @@
      * a move into `doing` is a CLAIM by `:owner` (hive-mcp.tools.kanban.claim):
        a card held by a live foreign owner answers ONLY `:kanban/claim-refused`,
        and nothing is written, unless `:steal-claim?` is true. A move to todo
-       or done clears the claim."
-  [{:keys [:kanban/entry :kanban/project-id :kanban/claim-ctx]}
+       or done clears the claim.
+     * the card-triple guard (`triple/refusal` over the `:kanban/triple-ctx`
+       coeffect; off unless switched on): a move into doing with unmet
+       requires, or into done without evidence for every check the card
+       establishes, answers ONLY `:kanban/triple-refused` and nothing is
+       written. A guarded move into done pins the evidence sha as :closed-sha."
+  [{:keys [:kanban/entry :kanban/project-id :kanban/claim-ctx :kanban/triple-ctx]}
    [_ {:keys [task-id new-status owner steal-claim?]}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [{:keys [old-status new-status new-content new-tags title]}
@@ -55,11 +61,21 @@
                       (claim/decide (merge claim-ctx
                                            {:claim  (claim/claim-of (:content entry))
                                             :owner  owner
-                                            :steal? (true? steal-claim?)})))]
-      (if (claim/refused? verdict)
+                                            :steal? (true? steal-claim?)})))
+          refused   (when-not (claim/refused? verdict)
+                      (triple/refusal {:task-id task-id :path :move :new-status new-status
+                                       :verdict verdict :ctx triple-ctx}))]
+      (cond
+        (claim/refused? verdict)
         {:kanban/claim-refused (assoc verdict :task-id task-id)}
-        (let [new-content (claim/apply-claim new-content new-status verdict
-                                             (claim/owner-key owner) (kt/kanban-timestamp))
+
+        refused
+        {:kanban/triple-refused refused}
+
+        :else
+        (let [new-content (cond-> (claim/apply-claim new-content new-status verdict
+                                                     (claim/owner-key owner) (kt/kanban-timestamp))
+                            (pred/done? new-status) (triple/close-content (or triple-ctx triple/off-ctx)))
               moved?      (not= (pred/normalize-status old-status) new-status)
               done?       (and moved? (pred/done? new-status))
               moved-entry (assoc entry :tags new-tags :content new-content)]
@@ -82,9 +98,11 @@
   "Pure handler of `:kanban/claim`: record `:owner`'s claim on the card
    without moving its status (the `agent spawn` kanban_task_id path). A card
    held by a live foreign owner answers only `:kanban/claim-refused` unless
-   `:steal-claim?`. A done card is never claimed. Returns nil for a missing or
-   non-kanban entry."
-  [{:keys [:kanban/entry :kanban/claim-ctx]} [_ {:keys [task-id owner steal-claim?]}]]
+   `:steal-claim?`. A done card is never claimed. A claim that writes a
+   holder on a card whose requires are not met answers only
+   `:kanban/triple-refused` when the card-triple guards are on
+   (`triple/claim-gated?`). Returns nil for a missing or non-kanban entry."
+  [{:keys [:kanban/entry :kanban/claim-ctx :kanban/triple-ctx]} [_ {:keys [task-id owner steal-claim?]}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [content (or (:content entry) {})
           verdict (if (pred/done? (kt/current-status entry))
@@ -92,14 +110,43 @@
                     (claim/decide (merge claim-ctx
                                          {:claim  (claim/claim-of content)
                                           :owner  owner
-                                          :steal? (true? steal-claim?)})))]
-      (if (claim/refused? verdict)
+                                          :steal? (true? steal-claim?)})))
+          refused (when-not (claim/refused? verdict)
+                    (triple/refusal {:task-id task-id :path :claim :verdict verdict
+                                     :ctx triple-ctx}))]
+      (cond
+        (claim/refused? verdict)
         {:kanban/claim-refused (assoc verdict :task-id task-id)}
+
+        refused
+        {:kanban/triple-refused refused}
+
+        :else
         {:kanban/facade-update
          {:task-id task-id
           :payload {:content (claim/apply-claim content nil verdict
                                                 (claim/owner-key owner)
                                                 (kt/kanban-timestamp))}}}))))
+
+(defn requires-check-fx
+  "Pure handler of `:kanban/requires-check`: a held card or a card in doing
+   whose requirements are no longer met (a requirement withdrawn, a required
+   card reopened) takes `triple/withdrawal-step`: the claim is stripped and
+   the card moves to todo in the same commit. Answers only
+   `:kanban/requires-held` (nothing to write) when the guards are off or the
+   requirements still hold, nil for a missing or non-kanban entry."
+  [{:keys [:kanban/entry :kanban/triple-ctx] :as coeffects} [_ {:keys [task-id]}]]
+  (when (and entry (pred/kanban-entry? entry))
+    (let [step (when (:enabled? triple-ctx)
+                 (triple/withdrawal-step (kt/entry-content entry)
+                                         (boolean (:requires-met triple-ctx))))]
+      (if step
+        (move-fx (assoc coeffects :kanban/triple-ctx triple/off-ctx)
+                 [:kanban/move {:task-id task-id :new-status (:new-status step)}])
+        {:kanban/requires-held {:task-id     task-id
+                                :guarded?    (boolean (:enabled? triple-ctx))
+                                :requires-met (boolean (or (not (:enabled? triple-ctx))
+                                                           (:requires-met triple-ctx)))}}))))
 
 (defn retag-fx
   "Pure handler. Given coeffects (entry) and an event, return the effect map
@@ -180,7 +227,8 @@
    that the boundary would render as a success-shaped row of nulls
    (card 20260916162147-173c1d52). The error names the param that carried
    the id, so a caller that sent it under another key can see which one
-   was read."
+   was read. A refused claim or card-triple guard wrote nothing and is an
+   error naming why."
   [fx-map task-id]
   (cond
     (:kanban/claim-refused fx-map)
@@ -190,6 +238,12 @@
               :task-id task-id
               :holder  (:holder v)
               :since   (:since v)}))
+
+    (:kanban/triple-refused fx-map)
+    (let [v (:kanban/triple-refused fx-map)]
+      (r/err :kanban/triple-refused
+             (merge {:message (:message v) :task-id task-id}
+                    (select-keys v [:rule :path :unmet :missing :basis]))))
 
     (seq fx-map)
     (r/ok fx-map)
@@ -272,17 +326,27 @@
   (kcofx/register-all!)
   (keffects/register-all!)
   (claim/register!)
+  (triple/register!)
   (router/reg-event-fx
    :kanban/move
    [(cofx/inject-cofx :kanban/entry)
     (cofx/inject-cofx :kanban/project-id)
-    (cofx/inject-cofx :kanban/claim-ctx)]
+    (cofx/inject-cofx :kanban/claim-ctx)
+    (cofx/inject-cofx :kanban/triple-ctx)]
    move-fx)
   (router/reg-event-fx
    :kanban/claim
    [(cofx/inject-cofx :kanban/entry)
-    (cofx/inject-cofx :kanban/claim-ctx)]
+    (cofx/inject-cofx :kanban/claim-ctx)
+    (cofx/inject-cofx :kanban/triple-ctx)]
    claim-fx)
+  ((requiring-resolve 'hive.events.fx/reg-fx) :kanban/requires-held (fn [_] nil))
+  (router/reg-event-fx
+   :kanban/requires-check
+   [(cofx/inject-cofx :kanban/entry)
+    (cofx/inject-cofx :kanban/project-id)
+    (cofx/inject-cofx :kanban/triple-ctx)]
+   requires-check-fx)
   (router/reg-event-fx
    :kanban/retag
    [(cofx/inject-cofx :kanban/entry)]
@@ -341,6 +405,18 @@
   (if (str/blank? (str task-id))
     (r/err :kanban/invalid-task-id {:message "Claim requires :task-id" :given task-id})
     (dispatch-committed! [:kanban/claim event-payload] task-id)))
+
+(defn dispatch-requires-check!
+  "Public boundary entry point: re-derive `task-id`'s requirements and, when
+   the card is held or in doing and they no longer hold, take
+   `triple/withdrawal-step` (strip the claim, move to todo) in one commit.
+   `event-payload` {:task-id :directory}. Returns (r/ok effect-map); the map
+   is `{:kanban/requires-held ..}` when nothing had to change."
+  [{:keys [task-id] :as event-payload}]
+  (init!)
+  (if (str/blank? (str task-id))
+    (r/err :kanban/invalid-task-id {:message "Requires check needs :task-id" :given task-id})
+    (dispatch-committed! [:kanban/requires-check event-payload] task-id)))
 
 (defn dispatch-retag!
   "Public boundary entry point. Synchronously dispatch a `:kanban/retag` event
@@ -465,6 +541,8 @@
 (m/=> move-fx [:=> [:cat ks/Coeffects ks/Event] [:maybe ks/FxMap]])
 (m/=> claim-fx [:=> [:cat ks/Coeffects ks/Event] [:maybe ks/FxMap]])
 (m/=> dispatch-claim! [:=> [:cat ks/DispatchPayload] ks/Result])
+(m/=> requires-check-fx [:=> [:cat ks/Coeffects ks/Event] [:maybe ks/FxMap]])
+(m/=> dispatch-requires-check! [:=> [:cat ks/DispatchPayload] ks/Result])
 (m/=> retag-fx [:=> [:cat ks/Coeffects ks/Event] [:maybe ks/FxMap]])
 (m/=> edit-fx [:=> [:cat ks/Coeffects ks/Event] [:maybe ks/FxMap]])
 (m/=> register-all! [:=> [:cat] ks/HandlerRegistry])
