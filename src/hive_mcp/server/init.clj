@@ -246,8 +246,11 @@
    IOwnerLiveness slot (hive-mcp.tools.kanban.owner-liveness). Called by
    `load-extensions!` just before the extension loader mounts the addons,
    on both boot paths (the Integrant :hive/extensions key and nrepl-init!),
-   so an addon that installs its own adapter (the swarm addon's ling and
-   park-lineage adapter) wraps this one. The answers do not depend on that
+   and by that key's :discover :none branch, so an addon that installs its
+   own adapter (the swarm addon's ling and park-lineage adapter) wraps this
+   one. The order rests on this call position alone: system.edn has no
+   :hive/events edge to :hive/extensions, and nothing else may install into
+   the slot before load-extensions! runs. The answers do not depend on that
    order: each adapter answers what it knows and asks the one below for the
    rest, and a re-install replaces this adapter where it sits in the chain.
    Non-fatal: without it every coordinator reads :unknown, which removes
