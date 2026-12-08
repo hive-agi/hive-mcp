@@ -599,65 +599,122 @@
                                     (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res))
                                                           skipped)))))))))))))
 
-(defn- dispatch [{:keys [source parents runs cards now-ms]}
-                 {:keys [command agent-id agent_id id n turn full max_chars max-chars] :as params}]
-  (let [agent-id  (or agent-id agent_id id)
-        max-chars (or max_chars max-chars)
-        card      (card-param params)
-        by-card   (fn [f]
-                    (with-content-mode full max-chars
-                      (fn [mode]
-                        (with-limit (:limit params) :limit default-card-limit
-                          (fn [limit] (f mode limit))))))
-        by-agent  (fn [render]
-                    (with-agent-id agent-id
-                      (fn [aid]
-                        (run-query source (tq/transcript-query :query/by-agent {:agent-id aid})
-                                   #(render aid %)))))
-        listing   (fn [f]
-                    (with-content-mode full max-chars
-                      (fn [mode] (f #(entries-response %1 %2 mode)))))]
-    (case command
-      "help"   (tcore/mcp-json help-response)
-      "list"   (if card
-                 (card-list-response source cards runs card)
-                 (list-response source parents runs params (now-ms)))
-      "runs"   (runs-response runs parents params (now-ms))
-      ("find" "search") (if card
-                          (by-card #(card-find-response source cards runs params card %1 %2))
-                          (find-response source parents runs params (now-ms)))
-      "digest" (digest-response source parents runs params (now-ms))
-      "query"  (listing by-agent)
-      "stats"  (by-agent #(tcore/mcp-json (compute-stats %2 %1)))
-      "replay" (by-agent #(tcore/mcp-json {:markdown (format-replay %2 %1) :agent-id %1}))
-      ("report" "final")
-      (with-agent-id agent-id
-        (fn [aid]
-          (let [run-id (some-> (or (:run_id params) (:run-id params)) str str/trim not-empty)]
-            (run-query source
-                       (tq/transcript-query :query/report
-                                            (cond-> {:agent-id aid} run-id (assoc :run-id run-id)))
-                       {:known-runs (known-runs-of runs aid)}
-                       ;; the keyword status keeps its namespace on the wire,
-                       ;; as list-row does: "transcript/ambiguous-runs"
-                       #(tcore/mcp-json (cond-> % (:status %) (update :status (fn [s] (subs (str s) 1)))))))))
-      "tail"   (listing
-                (fn [render]
-                  (with-agent-id agent-id
-                    (fn [aid]
-                      (with-int-param n :n 10
-                        (fn [n]
-                          (run-query source (tq/transcript-query :query/tail {:agent-id aid :n n})
-                                     #(render aid %))))))))
-      "since"  (listing
-                (fn [render]
-                  (with-agent-id agent-id
-                    (fn [aid]
-                      (with-int-param turn :turn 0
-                        (fn [turn]
-                          (run-query source (tq/transcript-query :query/since {:agent-id aid :turn turn})
-                                     #(render aid %))))))))
-      (tcore/mcp-error (str "Unknown transcript command: " command)))))
+;; =============================================================================
+;; Verbs: one handler per command, (fn [ports params]) -> MCP envelope
+;; =============================================================================
+
+(defn- agent-id-param
+  "The agent id a call names under any of its spellings."
+  [params]
+  (or (:agent-id params) (:agent_id params) (:id params)))
+
+(defn- max-chars-param
+  "The max_chars a call names under either spelling."
+  [params]
+  (or (:max_chars params) (:max-chars params)))
+
+(defn- with-entries-render
+  "Coerce the content mode of `params`, then call `f` with the entries
+   renderer (fn [agent-id entries]) for that mode."
+  [params f]
+  (with-content-mode (:full params) (max-chars-param params)
+    (fn [mode] (f #(entries-response %1 %2 mode)))))
+
+(defn- by-agent
+  "Read the named agent's entries and answer `(render agent-id entries)`."
+  [{:keys [source]} params render]
+  (with-agent-id (agent-id-param params)
+    (fn [aid]
+      (run-query source (tq/transcript-query :query/by-agent {:agent-id aid})
+                 #(render aid %)))))
+
+(defn- verb-help [_ _]
+  (tcore/mcp-json help-response))
+
+(defn- verb-list [{:keys [source parents runs cards now-ms]} params]
+  (if-let [card (card-param params)]
+    (card-list-response source cards runs card)
+    (list-response source parents runs params (now-ms))))
+
+(defn- verb-runs [{:keys [parents runs now-ms]} params]
+  (runs-response runs parents params (now-ms)))
+
+(defn- verb-find [{:keys [source parents runs cards now-ms]} params]
+  (if-let [card (card-param params)]
+    (with-content-mode (:full params) (max-chars-param params)
+      (fn [mode]
+        (with-limit (:limit params) :limit default-card-limit
+          (fn [limit] (card-find-response source cards runs params card mode limit)))))
+    (find-response source parents runs params (now-ms))))
+
+(defn- verb-digest [{:keys [source parents runs now-ms]} params]
+  (digest-response source parents runs params (now-ms)))
+
+(defn- verb-query [ports params]
+  (with-entries-render params #(by-agent ports params %)))
+
+(defn- verb-stats [ports params]
+  (by-agent ports params #(tcore/mcp-json (compute-stats %2 %1))))
+
+(defn- verb-replay [ports params]
+  (by-agent ports params #(tcore/mcp-json {:markdown (format-replay %2 %1) :agent-id %1})))
+
+(defn- report-run-id
+  "The run id a report call names under either spelling, trimmed, or nil."
+  [params]
+  (some-> (or (:run_id params) (:run-id params)) str str/trim not-empty))
+
+(defn- wire-status
+  "A report with its keyword :status as wire text that keeps the namespace:
+   \"transcript/ambiguous-runs\", as list-row does."
+  [report]
+  (cond-> report (:status report) (update :status #(subs (str %) 1))))
+
+(defn- verb-report [{:keys [source runs]} params]
+  (with-agent-id (agent-id-param params)
+    (fn [aid]
+      (let [run-id (report-run-id params)]
+        (run-query source
+                   (tq/transcript-query :query/report
+                                        (cond-> {:agent-id aid} run-id (assoc :run-id run-id)))
+                   {:known-runs (known-runs-of runs aid)}
+                   (comp tcore/mcp-json wire-status))))))
+
+(defn- int-param-verb
+  "A verb answering the entries of a `kind` query that takes the int param
+   `param` (default `default`), passed to the query under the same key."
+  [kind param default]
+  (fn [{:keys [source]} params]
+    (with-entries-render params
+      (fn [render]
+        (with-agent-id (agent-id-param params)
+          (fn [aid]
+            (with-int-param (get params param) param default
+              (fn [v]
+                (run-query source (tq/transcript-query kind {:agent-id aid param v})
+                           #(render aid %))))))))))
+
+(def ^:private verbs
+  "command -> (fn [ports params]) -> MCP envelope. Aliases share a handler."
+  {"help"   verb-help
+   "list"   verb-list
+   "runs"   verb-runs
+   "find"   verb-find
+   "search" verb-find
+   "digest" verb-digest
+   "query"  verb-query
+   "stats"  verb-stats
+   "replay" verb-replay
+   "report" verb-report
+   "final"  verb-report
+   "tail"   (int-param-verb :query/tail :n 10)
+   "since"  (int-param-verb :query/since :turn 0)})
+
+(defn- dispatch [ports {:keys [command] :as params}]
+  (if-let [verb (get verbs command)]
+    (verb ports params)
+    (tcore/mcp-error (str "Unknown transcript command: " command))))
+
 
 (defn- soft-resolve [sym]
   (swallow/attempt (requiring-resolve sym)))
