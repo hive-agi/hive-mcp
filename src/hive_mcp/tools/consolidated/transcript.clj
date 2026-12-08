@@ -500,6 +500,70 @@
                (or (nil? tool) (some #{tool} (ti/entry-tool-names e))))
       [])))
 
+(defn- trimmed-param
+  "The param `k` of `params` as trimmed non-blank text, or nil."
+  [params k]
+  (some-> (get params k) str str/trim not-empty))
+
+(defn- card-hits
+  "Pure: {:aid :e :hits} of every card entry the filters `f`
+   ({:needle :role :tool}) select from the ok `reads`, in time order
+   (entries without a timestamp last)."
+  [selection reads {:keys [needle role tool]}]
+  (sort-by (fn [{:keys [aid e]}]
+             [(or (ti/entry-timestamp e) Long/MAX_VALUE) aid (or (ti/entry-turn e) 0)])
+           (for [[aid read] reads
+                 :when (r/ok? read)
+                 e     (tcard/card-entries selection aid (:ok read))
+                 :let  [hits (card-entry-hits needle role tool aid e)]
+                 :when hits]
+             {:aid aid :e e :hits hits})))
+
+(defn- card-hit-wire
+  "Wire row of one card hit: the entry in `mode`, its agent, its time, and
+   its snippets when it has any."
+  [mode {:keys [aid e hits]}]
+  (cond-> (assoc (format-entry-compact e mode) :agent aid)
+    (ti/entry-timestamp e) (assoc :at (ti/iso (ti/entry-timestamp e)))
+    (seq hits)             (assoc :snippets (mapv :snippet hits))))
+
+(defn- unread-rows
+  "Wire rows of the failed `reads` whose read `pick?` admits."
+  [selection reads pick?]
+  (vec (for [[aid read] reads
+             :when (and (not (r/ok? read)) (pick? read))]
+         {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))
+
+(defn- card-find-body
+  "Pure: the wire body of `find card=<id>` from the card read and the
+   compiled query `q` (nil when none)."
+  [{:keys [selection reads]} params q mode limit]
+  (let [found   (card-hits selection reads {:needle (:needle q)
+                                            :role   (trimmed-param params :role)
+                                            :tool   (trimmed-param params :tool)})
+        page    (mapv #(card-hit-wire mode %) (take limit found))
+        skipped (unread-rows selection reads src/unopened?)
+        missing (unread-rows selection reads (complement src/unopened?))]
+    (cond-> (assoc (card-header selection)
+                   :agents  (:agents selection)
+                   :entries page
+                   :count   (count page)
+                   :matched (count found))
+      q             (assoc :query (:text q))
+      (seq skipped) (assoc :skipped skipped)
+      (seq missing) (assoc :missing missing))))
+
+(defn- card-query
+  "Result<{:text :needle}|nil>: the compiled `query` of a card find, nil
+   when none is given."
+  [params]
+  (if-let [q (trimmed-param params :query)]
+    (let [needle (ti/compile-needle q)]
+      (if (:error needle)
+        (r/err :transcript/bad-query {:message (:error needle)})
+        (r/ok {:text q :needle needle})))
+    (r/ok nil)))
+
 (defn- card-find-response
   "`find card=<id>`: the card's entries across its agents in time order
    (entries without a timestamp last), `query` optional. Each entry: agent,
@@ -507,44 +571,12 @@
    of `query` when one is given. Agents whose store was not opened are
    under :skipped; agents with no transcript under :missing."
   [source cards runs params card-id mode limit]
-  (let [q      (some-> (:query params) str str/trim not-empty)
-        needle (when q (ti/compile-needle q))]
-    (if (:error needle)
-      (tcore/mcp-error (:error needle))
-      (let [res (read-card source cards runs card-id)]
-        (if-not (r/ok? res)
-          (tcore/mcp-error (err-message res))
-          (let [{:keys [selection reads]} (:ok res)
-                role  (some-> (:role params) str str/trim not-empty)
-                tool  (some-> (:tool params) str str/trim not-empty)
-                found (for [[aid read] reads
-                            :when (r/ok? read)
-                            e     (tcard/card-entries selection aid (:ok read))
-                            :let  [hits (card-entry-hits needle role tool aid e)]
-                            :when hits]
-                        {:aid aid :e e :hits hits})
-                found (sort-by (fn [{:keys [aid e]}]
-                                 [(or (ti/entry-timestamp e) Long/MAX_VALUE) aid (or (ti/entry-turn e) 0)])
-                               found)
-                page  (mapv (fn [{:keys [aid e hits]}]
-                              (cond-> (assoc (format-entry-compact e mode) :agent aid)
-                                (ti/entry-timestamp e) (assoc :at (ti/iso (ti/entry-timestamp e)))
-                                (seq hits)             (assoc :snippets (mapv :snippet hits))))
-                            (take limit found))
-                bad   (remove (fn [[_ read]] (r/ok? read)) reads)]
-            (tcore/mcp-json
-             (cond-> (assoc (card-header selection)
-                            :agents  (:agents selection)
-                            :entries page
-                            :count   (count page)
-                            :matched (count found))
-               q (assoc :query q)
-               (some (fn [[_ read]] (src/unopened? read)) bad)
-               (assoc :skipped (vec (for [[aid read] bad :when (src/unopened? read)]
-                                      {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))
-               (some (fn [[_ read]] (not (src/unopened? read))) bad)
-               (assoc :missing (vec (for [[aid read] bad :when (not (src/unopened? read))]
-                                      {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))))))))))
+  (let [res (r/bind (card-query params)
+                    (fn [q] (r/map-ok (read-card source cards runs card-id)
+                                      #(card-find-body % params q mode limit))))]
+    (if (r/ok? res)
+      (tcore/mcp-json (:ok res))
+      (tcore/mcp-error (err-message res)))))
 
 ;; =============================================================================
 ;; digest: what a ling did
