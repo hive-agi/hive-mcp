@@ -45,8 +45,14 @@
     ;; coordinator-status, adapter?, liveness, install!
     ;; 150 = 149 + C6 fix round 2: effects publish-card-done! (the publish
     ;; moved out of the fx runner, after the commit)
-    (is (= 150 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 150 (count (:covered report))))))
+    ;; 174 = 150 + CBC-CARD-TRIPLE-IMPL: triple (22 public defns: enabled?,
+    ;; claim-gated?, withdrawal-step, evidence-basis, requires-of,
+    ;; establishes-of, declares?, tag-facts, entry-facts, established?,
+    ;; evidence-state, default-ports, card-evidence, requires-state, read-ctx,
+    ;; holder-verdict?, required-rules, refusal, close-content, relevant?,
+    ;; ctx-for, register!) + events requires-check-fx, dispatch-requires-check!
+    (is (= 174 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 174 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)
