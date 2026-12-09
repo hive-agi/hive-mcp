@@ -262,16 +262,20 @@
   "Boundary stage: write the card through the generic memory-add pipeline
    (embedding + duplicate detection + KG edges stay on `mem-crud/handle-add`;
    only the IMemoryStore slot changes — :default in legacy mode, :kanban after
-   the cutover flag flips), then record the movement for wrap harvest."
+   the cutover flag flips), then record the movement for wrap harvest. The
+   card triple (:requires, :establishes, :sha) is stored only while the
+   card-triple guards are on (`triple/enabled?`); off, a create writes the
+   same content as before the guards existed."
   [{:keys [title] :as params}
    {:keys [eff-dir eff-agent priority status project-id idem-key]}]
-  (let [content     (create-card-content
+  (let [triple?     (triple/enabled?)
+        content     (create-card-content
                      {:title title :status status :priority priority
                       :context (:context params)
                       :description (create-description params)
-                      :requires (:requires params)
-                      :establishes (:establishes params)
-                      :sha (:sha params)
+                      :requires (when triple? (:requires params))
+                      :establishes (when triple? (:establishes params))
+                      :sha (when triple? (:sha params))
                       :now (kt/kanban-timestamp)})
         tags        (create-card-tags status priority project-id
                                       (create-extra-tags (:tags params))

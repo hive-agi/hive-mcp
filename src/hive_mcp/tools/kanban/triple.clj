@@ -337,13 +337,23 @@
   (boolean (or (#{:kanban/claim :kanban/requires-check} id)
                (contains? #{"doing" "done"} (pred/normalize-status new-status)))))
 
+(defn- as-written
+  "`entry` as `event` leaves its tags: a `:kanban/update` carrying ±tags is
+   judged on the tags it writes, so evidence added in the same call counts
+   and evidence removed in it does not. Any other event: `entry` unchanged."
+  [entry [id payload]]
+  (if (and (= :kanban/update id) (kt/tag-deltas? payload))
+    (assoc entry :tags (kt/apply-tag-deltas (:tags entry) (select-keys payload [:add-tags :remove-tags])))
+    entry))
+
 (defn ctx-for
   "The guard context of `entry` for `event`: `off-ctx` when the guards are
-   off or the event writes neither doing, done nor a holder."
+   off or the event writes neither doing, done nor a holder. An update that
+   also edits tags is judged on the tags as the update writes them."
   ([entry event] (ctx-for entry event (default-ports)))
   ([entry event ports]
    (if (and entry (enabled?) (relevant? event))
-     (read-ctx entry (:sha (second event)) ports)
+     (read-ctx (as-written entry event) (:sha (second event)) ports)
      off-ctx)))
 
 (defn- triple-ctx-cofx [coeffects]
