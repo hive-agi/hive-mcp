@@ -181,7 +181,8 @@
 
 (def subscription-only-models
   "Model families reached only through their vendor's subscription (Claude
-   Max OAuth, the ChatGPT subscription, the Kimi subscription), never through
+   Max OAuth, the ChatGPT subscription, the Kimi subscription, the Gemini
+   subscription), never through
    an API key. Regex strings, matched case-insensitively anywhere in the model
    id. Every keyed OpenAI-compat entry refuses them unless it names its own
    :deny-models.
@@ -190,7 +191,8 @@
   ["claude" "anthropic" "^(opus|sonnet|haiku|fable)$"
    "(^|/)(openai-)?gpt-(?!oss)" "^openai/(?!gpt-oss)" "(^|/)(openai-)?o[1-9](-|$)"
    "chatgpt" "codex"
-   "kimi" "moonshot"])
+   "kimi" "moonshot"
+   "gemini"])
 
 (def seed-registry
   "Known LLM providers, as a SEED.
@@ -204,7 +206,8 @@
      :chatgpt-oauth    `:chatgpt`, the ChatGPT backend client, which takes the
                        codex login's OAuth token only.
      :subscription     a hive-agent subscription runtime of the same name
-                       (`:codex`, `:kimi`), run as its own CLI.
+                       (`:codex`, `:kimi`, `:gemini`), run as its own
+                       client or CLI.
    All others hit OpenAI-compat /v1/chat/completions endpoints.
 
    This is a SEED, not the definition: config `:llm-providers` extends,
@@ -229,6 +232,8 @@
    :codex         {:dispatch      :subscription
                    :secret-key    nil}
    :kimi          {:dispatch      :subscription
+                   :secret-key    nil}
+   :gemini        {:dispatch      :subscription
                    :secret-key    nil}
    :openrouter    {:api-url       "https://openrouter.ai/api/v1/chat/completions"
                    :secret-key    :openrouter-api-key

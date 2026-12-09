@@ -117,10 +117,11 @@
         expensive ["claude-sonnet-5" "claude-opus-4-8" "Claude-Opus-5-5" "anthropic/claude-opus-4-7"
                    "openai-gpt-6-sol" "openai-gpt-55-pro" "gpt-6-luna" "openai/gpt-5.5" "o3"
                    "openai-o4-mini" "openai/o3-mini" "kimi-k3" "kimi-k2-7-code"
-                   "moonshotai/kimi-k2.6" "moonshot-v1-8k"]
+                   "moonshotai/kimi-k2.6" "moonshot-v1-8k"
+                   "gemini-4-hydrogen" "gemini-3-8-flash" "google/gemini-4-hydrogen"]
         cheap     ["z-ai-glm-5-3-flash" "deepseek-v4-1-flash" "openai-gpt-oss-120b" "openai/gpt-oss-120b"
                    "qwen3-coder-480b-a35b-instruct-turbo" "mistral-small-3-2-24b-instruct"
-                   "deepseek/deepseek-v3.2" "z-ai/glm-5.1" "minimax/minimax-m2.7" "gemini-3-8-flash"]
+                   "deepseek/deepseek-v3.2" "z-ai/glm-5.1" "minimax/minimax-m2.7"]
         keyed     (for [[k e] reg :when (and (model/openai-compat? e) (:secret-key e))] k)]
 
     (testing "every keyed OpenAI-compat entry refuses the Claude, GPT and Kimi families"
@@ -134,13 +135,14 @@
         (is (nil? (policy/model-refusal reg k m)) (str k " " m))))
 
     (testing "a ling whose agent-type default is Venice sends the families to OAuth, never to Venice"
-      (doseq [[m oauth] [["gpt-6-sol" :chatgpt] ["kimi-k3" :kimi] ["claude-opus-4-8" :anthropic]]]
+      (doseq [[m oauth] [["gpt-6-sol" :chatgpt] ["kimi-k3" :kimi] ["claude-opus-4-8" :anthropic]
+                         ["gemini-4-hydrogen" :gemini]]]
         (let [{:keys [provider model]} (policy/resolve-routing
                                         reg {:model m :type-defaults {:provider :venice
                                                                       :model "z-ai-glm-5-3-flash"}})]
           (is (= oauth provider) m)
           (is (nil? (policy/model-refusal reg provider model)) m)))
-      (doseq [m ["openai-gpt-54" "venice:claude-opus-4-8" "venice:kimi-k3"]]
+      (doseq [m ["openai-gpt-54" "venice:claude-opus-4-8" "venice:kimi-k3" "venice:gemini-4-hydrogen"]]
         (let [{:keys [provider model]} (policy/resolve-routing
                                         reg {:model m :type-defaults {:provider :venice
                                                                       :model "z-ai-glm-5-3-flash"}})]
@@ -235,7 +237,8 @@
                                  :default-model "claude-sonnet-4-6"
                                  :model-aliases {"opus" "claude-opus-5-5" "sonnet" "claude-sonnet-5"}}
                      :chatgpt   {:dispatch :chatgpt-oauth :default-model "gpt-6-sol"}
-                     :kimi      {:dispatch :subscription :default-model "kimi-code/k3"})
+                     :kimi      {:dispatch :subscription :default-model "kimi-code/k3"}
+                     :gemini    {:dispatch :subscription :default-model "gemini-4-hydrogen"})
         route #(policy/resolve-routing reg {:model %
                                             :type-defaults {:provider :alpha :model "alpha-9"}})]
     (testing "every subscription-only family lands on its OAuth entry, over the type default"
@@ -255,7 +258,14 @@
                ["codex-mini-latest"    {:provider :chatgpt :model "codex-mini-latest"}]
                ["kimi"                 {:provider :kimi :model "kimi-code/k3"}]
                ["kimi-k2-7-code"       {:provider :kimi :model "kimi-k2-7-code"}]
-               ["moonshotai/kimi-k2"   {:provider :kimi :model "moonshotai/kimi-k2"}]]]
+               ["moonshotai/kimi-k2"   {:provider :kimi :model "moonshotai/kimi-k2"}]
+               ["gemini"               {:provider :gemini :model "gemini-4-hydrogen"}]
+               ["Google"               {:provider :gemini :model "gemini-4-hydrogen"}]
+               ["gemini-4-hydrogen"    {:provider :gemini :model "gemini-4-hydrogen"}]
+               ["google/gemini-3-pro"  {:provider :gemini :model "gemini-3-pro"}]
+               ["gemini/gemini-3-pro"  {:provider :gemini :model "gemini-3-pro"}]
+               ["google:gemini-3-pro"  {:provider :gemini :model "gemini-3-pro"}]
+               ["agy:gemini-4-hydrogen" {:provider :gemini :model "gemini-4-hydrogen"}]]]
         (is (= expected (route model)) model)))
 
     (testing "open-weight and unrelated models keep the type default"
@@ -269,17 +279,78 @@
       (is (= {:provider :anthropic :model "claude-opus-5-5"}
              (policy/resolve-routing reg {:provider :anthropic :model "opus"})))
       (is (= {:provider :kimi :model "kimi-code/k3"}
-             (policy/resolve-routing reg {:model "kimi:kimi"}))))
+             (policy/resolve-routing reg {:model "kimi:kimi"})))
+      (is (= {:provider :gemini :model "gemini-4-hydrogen"}
+             (policy/resolve-routing reg {:model "gemini:gemini-4-hydrogen"})))
+      (is (= {:provider :gemini :model "gemini-4-hydrogen"}
+             (policy/resolve-routing reg {:provider :gemini})))
+      (is (= {:provider :gemini :model "gemini-4-hydrogen"}
+             (policy/resolve-routing reg {:provider "gemini" :model "google"}))))
 
     (testing "explicit routing elsewhere is kept, and a keyed provider refuses it"
-      (doseq [m ["gpt-5.5" "chatgpt-4o-latest" "codex-mini-latest" "kimi" "opus" "claude"]]
+      (doseq [m ["gpt-5.5" "chatgpt-4o-latest" "codex-mini-latest" "kimi" "opus" "claude"
+                 "gemini" "gemini-4-hydrogen"]]
         (is (= {:provider :alpha :model m}
                (policy/resolve-routing reg {:provider :alpha :model m})))
         (is (some? (policy/model-refusal reg :alpha m)) m)))
 
     (testing "the OAuth entries themselves refuse nothing"
-      (doseq [p [:anthropic :chatgpt :kimi]]
+      (doseq [p [:anthropic :chatgpt :kimi :gemini]]
         (is (nil? (policy/model-refusal reg p "gpt-5.5")) (str p))))))
+
+(defn- spawn-verdict
+  "What `hive-mcp.agent.provider/resolve-provider-model` decides for REQUEST,
+   composed from the policy verbs it calls in order: the routing, then the
+   first refusal, or nil when every check passes."
+  [reg request]
+  (let [routed (policy/resolve-routing reg request)
+        {:keys [provider model]} routed]
+    {:routed  routed
+     :refusal (or (when provider (policy/validate-provider reg provider))
+                  (policy/unresolved-routing :ling routed)
+                  (policy/routing-refusal reg provider model)
+                  (policy/model-refusal reg provider model)
+                  (policy/unknown-model-refusal reg request routed))}))
+
+(deftest gemini-spawn-spellings-test
+  ;; Card 20261207145759-2c37c77c: each spelling below reached Venice (or
+  ;; "Unknown provider: gemini") with the ling agent-type defaulting to Venice.
+  (let [reg      (policy/overlay model/seed-registry
+                                 {:venice {:default-model    "deepseek-v4-1-flash"
+                                           :available-models ["deepseek-v4-1-flash"]}
+                                  :gemini {:default-model "gemini-4-hydrogen"}})
+        defaults {:provider "venice" :model "deepseek-v4-1-flash"}]
+    (testing "every spawn spelling routes to the Gemini subscription and passes every check"
+      (doseq [request [{:model "gemini-4-hydrogen"}
+                       {:model "gemini:gemini-4-hydrogen"}
+                       {:provider "gemini" :model "gemini-4-hydrogen"}
+                       {:model "gemini"}
+                       {:model "google/gemini-4-hydrogen"}
+                       {:model "agy:gemini-4-hydrogen"}]]
+        (is (= {:routed  {:provider :gemini :model "gemini-4-hydrogen"}
+                :refusal nil}
+               (spawn-verdict reg (assoc request :type-defaults defaults)))
+            (pr-str request))))
+
+    (testing "provider gemini with no model takes the agent-type default model, as kimi does,
+              and that Venice model is refused before the ling starts"
+      (is (= {:routed  {:provider :gemini :model "deepseek-v4-1-flash"}
+              :error   :model-unroutable-on-provider}
+             (let [{:keys [routed refusal]} (spawn-verdict reg {:provider      "gemini"
+                                                               :type-defaults defaults})]
+               {:routed routed :error (:error refusal)}))))
+
+    (testing "a keyed provider named explicitly refuses a Gemini model at spawn"
+      (is (= :model-denied-for-provider
+             (:error (:refusal (spawn-verdict reg {:model "venice:gemini-4-hydrogen"
+                                                   :type-defaults defaults}))))))
+
+    (testing "the bare alias needs the host's llm-providers.gemini.default-model"
+      (let [{:keys [routed refusal]} (spawn-verdict model/seed-registry
+                                                    {:model "gemini" :type-defaults defaults})]
+        (is (= :gemini (:provider routed)))
+        (is (= :model-not-configured (:error refusal)))
+        (is (some #{"llm-providers.gemini.default-model"} (:config-keys refusal)))))))
 
 (deftest unresolved-routing-test
   (testing "a resolved provider and model is not an error"

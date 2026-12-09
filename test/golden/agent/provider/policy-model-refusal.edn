@@ -107,7 +107,7 @@
    :model "codex",
    :pattern "codex",
    :fix
-   "Route codex through its own subscription (a bare claude-* model goes to :anthropic OAuth; ChatGPT and Kimi run on their subscription runtimes), or name llm-providers.openrouter.deny-models [...]"},
+   "Route codex through its own subscription (a bare claude-* model goes to :anthropic OAuth; ChatGPT, Kimi and Gemini run on their subscription runtimes), or name llm-providers.openrouter.deny-models [...]"},
   :in
   ({:anthropic
     {:dispatch :anthropic-oauth,

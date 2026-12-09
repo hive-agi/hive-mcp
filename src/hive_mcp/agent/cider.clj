@@ -150,7 +150,7 @@
    hive-mcp.agent.dispatch-backend namespace: the census freezes new
    namespaces under hive-mcp.agent). LLMBackend for the subscription clients
    that are not OpenAI-compat chat-completions endpoints (:anthropic :chatgpt
-   :codex :kimi; see `hive-mcp.agent.provider.model/seed-registry`). hive-mcp
+   :codex :kimi :gemini; see `hive-mcp.agent.provider.model/seed-registry`). hive-mcp
    does not depend on hive-agent: the LLMRouter is reached through a PORT, a
    `complete` fn of one canonical params map ({:messages :model :provider
    :tools}) returning the OpenAI-format assistant message.
@@ -160,7 +160,8 @@
   {:anthropic :anthropic
    :chatgpt   :chatgpt
    :codex     :chatgpt
-   :kimi      :kimi})
+   :kimi      :kimi
+   :gemini    :gemini})
 
 (defn router-key
   "The LLMRouter :provider key for registry provider `provider`, or nil when

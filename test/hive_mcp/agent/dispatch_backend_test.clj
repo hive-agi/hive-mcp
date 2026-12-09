@@ -55,7 +55,8 @@
     (doseq [[provider router-provider] [[:anthropic :anthropic]
                                         [:chatgpt   :chatgpt]
                                         [:codex     :chatgpt]
-                                        [:kimi      :kimi]]]
+                                        [:kimi      :kimi]
+                                        [:gemini    :gemini]]]
       (let [calls   (atom [])
             backend (cider/make-backend provider
                                         {:model    "m-1"
