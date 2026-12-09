@@ -2,11 +2,17 @@
   "The card triple core: declarations, evidence derivation, the switch, the
    three open choices, and the guard on each writer (move, update, claim,
    create) with the switch on and off."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.data.json :as json]
+            [clojure.test :refer [deftest is testing]]
+            [hive-mcp.swarm.datascript :as ds]
+            [hive-mcp.test.stub.memory-store :as ms]
             [hive-mcp.tools.kanban.events :as events]
+            [hive-mcp.tools.kanban.transitions :as kt]
             [hive-mcp.tools.kanban.triple :as triple]
             [hive-mcp.tools.kanban.update :as update]
-            [hive-mcp.tools.memory-kanban :as mk]))
+            [hive-mcp.tools.memory.crud :as mem-crud]
+            [hive-mcp.tools.memory-kanban :as mk]
+            [hive-mcp.vectordb.kanban-facade :as kanban-facade]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -67,6 +73,23 @@
     (is (= :none (:evidence (triple/evidence-state [{:check "a"}] nil (triple/tag-facts ["evidence:a@s1"]))))))
   (testing "nothing established is all evidence"
     (is (= :all (:evidence (triple/evidence-state [] nil []))))))
+
+(deftest a-verdict-or-evidence-tag-without-a-sha-is-no-fact
+  ;; Kills alone the mutant whose verdict pattern accepts a bare verdict:pass
+  ;; (it would otherwise hide behind established?'s sha comparison).
+  (is (= [] (triple/tag-facts ["verdict:pass" "verdict:pass@" "evidence:a" "evidence:a@" "verdict:fail@s1"])))
+  (is (= [{:check "verdict" :sha "s1" :stamp :tested :source :verdict}]
+         (triple/tag-facts ["verdict:pass" "verdict:pass@s1"]))))
+
+(deftest a-fact-without-a-sha-establishes-nothing
+  ;; Kills alone the mutant whose established? accepts a fact with a nil sha
+  ;; (it would otherwise hide behind tag-facts never producing one).
+  (doseq [f [{:check "a" :sha nil :stamp :tested :source :memory}
+             {:check "a" :sha nil :stamp :proven :source :tag}
+             {:check "verdict" :sha nil :stamp :tested :source :verdict}]]
+    (is (false? (triple/established? {:check "a" :kind :verdict :level :tested} "s1" [f])) (pr-str f)))
+  (is (true? (triple/established? {:check "a" :kind nil :level :tested} "s1"
+                                  [{:check "a" :sha "s1" :stamp :tested :source :memory}]))))
 
 (deftest requires-are-derived-from-the-required-cards-and-checks
   (let [done-dep (card "done" :establishes ["a"] :sha "s9" :tags ["evidence:a@s9"])
@@ -158,6 +181,60 @@
                (:rule (mk/create-triple-refusal {:establishes ["a"] :sha "s1"} {:status "done"} no-ports))))
         (is (nil? (mk/create-triple-refusal {:requires ["dep"]} {:status "todo"} no-ports)))))))
 
+(deftest a-one-call-close-reads-the-tags-the-update-writes
+  ;; `kanban update new_status=done add_tags=[verdict:pass@<sha>]` in ONE call:
+  ;; the guard judges the card as the update leaves it, not as it was.
+  (let [entry (card "review" :establishes [{:check "review" :kind :verdict}] :sha "s1")
+        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done"
+                                            :add-tags add :remove-tags rm}])
+        run   (fn [e]
+                (update/update-fx {:kanban/entry entry :kanban/project-id "hive-mcp"
+                                   :kanban/claim-ctx {}
+                                   :kanban/triple-ctx (triple/ctx-for entry e no-ports)}
+                                  e))]
+    (binding [triple/*enabled?* true]
+      (testing "the verdict tag added in the same call is the evidence"
+        (let [fx (run (ev ["verdict:pass@s1"] []))]
+          (is (nil? (:kanban/triple-refused fx)))
+          (is (= "done" (get-in fx [:kanban/facade-update :payload :content :status])))
+          (is (= "s1" (get-in fx [:kanban/facade-update :payload :content :closed-sha])))
+          (is (some #{"verdict:pass@s1"} (get-in fx [:kanban/facade-update :payload :tags])))))
+      (testing "a verdict for another sha, or a bare verdict, is still refused"
+        (is (= :establishes-evidence (refused (run (ev ["verdict:pass@s2"] [])))))
+        (is (= :establishes-evidence (refused (run (ev ["verdict:pass"] []))))))
+      (testing "evidence removed in the same call no longer counts"
+        (let [held (update entry :tags conj "verdict:pass@s1")
+              e    (ev [] ["verdict:pass@s1"])
+              fx   (update/update-fx {:kanban/entry held :kanban/project-id "hive-mcp" :kanban/claim-ctx {}
+                                      :kanban/triple-ctx (triple/ctx-for held e no-ports)}
+                                     e)]
+          (is (= :establishes-evidence (refused fx))))))
+    (binding [triple/*enabled?* false]
+      (testing "off, the context reads nothing and is the off context"
+        (is (= triple/off-ctx (triple/ctx-for entry (ev ["verdict:pass@s1"] [])
+                                                     {:get-entry (fn [_] (throw (ex-info "read" {})))
+                                                      :evidence-entries (fn [_ _] (throw (ex-info "read" {})))})))))))
+
+(deftest a-one-call-close-at-the-boundary
+  ;; dispatch-update! with the real coeffects over the stub memory store.
+  (let [review {:id "t9" :type "note" :tags ["kanban" "review" "priority-medium" "scope:project:p"]
+                :content {:task-type "kanban" :title "T" :status "review" :priority "medium"
+                          :establishes [{:check "review" :kind "verdict"}] :sha "s1"}}
+        close  (fn [on? tag]
+                 (ms/with-stub-store
+                   (fn []
+                     (ms/install! (ms/->stub [review]))
+                     (binding [triple/*enabled?* on?]
+                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag]
+                                                 :directory "/tmp/kanban-triple-test"})))))]
+    (let [ok (close true "verdict:pass@s1")]
+      (is (nil? (:error ok)))
+      (is (= "s1" (get-in ok [:ok :kanban/facade-update :payload :content :closed-sha]))))
+    (is (= :kanban/triple-refused (:error (close true "verdict:pass@s2"))))
+    (let [off (close false "verdict:pass@s2")]
+      (is (nil? (:error off)) "off, nothing is guarded")
+      (is (nil? (get-in off [:ok :kanban/facade-update :payload :content :closed-sha]))))))
+
 (deftest off-the-guards-change-nothing
   (binding [triple/*enabled?* false]
     (let [unmet (card "todo" :requires ["dep"] :establishes ["a"])
@@ -192,3 +269,84 @@
     (is (= :kanban/triple-refused (:error res)))
     (is (= ["a"] (:missing res)))
     (is (= "m" (:message res)))))
+
+;; -----------------------------------------------------------------------------
+;; Create: the card content written, switch off (as staging) and on
+;; -----------------------------------------------------------------------------
+
+(defn- staging-card-content
+  "Oracle: `create-card-content` as staging 130bf077 had it. A create there
+   wrote no card triple, whatever the call carried."
+  [{:keys [title status priority context description now]}]
+  (cond-> {:task-type "kanban" :title title :status status
+           :priority priority :created now
+           :started nil :context context}
+    description (assoc :description description)))
+
+(def ^:private now "2026-12-08T00:00:00")
+
+(def ^:private create-inputs
+  "Create calls carrying every shape of :requires, :establishes and :sha
+   (absent, empty, blank, given), with and without a body, into each status."
+  (for [requires    [nil [] ["dep"] [{:check "k" :sha "s"}] '("c1" "c2")]
+        establishes [nil [] ["a"] [{:check "review" :kind "verdict"}] '("a" "b")]
+        sha         [nil "" "s1"]
+        description [nil "body"]
+        status      ["todo" "doing" "review" "done"]]
+    {:params (cond-> {:title "t" :context "ctx"}
+               (some? requires)    (assoc :requires requires)
+               (some? establishes) (assoc :establishes establishes)
+               (some? sha)         (assoc :sha sha)
+               description         (assoc :description description))
+     :cctx   {:eff-dir "/tmp" :eff-agent "a" :priority "medium" :status status
+              :project-id "hive-mcp" :idem-key nil}}))
+
+(defn- written-content
+  "The card content `persist-card!` hands the store for `params`, `cctx`:
+   the JSON written, read back."
+  [params cctx]
+  (let [seen (atom nil)]
+    (with-redefs [mem-crud/handle-add          (fn [m] (reset! seen (:content m)) {:type "text" :text "new-id"})
+                  kanban-facade/active-key     (constantly :kanban)
+                  kt/kanban-timestamp          (constantly now)
+                  ds/register-kanban-movement! (fn [_] nil)]
+      (#'mk/persist-card! params cctx))
+    (some-> @seen json/read-str)))
+
+(defn- expected-content
+  "The content a create of `params` must write: staging's, plus the card
+   triple when `triple?`."
+  [params {:keys [status priority]} triple?]
+  (let [{:keys [requires establishes sha]} params]
+    (-> (staging-card-content {:title (:title params) :status status :priority priority
+                               :context (:context params)
+                               :description (mk/create-description params) :now now})
+        (cond->
+          (and triple? (seq requires))          (assoc :requires (vec requires))
+          (and triple? (seq establishes))       (assoc :establishes (vec establishes))
+          (and triple? (string? sha) (seq sha)) (assoc :sha sha))
+        json/write-str
+        json/read-str)))
+
+(defn- create-diffs [triple?]
+  (remove (fn [{:keys [params cctx]}]
+            (= (expected-content params cctx triple?) (written-content params cctx)))
+          create-inputs))
+
+(deftest create-writes-the-staging-card-content-when-off
+  (is (= 600 (count create-inputs)))
+  (binding [triple/*enabled?* false]
+    (let [diffs (create-diffs false)]
+      (is (empty? diffs) (str (count diffs) " creates differ from staging, first: "
+                              (pr-str (first diffs)))))))
+
+(deftest create-stores-the-card-triple-when-on
+  (binding [triple/*enabled?* true]
+    (let [diffs (create-diffs true)]
+      (is (empty? diffs) (str (count diffs) " creates differ, first: " (pr-str (first diffs)))))
+    (testing "a stored triple is what the guard reads back"
+      (let [c (written-content {:title "t" :requires ["dep"] :establishes ["a"] :sha "s1"}
+                               {:status "todo" :priority "medium" :project-id "hive-mcp"})]
+        (is (= ["dep"] (get c "requires")))
+        (is (= ["a"] (get c "establishes")))
+        (is (= "s1" (get c "sha")))))))
