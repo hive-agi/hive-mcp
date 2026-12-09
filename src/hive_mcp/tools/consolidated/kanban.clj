@@ -260,6 +260,12 @@
                                         :description "[list] Filter by task status. status=\"all\" returns EVERY status, done included: with tags, one call is a run's result table (list tags=[run:<id>] status=all). Without status (with hive-knowledge mounted) the default board hides done cards. [create] Initial status (not all)."}
                               "title" {:type "string"
                                        :description "[create|update] Task title. On update a non-blank value replaces the current title in place — entry id, KG edges, status and scope are preserved."}
+                              "sha" {:type "string"
+                                     :description "[create|update] The commit a card's evidence is for. On update new_status=done it names the sha the card is judged on (card-triple guard, when switched on: every check the card establishes needs evidence on that sha, read from evidence:<check>@<sha> or verdict:pass@<sha> tags and from memories tagged check:<c> sha:<s>)."}
+                              "requires" {:type "array"
+                                          :description "[create] Card triple: what must be established before the card moves into inprogress or is claimed: card ids (met when that card is done with all its evidence) or {check, sha} objects."}
+                              "establishes" {:type "array"
+                                             :description "[create] Card triple: the named checks (a name, or {check, kind, level}) that need evidence on the card's sha before it moves to done."}
                               "steal_claim" {:type "boolean"
                                              :description "[update] A move to inprogress claims the card for you (owner + since on the card); a card another live agent or coordinator claims is refused, naming the holder. true takes it over. todo/done clear the claim."}
                               "description" {:type "string"
