@@ -32,15 +32,17 @@
    The edit is applied to the moved entry. A move into `done` hands the
    completion hooks the entry as finally written. The edit's audit record
    rides `:kanban/edit-temporal-record`, beside the move's
-   `:kanban/temporal-record`. A move into doing whose claim is refused
-   (`events/move-fx`) answers that refusal alone: neither half is written.
-   Returns nil for a missing or non-kanban entry."
+   `:kanban/temporal-record`. A move into doing whose claim is refused, or
+   a move the card-triple guard refuses (`events/move-fx`), answers that
+   refusal alone: neither half is written. `:sha` names the commit a move
+   into done is judged on. Returns nil for a missing or non-kanban entry."
   [{:keys [:kanban/entry] :as coeffects}
    [_ {:keys [task-id new-status title description append-description priority agent-id owner steal-claim?
-              add-tags remove-tags]}]]
+              add-tags remove-tags sha]}]]
   (when-let [move (events/move-fx coeffects [:kanban/move {:task-id task-id :new-status new-status
-                                                           :owner owner :steal-claim? steal-claim?}])]
-    (if (:kanban/claim-refused move)
+                                                           :owner owner :steal-claim? steal-claim?
+                                                           :sha sha}])]
+    (if (or (:kanban/claim-refused move) (:kanban/triple-refused move))
       move
       (let [{moved-content :content moved-tags :tags}
             (get-in move [:kanban/facade-update :payload])
@@ -74,7 +76,8 @@
    :kanban/update
    [(cofx/inject-cofx :kanban/entry)
     (cofx/inject-cofx :kanban/project-id)
-    (cofx/inject-cofx :kanban/claim-ctx)]
+    (cofx/inject-cofx :kanban/claim-ctx)
+    (cofx/inject-cofx :kanban/triple-ctx)]
    update-fx)
   true)
 
