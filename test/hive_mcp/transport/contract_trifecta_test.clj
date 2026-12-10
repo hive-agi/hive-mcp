@@ -43,9 +43,11 @@
    :exempt {}})
 
 (deftest transport-gate-is-not-vacuous
+  ;; Retiring the pre-1.0 A2A implementation removes fourteen contracted
+  ;; functions; the remaining transport tree must still be fully covered.
   (let [r (coverage/coverage {:paths ["src/hive_mcp/transport"]})]
-    (is (= 113 (count (:universe r))))
-    (is (= 113 (count (:covered r))))))
+    (is (= 99 (count (:universe r))))
+    (is (= 99 (count (:covered r))))))
 
 (deftest swarm-gate-covers-task-dispatch
   (let [r (coverage/coverage {:paths ["src/hive_mcp/scheduler/task_dispatch.clj"]})]
