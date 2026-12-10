@@ -17,6 +17,7 @@
             [hive-mcp.tools.core :refer [mcp-error]]
             [malli.core :as m]
             [hive-mcp.agent.ling.spawn :as ling-spawn]
+            [hive-mcp.extensions.effort :as effort]
             [clojure.data.json :as json]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -24,6 +25,18 @@
 
 (def ^:private deprecated-aliases
   {:list :status})
+
+(def ^:private effort-property
+  "The spawn `effort` inputSchema property: a string whose enum is the levels
+   `hive-mcp.extensions.effort` answers at load, or an unenumerated string
+   when none are registered."
+  (cond-> {:type "string"
+           :description (str "[spawn] Reasoning effort level for the ling's model requests "
+                             "(the canonical levels the headless backend names). "
+                             "An unknown level is refused at spawn, never silently dropped. "
+                             "Reaches the backend's spawn ctx as :effort; a backend that "
+                             "cannot carry it reports that it ignores it.")}
+    (effort/enum) (assoc :enum (effort/enum))))
 
 (defn- wrap-deprecated
   [alias-kw canonical-kw handler-fn]
@@ -174,6 +187,7 @@
                               "tier" {:type "string"
                                       :enum ["cheap" "frontier"]
                                       :description "[spawn] Economy role. cheap delegates model selection to configured ling defaults; frontier permits explicit model selection. Omit to preserve legacy direct-spawn behavior."}
+                              "effort" effort-property
                               "token_budget" {:type "integer"
                                                :description "[spawn] Context-reconstruction token ceiling for this ling."}
                               "turn_budget" {:type "object"
@@ -227,7 +241,7 @@
                               ;; batch-spawn params
                               "operations" {:type "array"
                                             :items {:type "object"}
-                                            :description "Array of spawn parameter objects for batch-spawn. Each object: {type, name, cwd, presets, model, task, spawn_mode, parent, kanban_task_id, llm_retries, resume, chat_run_id, token_budget, turn_budget, time_budget_ms}"}
+                                            :description "Array of spawn parameter objects for batch-spawn. Each object: {type, name, cwd, presets, model, effort, task, spawn_mode, parent, kanban_task_id, llm_retries, resume, chat_run_id, token_budget, turn_budget, time_budget_ms}"}
                               "parallel" {:type "boolean"
                                           :description "Run batch operations in parallel (default: false)"}
                               "project_id" {:type "string"
