@@ -45,8 +45,9 @@
     ;; response-error?, fallback-answer) (#780)
     ;; 156 = 154 + memory-kanban compact-view, compact? (RS2-K1 kanban get
     ;; verbosity=compact)
-    (is (= 156 (count (:universe report))) "every public defn of the batch")
-    (is (= 156 (count (:covered report))))))
+    ;; 157 = 156 + memory-kanban create-triple-refusal (CBC-CARD-TRIPLE-IMPL)
+    (is (= 157 (count (:universe report))) "every public defn of the batch")
+    (is (= 157 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss
