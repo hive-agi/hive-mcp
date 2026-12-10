@@ -155,7 +155,7 @@
   (let [{:keys [agent-ops kanban-ops config directory clock-fn]} resources
         {:keys [spawn-fn dispatch-fn wait-ready-fn]} agent-ops
         {:keys [update-fn]} kanban-ops
-        {:keys [max-slots presets spawn-mode model
+        {:keys [max-slots presets spawn-mode model effort
                 preset seeds ctx-refs kg-node-ids]} config
         tasks          (get-in data [:survey-result :tasks] [])
         context-result (:context-result data)
@@ -169,6 +169,7 @@
                          :update-fn      update-fn}
                   spawn-mode     (assoc :spawn-mode spawn-mode)
                   model          (assoc :model model)
+                  effort         (assoc :effort effort)
                   preset         (assoc :preset preset)
                   seeds          (assoc :seeds seeds)
                   ctx-refs       (assoc :ctx_refs ctx-refs)

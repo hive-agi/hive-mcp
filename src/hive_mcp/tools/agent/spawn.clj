@@ -11,6 +11,7 @@
             [hive-mcp.agent.ling.lifecycle :as lifecycle]
             [hive-mcp.transport.spawn :as spawn-chain]
             [hive-mcp.agent.type-registry :as agent-type-registry]
+            [hive-mcp.extensions.effort :as effort]
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
             [hive-mcp.agent.openrouter :as llm-registry]
             [hive-mcp.agent.provider.preflight :as provider-preflight]
@@ -258,8 +259,13 @@
 (defn loop-opts
   "Validate the loop params of a spawn request once, by SpawnLoopParams, and
    return them as ling opts: {:llm-retries n :resume {...} :chat-run-id s
-   :turn-budget {...} :time-budget-ms n}, absent keys omitted. A malformed
-   value throws ex-info with the humanized errors.
+   :turn-budget {...} :time-budget-ms n :effort kw}, absent keys omitted. A
+   malformed value throws ex-info with the humanized errors.
+
+   :effort is the canonical reasoning-effort level, validated against the
+   headless backend's own vocabulary (see `hive-mcp.extensions.effort`): an unknown
+   level throws :reasoning/invalid-effort, never silently dropped. It rides
+   the ling ctx to the headless backend the way :turn-budget does.
 
    :time-budget-ms is the run's wall-clock budget (see time-budget-opt); it
    rides the ling ctx to the headless backend the way :turn-budget does.
@@ -277,19 +283,35 @@
    (let [{:keys [llm_retries resume chat_run_id]}
          (coerce-loop-params (select-keys params [:llm_retries :resume :chat_run_id]))
          turn-budget (turn-budget-opt normalize (:turn_budget params))
-         time-budget (time-budget-opt (:time_budget_ms params))]
+         time-budget (time-budget-opt (:time_budget_ms params))
+         effort-level (effort/validate (effort/order) (:effort params))]
      (cond-> {}
        llm_retries (assoc :llm-retries llm_retries)
        resume      (assoc :resume (resume->backend resume))
        chat_run_id (assoc :chat-run-id chat_run_id)
        turn-budget (assoc :turn-budget turn-budget)
-       time-budget (assoc :time-budget-ms time-budget)))))
+       time-budget (assoc :time-budget-ms time-budget)
+       effort-level (assoc :effort effort-level)))))
 
 (defn normalize-resume
   "The MCP `resume` object as the kebab map the headless backend reads:
    {:run-id str :at {:seq n}|{:turn t}|absent :prompt str?}. nil in, nil out."
   [v]
   (:resume (loop-opts {:resume v})))
+
+(defn effort-refusal
+  "Pure: an error message when OPTS carry an :effort that the resolved spawn
+   MODE cannot carry, else nil. CAPABILITIES is the set MODE's headless
+   backend declared at registration, nil when MODE is no registered headless
+   backend (a terminal mode such as claude or vterm), which has no reasoning
+   effort control."
+  [mode opts capabilities]
+  (when (and (some? (:effort opts)) (nil? capabilities))
+    (str "effort needs a headless backend; this spawn resolved to " (pr-str mode)
+         ", which has no reasoning effort control and would drop it. Retry with "
+         "spawn_mode=\"headless\" or omit effort.")))
+
+(m/=> effort-refusal [:=> [:cat :any [:maybe :map] [:maybe set?]] [:maybe :string]])
 
 (defn chat-point-refusal
   "Pure: an error message when OPTS carry chat-point params that the
@@ -692,6 +714,7 @@
        :requested-model requested-model :available-models available-models
        :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
        :token-budget token-budget :loop-params loop-params :brief brief
+       :effort (:effort loop-params)
        :brief-source brief-source
        :tier-route tier-choice
        :seed-model seed-model :seed-provider seed-provider :agent-id agent-id
@@ -784,6 +807,10 @@
   (when-let [refusal (chat-point-refusal mode loop-params
                                          (headless-registry/headless-capabilities mode))]
     (throw (ex-info refusal {:spawn-mode mode})))
+  (when-let [refusal (effort-refusal mode loop-params
+                                     (headless-registry/headless-capabilities mode))]
+    (throw (ex-info refusal {:spawn-mode mode :error :reasoning/effort-unsupported
+                             :effort (:effort loop-params)})))
   (when-let [refusal (editor-preflight-refusal mode *editor-reachable?*)]
     (throw (ex-info refusal {:spawn-mode mode :fallback "headless"}))))
 
@@ -832,7 +859,7 @@
 (defn- log-spawned-ling!
   [{:keys [agent-id slave-id parent mode routed-provider routed-model choice
            seed-model seed-provider worker-tier token-budget brief params presets-vec
-           project-id]}]
+           project-id effort]}]
   (log/info "Spawned ling" {:requested-id agent-id :slave-id slave-id :parent parent
                             :spawn-mode mode :provider routed-provider :model routed-model
                             :routed? (some? choice) :requested-model seed-model
@@ -843,7 +870,7 @@
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
            seed-model seed-provider token-budget brief params presets-vec project-id
-           child-grant run-id brief-source tier-route]}]
+           child-grant run-id brief-source tier-route effort]}]
   (mcp-json
    (cond-> {:success true :agent-id slave-id :type :ling :parent parent
             :spawn-mode mode :provider routed-provider :model routed-model
@@ -852,6 +879,7 @@
             :task-attached (some? brief) :cwd (:cwd params) :presets presets-vec
             :project-id project-id}
      choice (assoc :router-choice (select-keys choice [:pool :strategy :work-class]))
+     effort (assoc :effort effort)
      child-grant (assoc :grant child-grant)
      run-id (assoc :run-id run-id)
      (:kanban_task_id params) (assoc :kanban-task-id (:kanban_task_id params))
@@ -939,7 +967,8 @@
    [:resume {:optional true} ResumeBackend]
    [:chat-run-id {:optional true} [:string {:min 1}]]
    [:turn-budget {:optional true} :map]
-   [:time-budget-ms {:optional true} pos-int?]])
+   [:time-budget-ms {:optional true} pos-int?]
+   [:effort {:optional true} [:maybe :keyword]]])
 
 (def SpawnMode
   "A spawn mode keyword (open: addons register more), or nil."
