@@ -83,6 +83,11 @@
         ;; Schema validation (malli)
         metosin/malli {:mvn/version "0.20.2"}
 
+        ;; propolis: the single source of the agent wire contracts. The MCP
+        ;; HTTP, WebSocket and stdio-bridge transports build their JSON-RPC
+        ;; envelopes through propolis.core.jsonrpc.
+        io.github.hive-agi/propolis {:mvn/version "0.1.3"}
+
         ;; Chroma is the hive-chroma IAddon (github.com/hive-agi/hive-chroma),
         ;; which carries clojure-chroma-client. Like every backend it is NOT
         ;; declared here: a deployment supplies it via local.deps.edn.
@@ -139,7 +144,7 @@
         ;; local.deps.edn :local/root override.
         ;; 1.0.0: the ports carry a published stability promise, which is what
         ;; lets this host make one of its own. See hive-spi's CHANGELOG.
-        io.github.hive-agi/hive-spi {:mvn/version "1.4.21"}
+        io.github.hive-agi/hive-spi {:mvn/version "1.5.5"}
 
         ;; NO CONCRETE BACKEND BELONGS HERE. hive-milvus / hive-qdrant /
         ;; clj-qdrant depend on hive-mcp for their addon surface, so declaring

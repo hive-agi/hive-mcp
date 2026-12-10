@@ -229,6 +229,11 @@
 (def ^:private default-list-limit 25)
 (def ^:private default-find-runs 50)
 
+(defn- trimmed-param
+  "The param `k` of `params` as trimmed non-blank text, or nil."
+  [params k]
+  (some-> (get params k) str str/trim not-empty))
+
 (defn- with-limit
   "Coerce `limit` (default `default`) to a positive int, then call `f`."
   [value param default f]
@@ -308,22 +313,40 @@
              :run_id   (get latest (:agent-id row))}
       status (assoc :status (subs (str status) 1)))))
 
-(defn- list-response [source parents runs params now-ms]
+(defn- with-listing
+  "Coerce the listing filters and `limit` (default 25) of `params`, then
+   call `f` with the filter opts and the limit. A bad param is an MCP error
+   naming it."
+  [params now-ms f]
   (with-filters params now-ms
     (fn [opts]
       (with-limit (:limit params) :limit default-list-limit
-        (fn [limit]
-          (let [res (select-runs source parents opts)]
-            (if-not (r/ok? res)
-              (tcore/mcp-error (err-message res))
-              (let [matched (:ok res)
-                    page    (take limit matched)
-                    latest  (if (seq page) (latest-runs runs) {})
-                    ;; one read per agent per call: a store is never opened twice
-                    summary (memoize #(run-summary source %))]
-                (tcore/mcp-json {:transcripts (mapv #(list-row summary parents latest %) page)
-                                 :count       (count page)
-                                 :matched     (count matched)})))))))))
+        (fn [limit] (f opts limit))))))
+
+(defn- result->json
+  "The MCP envelope of a Result: its ok value as JSON, its error as text."
+  [res]
+  (if (r/ok? res)
+    (tcore/mcp-json (:ok res))
+    (tcore/mcp-error (err-message res))))
+
+(defn- list-body
+  "The wire body of a listing page: each of the first `limit` `matched` rows
+   with its run summary, read once per agent so a store is never opened
+   twice, and its newest run id."
+  [source parents runs matched limit]
+  (let [page    (take limit matched)
+        latest  (if (seq page) (latest-runs runs) {})
+        summary (memoize #(run-summary source %))]
+    {:transcripts (mapv #(list-row summary parents latest %) page)
+     :count       (count page)
+     :matched     (count matched)}))
+
+(defn- list-response [source parents runs params now-ms]
+  (with-listing params now-ms
+    (fn [opts limit]
+      (result->json (r/map-ok (select-runs source parents opts)
+                              #(list-body source parents runs % limit))))))
 
 ;; =============================================================================
 ;; runs: chat-point runs a spawn's resume can continue
@@ -344,23 +367,28 @@
      :tip          (when tip (select-keys tip [:seq :turn]))
      :ended        (boolean (:ended? tip))}))
 
+(defn- runs-body
+  "The wire body of a runs page: the chat-point run summaries `rows`
+   filtered by `opts` (parent-annotated when a parent filter asks for it,
+   created standing in for modified), the first `limit` with their tips."
+  [runs parents rows opts limit]
+  (let [rows    (map #(cond-> (assoc % :modified (:created %))
+                        (:parent opts)
+                        (assoc :parent (some->> (:agent-id %) (src/parent-of parents))))
+                     rows)
+        matched (ti/select-listing rows opts)
+        page    (take limit matched)]
+    {:runs    (mapv #(run-wire runs parents %) page)
+     :count   (count page)
+     :matched (count matched)}))
+
 (defn- runs-response [runs parents params now-ms]
-  (with-filters params now-ms
-    (fn [opts]
-      (with-limit (:limit params) :limit default-list-limit
-        (fn [limit]
-          (let [res ((:list-runs runs))]
-            (if-not (r/ok? res)
-              (tcore/mcp-error (str "transcript runs: chat-point store unreadable: " (err-message res)))
-              (let [rows    (map #(cond-> (assoc % :modified (:created %))
-                                    (:parent opts)
-                                    (assoc :parent (some->> (:agent-id %) (src/parent-of parents))))
-                                 (:ok res))
-                    matched (ti/select-listing rows opts)
-                    page    (take limit matched)]
-                (tcore/mcp-json {:runs    (mapv #(run-wire runs parents %) page)
-                                 :count   (count page)
-                                 :matched (count matched)})))))))))
+  (with-listing params now-ms
+    (fn [opts limit]
+      (let [res ((:list-runs runs))]
+        (if (r/ok? res)
+          (tcore/mcp-json (runs-body runs parents (:ok res) opts limit))
+          (tcore/mcp-error (str "transcript runs: chat-point store unreadable: " (err-message res))))))))
 
 ;; =============================================================================
 ;; find: cross-run full-text search
@@ -375,48 +403,55 @@
    :status (subs (str (:error res)) 1)
    :run_id (get latest (:agent-id row))})
 
+(defn- find-step
+  "One reduce step of `run-find` over the accumulator {:hits :scanned
+   :skipped}: reads `row` through `source` and adds its hits up to `limit`,
+   or lists it under :skipped when its store was not opened. Reduced once
+   `limit` hits are held, before reading the row."
+  [source needle {:keys [limit role tool]} {:keys [hits] :as acc} row]
+  (if (>= (count hits) limit)
+    (reduced acc)
+    (let [res (src/read-entries source (:agent-id row))
+          acc (update acc :scanned inc)]
+      (if (src/unopened? res)
+        (update acc :skipped conj [row res])
+        (let [found (ti/find-hits {:agent (:agent-id row) :run (:project-id row)}
+                                  (if (r/ok? res) (:ok res) []) needle {:role role :tool tool})]
+          (assoc acc :hits (into hits (take (- limit (count hits))) found)))))))
+
 (defn- run-find
   "Result<{:hits :runs-scanned :skipped}>: `needle-text` searched across the
    runs of `(:selection ctx)`, newest first, stopping at `(:limit ctx)` hits.
    A run whose store was not opened (busy/unknown) is listed under :skipped."
-  [source needle-text {:keys [selection limit role tool latest-fn]}]
+  [source needle-text {:keys [selection latest-fn] :as ctx}]
   (let [needle (ti/compile-needle needle-text)]
     (if (:error needle)
       (r/err :transcript/bad-query {:message (:error needle)})
-      (let [[hits scanned skipped]
-            (reduce (fn [[hits n skipped] row]
-                      (if (>= (count hits) limit)
-                        (reduced [hits n skipped])
-                        (let [res (src/read-entries source (:agent-id row))]
-                          (if (src/unopened? res)
-                            [hits (inc n) (conj skipped [row res])]
-                            (let [es    (if (r/ok? res) (:ok res) [])
-                                  found (ti/find-hits {:agent (:agent-id row) :run (:project-id row)}
-                                                      es needle {:role role :tool tool})]
-                              [(into hits (take (- limit (count hits))) found) (inc n) skipped])))))
-                    [[] 0 []]
-                    selection)
+      (let [{:keys [hits scanned skipped]}
+            (reduce #(find-step source needle ctx %1 %2) {:hits [] :scanned 0 :skipped []} selection)
             latest (if (and (seq skipped) latest-fn) (latest-fn) {})]
         (r/ok (cond-> {:hits hits :count (count hits) :runs-scanned scanned}
                 (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped))))))))
 
+(defn- find-ctx
+  "The run-find context of a find call: the selected listing rows, the hit
+   limit, the role and tool filters and the newest-run lookup."
+  [runs-port params selection limit]
+  {:selection selection :limit limit
+   :latest-fn #(latest-runs runs-port)
+   :role      (trimmed-param params :role)
+   :tool      (trimmed-param params :tool)})
+
 (defn- find-response [source parents runs-port params now-ms]
-  (with-filters params now-ms
-    (fn [opts]
-      (with-limit (:limit params) :limit default-list-limit
-        (fn [limit]
-          (with-limit (:runs params) :runs default-find-runs
-            (fn [runs]
-              (let [sel (select-runs source parents (assoc opts :limit runs))]
-                (if-not (r/ok? sel)
-                  (tcore/mcp-error (err-message sel))
-                  (run-query source
-                             (tq/transcript-query :query/find {:query (str (:query params))})
-                             {:selection (:ok sel) :limit limit
-                              :latest-fn #(latest-runs runs-port)
-                              :role (some-> (:role params) str str/trim not-empty)
-                              :tool (some-> (:tool params) str str/trim not-empty)}
-                             tcore/mcp-json))))))))))
+  (with-listing params now-ms
+    (fn [opts limit]
+      (with-limit (:runs params) :runs default-find-runs
+        (fn [runs]
+          (result->json
+           (r/bind (select-runs source parents (assoc opts :limit runs))
+                   #(execute-query source
+                                   (tq/transcript-query :query/find {:query (str (:query params))})
+                                   (find-ctx runs-port params % limit)))))))))
 
 ;; =============================================================================
 ;; card: the exchanges of one kanban card (list|find card=<id>)
@@ -500,6 +535,65 @@
                (or (nil? tool) (some #{tool} (ti/entry-tool-names e))))
       [])))
 
+(defn- card-hits
+  "Pure: {:aid :e :hits} of every card entry the filters `f`
+   ({:needle :role :tool}) select from the ok `reads`, in time order
+   (entries without a timestamp last)."
+  [selection reads {:keys [needle role tool]}]
+  (sort-by (fn [{:keys [aid e]}]
+             [(or (ti/entry-timestamp e) Long/MAX_VALUE) aid (or (ti/entry-turn e) 0)])
+           (for [[aid read] reads
+                 :when (r/ok? read)
+                 e     (tcard/card-entries selection aid (:ok read))
+                 :let  [hits (card-entry-hits needle role tool aid e)]
+                 :when hits]
+             {:aid aid :e e :hits hits})))
+
+(defn- card-hit-wire
+  "Wire row of one card hit: the entry in `mode`, its agent, its time, and
+   its snippets when it has any."
+  [mode {:keys [aid e hits]}]
+  (cond-> (assoc (format-entry-compact e mode) :agent aid)
+    (ti/entry-timestamp e) (assoc :at (ti/iso (ti/entry-timestamp e)))
+    (seq hits)             (assoc :snippets (mapv :snippet hits))))
+
+(defn- unread-rows
+  "Wire rows of the failed `reads` whose read `pick?` admits."
+  [selection reads pick?]
+  (vec (for [[aid read] reads
+             :when (and (not (r/ok? read)) (pick? read))]
+         {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))
+
+(defn- card-find-body
+  "Pure: the wire body of `find card=<id>` from the card read and the
+   compiled query `q` (nil when none)."
+  [{:keys [selection reads]} params q mode limit]
+  (let [found   (card-hits selection reads {:needle (:needle q)
+                                            :role   (trimmed-param params :role)
+                                            :tool   (trimmed-param params :tool)})
+        page    (mapv #(card-hit-wire mode %) (take limit found))
+        skipped (unread-rows selection reads src/unopened?)
+        missing (unread-rows selection reads (complement src/unopened?))]
+    (cond-> (assoc (card-header selection)
+                   :agents  (:agents selection)
+                   :entries page
+                   :count   (count page)
+                   :matched (count found))
+      q             (assoc :query (:text q))
+      (seq skipped) (assoc :skipped skipped)
+      (seq missing) (assoc :missing missing))))
+
+(defn- card-query
+  "Result<{:text :needle}|nil>: the compiled `query` of a card find, nil
+   when none is given."
+  [params]
+  (if-let [q (trimmed-param params :query)]
+    (let [needle (ti/compile-needle q)]
+      (if (:error needle)
+        (r/err :transcript/bad-query {:message (:error needle)})
+        (r/ok {:text q :needle needle})))
+    (r/ok nil)))
+
 (defn- card-find-response
   "`find card=<id>`: the card's entries across its agents in time order
    (entries without a timestamp last), `query` optional. Each entry: agent,
@@ -507,44 +601,12 @@
    of `query` when one is given. Agents whose store was not opened are
    under :skipped; agents with no transcript under :missing."
   [source cards runs params card-id mode limit]
-  (let [q      (some-> (:query params) str str/trim not-empty)
-        needle (when q (ti/compile-needle q))]
-    (if (:error needle)
-      (tcore/mcp-error (:error needle))
-      (let [res (read-card source cards runs card-id)]
-        (if-not (r/ok? res)
-          (tcore/mcp-error (err-message res))
-          (let [{:keys [selection reads]} (:ok res)
-                role  (some-> (:role params) str str/trim not-empty)
-                tool  (some-> (:tool params) str str/trim not-empty)
-                found (for [[aid read] reads
-                            :when (r/ok? read)
-                            e     (tcard/card-entries selection aid (:ok read))
-                            :let  [hits (card-entry-hits needle role tool aid e)]
-                            :when hits]
-                        {:aid aid :e e :hits hits})
-                found (sort-by (fn [{:keys [aid e]}]
-                                 [(or (ti/entry-timestamp e) Long/MAX_VALUE) aid (or (ti/entry-turn e) 0)])
-                               found)
-                page  (mapv (fn [{:keys [aid e hits]}]
-                              (cond-> (assoc (format-entry-compact e mode) :agent aid)
-                                (ti/entry-timestamp e) (assoc :at (ti/iso (ti/entry-timestamp e)))
-                                (seq hits)             (assoc :snippets (mapv :snippet hits))))
-                            (take limit found))
-                bad   (remove (fn [[_ read]] (r/ok? read)) reads)]
-            (tcore/mcp-json
-             (cond-> (assoc (card-header selection)
-                            :agents  (:agents selection)
-                            :entries page
-                            :count   (count page)
-                            :matched (count found))
-               q (assoc :query q)
-               (some (fn [[_ read]] (src/unopened? read)) bad)
-               (assoc :skipped (vec (for [[aid read] bad :when (src/unopened? read)]
-                                      {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))
-               (some (fn [[_ read]] (not (src/unopened? read))) bad)
-               (assoc :missing (vec (for [[aid read] bad :when (not (src/unopened? read))]
-                                      {:agent aid :status (err-status read) :run_ids (runs-of selection aid)})))))))))))
+  (let [res (r/bind (card-query params)
+                    (fn [q] (r/map-ok (read-card source cards runs card-id)
+                                      #(card-find-body % params q mode limit))))]
+    (if (r/ok? res)
+      (tcore/mcp-json (:ok res))
+      (tcore/mcp-error (err-message res)))))
 
 ;; =============================================================================
 ;; digest: what a ling did
@@ -568,96 +630,169 @@
   (or (not (str/blank? (str parent)))
       (boolean (re-find #"[*?]" (str (or agent id))))))
 
-(defn- digest-response [source parents runs params now-ms]
-  (if-not (multi-digest? params)
-    (with-agent-id (or (:agent params) (:agent_id params) (:id params))
-      (fn [aid]
-        (run-query source (tq/transcript-query :query/digest {:agent-id aid})
-                   (comp tcore/mcp-json digest-projection))))
-    (with-filters params now-ms
-      (fn [opts]
-        (with-limit (:limit params) :limit default-list-limit
-          (fn [limit]
-            (let [sel (select-runs source parents (assoc opts :limit limit))]
-              (if-not (r/ok? sel)
-                (tcore/mcp-error (err-message sel))
-                ;; A run whose store was not opened is listed under :skipped
-                ;; with its reason; it never fails the whole digest.
-                (let [results (mapv (fn [row]
-                                      [row (execute-query source
-                                                          (tq/transcript-query :query/digest
-                                                                               {:agent-id (:agent-id row)}))])
-                                    (:ok sel))
-                      rows    (vec (keep (fn [[row res]]
-                                           (when (r/ok? res)
-                                             (assoc (ti/digest-row (:ok res)) :project (:project-id row))))
-                                         results))
-                      skipped (filterv (fn [[_ res]] (src/unopened? res)) results)
-                      latest  (if (seq skipped) (latest-runs runs) {})]
-                  (tcore/mcp-json (cond-> {:lings rows :count (count rows)}
-                                    (seq skipped)
-                                    (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res))
-                                                          skipped)))))))))))))
+(defn- single-digest
+  "The full digest of the one ling `params` names."
+  [source params]
+  (with-agent-id (or (:agent params) (:agent_id params) (:id params))
+    (fn [aid]
+      (run-query source (tq/transcript-query :query/digest {:agent-id aid})
+                 (comp tcore/mcp-json digest-projection)))))
 
-(defn- dispatch [{:keys [source parents runs cards now-ms]}
-                 {:keys [command agent-id agent_id id n turn full max_chars max-chars] :as params}]
-  (let [agent-id  (or agent-id agent_id id)
-        max-chars (or max_chars max-chars)
-        card      (card-param params)
-        by-card   (fn [f]
-                    (with-content-mode full max-chars
-                      (fn [mode]
-                        (with-limit (:limit params) :limit default-card-limit
-                          (fn [limit] (f mode limit))))))
-        by-agent  (fn [render]
-                    (with-agent-id agent-id
-                      (fn [aid]
-                        (run-query source (tq/transcript-query :query/by-agent {:agent-id aid})
-                                   #(render aid %)))))
-        listing   (fn [f]
-                    (with-content-mode full max-chars
-                      (fn [mode] (f #(entries-response %1 %2 mode)))))]
-    (case command
-      "help"   (tcore/mcp-json help-response)
-      "list"   (if card
-                 (card-list-response source cards runs card)
-                 (list-response source parents runs params (now-ms)))
-      "runs"   (runs-response runs parents params (now-ms))
-      ("find" "search") (if card
-                          (by-card #(card-find-response source cards runs params card %1 %2))
-                          (find-response source parents runs params (now-ms)))
-      "digest" (digest-response source parents runs params (now-ms))
-      "query"  (listing by-agent)
-      "stats"  (by-agent #(tcore/mcp-json (compute-stats %2 %1)))
-      "replay" (by-agent #(tcore/mcp-json {:markdown (format-replay %2 %1) :agent-id %1}))
-      ("report" "final")
-      (with-agent-id agent-id
-        (fn [aid]
-          (let [run-id (some-> (or (:run_id params) (:run-id params)) str str/trim not-empty)]
-            (run-query source
-                       (tq/transcript-query :query/report
-                                            (cond-> {:agent-id aid} run-id (assoc :run-id run-id)))
-                       {:known-runs (known-runs-of runs aid)}
-                       ;; the keyword status keeps its namespace on the wire,
-                       ;; as list-row does: "transcript/ambiguous-runs"
-                       #(tcore/mcp-json (cond-> % (:status %) (update :status (fn [s] (subs (str s) 1)))))))))
-      "tail"   (listing
-                (fn [render]
-                  (with-agent-id agent-id
-                    (fn [aid]
-                      (with-int-param n :n 10
-                        (fn [n]
-                          (run-query source (tq/transcript-query :query/tail {:agent-id aid :n n})
-                                     #(render aid %))))))))
-      "since"  (listing
-                (fn [render]
-                  (with-agent-id agent-id
-                    (fn [aid]
-                      (with-int-param turn :turn 0
-                        (fn [turn]
-                          (run-query source (tq/transcript-query :query/since {:agent-id aid :turn turn})
-                                     #(render aid %))))))))
-      (tcore/mcp-error (str "Unknown transcript command: " command)))))
+(defn- digest-results
+  "[[row digest-result] ...]: one digest query per selected row."
+  [source rows]
+  (mapv (fn [row]
+          [row (execute-query source (tq/transcript-query :query/digest {:agent-id (:agent-id row)}))])
+        rows))
+
+(defn- digest-body
+  "Pure: the wire body of a many-ling digest from its `results`. A run whose
+   store was not opened is listed under :skipped with its reason (run ids
+   from `latest-fn`, called only then); it never fails the whole digest."
+  [results latest-fn]
+  (let [rows    (vec (keep (fn [[row res]]
+                             (when (r/ok? res)
+                               (assoc (ti/digest-row (:ok res)) :project (:project-id row))))
+                           results))
+        skipped (filterv (fn [[_ res]] (src/unopened? res)) results)
+        latest  (if (seq skipped) (latest-fn) {})]
+    (cond-> {:lings rows :count (count rows)}
+      (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped)))))
+
+(defn- multi-digest
+  "One compact digest row per ling the listing filters of `params` select."
+  [source parents runs params now-ms]
+  (with-filters params now-ms
+    (fn [opts]
+      (with-limit (:limit params) :limit default-list-limit
+        (fn [limit]
+          (let [sel (r/map-ok (select-runs source parents (assoc opts :limit limit))
+                              #(digest-body (digest-results source %) (fn [] (latest-runs runs))))]
+            (if (r/ok? sel)
+              (tcore/mcp-json (:ok sel))
+              (tcore/mcp-error (err-message sel)))))))))
+
+(defn- digest-response [source parents runs params now-ms]
+  (if (multi-digest? params)
+    (multi-digest source parents runs params now-ms)
+    (single-digest source params)))
+
+;; =============================================================================
+;; Verbs: one handler per command, (fn [ports params]) -> MCP envelope
+;; =============================================================================
+
+(defn- agent-id-param
+  "The agent id a call names under any of its spellings."
+  [params]
+  (or (:agent-id params) (:agent_id params) (:id params)))
+
+(defn- max-chars-param
+  "The max_chars a call names under either spelling."
+  [params]
+  (or (:max_chars params) (:max-chars params)))
+
+(defn- with-entries-render
+  "Coerce the content mode of `params`, then call `f` with the entries
+   renderer (fn [agent-id entries]) for that mode."
+  [params f]
+  (with-content-mode (:full params) (max-chars-param params)
+    (fn [mode] (f #(entries-response %1 %2 mode)))))
+
+(defn- by-agent
+  "Read the named agent's entries and answer `(render agent-id entries)`."
+  [{:keys [source]} params render]
+  (with-agent-id (agent-id-param params)
+    (fn [aid]
+      (run-query source (tq/transcript-query :query/by-agent {:agent-id aid})
+                 #(render aid %)))))
+
+(defn- verb-help [_ _]
+  (tcore/mcp-json help-response))
+
+(defn- verb-list [{:keys [source parents runs cards now-ms]} params]
+  (if-let [card (card-param params)]
+    (card-list-response source cards runs card)
+    (list-response source parents runs params (now-ms))))
+
+(defn- verb-runs [{:keys [parents runs now-ms]} params]
+  (runs-response runs parents params (now-ms)))
+
+(defn- verb-find [{:keys [source parents runs cards now-ms]} params]
+  (if-let [card (card-param params)]
+    (with-content-mode (:full params) (max-chars-param params)
+      (fn [mode]
+        (with-limit (:limit params) :limit default-card-limit
+          (fn [limit] (card-find-response source cards runs params card mode limit)))))
+    (find-response source parents runs params (now-ms))))
+
+(defn- verb-digest [{:keys [source parents runs now-ms]} params]
+  (digest-response source parents runs params (now-ms)))
+
+(defn- verb-query [ports params]
+  (with-entries-render params #(by-agent ports params %)))
+
+(defn- verb-stats [ports params]
+  (by-agent ports params #(tcore/mcp-json (compute-stats %2 %1))))
+
+(defn- verb-replay [ports params]
+  (by-agent ports params #(tcore/mcp-json {:markdown (format-replay %2 %1) :agent-id %1})))
+
+(defn- report-run-id
+  "The run id a report call names under either spelling, trimmed, or nil."
+  [params]
+  (some-> (or (:run_id params) (:run-id params)) str str/trim not-empty))
+
+(defn- wire-status
+  "A report with its keyword :status as wire text that keeps the namespace:
+   \"transcript/ambiguous-runs\", as list-row does."
+  [report]
+  (cond-> report (:status report) (update :status #(subs (str %) 1))))
+
+(defn- verb-report [{:keys [source runs]} params]
+  (with-agent-id (agent-id-param params)
+    (fn [aid]
+      (let [run-id (report-run-id params)]
+        (run-query source
+                   (tq/transcript-query :query/report
+                                        (cond-> {:agent-id aid} run-id (assoc :run-id run-id)))
+                   {:known-runs (known-runs-of runs aid)}
+                   (comp tcore/mcp-json wire-status))))))
+
+(defn- int-param-verb
+  "A verb answering the entries of a `kind` query that takes the int param
+   `param` (default `default`), passed to the query under the same key."
+  [kind param default]
+  (fn [{:keys [source]} params]
+    (with-entries-render params
+      (fn [render]
+        (with-agent-id (agent-id-param params)
+          (fn [aid]
+            (with-int-param (get params param) param default
+              (fn [v]
+                (run-query source (tq/transcript-query kind {:agent-id aid param v})
+                           #(render aid %))))))))))
+
+(def ^:private verbs
+  "command -> (fn [ports params]) -> MCP envelope. Aliases share a handler."
+  {"help"   verb-help
+   "list"   verb-list
+   "runs"   verb-runs
+   "find"   verb-find
+   "search" verb-find
+   "digest" verb-digest
+   "query"  verb-query
+   "stats"  verb-stats
+   "replay" verb-replay
+   "report" verb-report
+   "final"  verb-report
+   "tail"   (int-param-verb :query/tail :n 10)
+   "since"  (int-param-verb :query/since :turn 0)})
+
+(defn- dispatch [ports {:keys [command] :as params}]
+  (if-let [verb (get verbs command)]
+    (verb ports params)
+    (tcore/mcp-error (str "Unknown transcript command: " command))))
+
 
 (defn- soft-resolve [sym]
   (swallow/attempt (requiring-resolve sym)))
