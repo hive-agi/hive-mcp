@@ -225,8 +225,8 @@
          :model    model
          :pattern  pattern
          :fix      (str "Route " model " through its own subscription (a bare "
-                        "claude-* model goes to :anthropic OAuth; ChatGPT and Kimi "
-                        "run on their subscription runtimes), or name "
+                        "claude-* model goes to :anthropic OAuth; ChatGPT, Kimi and "
+                        "Gemini run on their subscription runtimes), or name "
                         "llm-providers." (name provider) ".deny-models [...]")}))))
 
 (malli.core/=> model-refusal
@@ -313,7 +313,14 @@
     :aliases  #{"chatgpt" "gpt" "codex" "openai"}}
    {:provider :kimi
     :pattern  "^(moonshotai/)?kimi-"
-    :aliases  #{"kimi" "moonshot"}}])
+    :aliases  #{"kimi" "moonshot"}}
+   ;; Gemini, whichever hive-agent substrate serves it (the direct Code Assist
+   ;; client or the Antigravity CLI): the subscription runtime picks the
+   ;; substrate, so `google:` and `agy:` spellings land here too.
+   {:provider :gemini
+    :pattern  "^(google/|gemini/|google:|agy:)?gemini-"
+    :strip    "^(google|gemini)/|^(google|agy):"
+    :aliases  #{"gemini" "google"}}])
 
 (defn- route-match
   "The {:provider :model} `route` assigns `model`, or nil when the route does
@@ -448,7 +455,7 @@
    Resolution order (first match wins):
      0. explicit :provider                    caller forced routing
      1. '<provider>:<model>' prefix in :model  e.g. 'venice:qwen3-...'
-     2. `subscription-route`                   Claude, ChatGPT, Kimi to OAuth
+     2. `subscription-route`                   Claude, ChatGPT, Kimi, Gemini to OAuth
      3. type-defaults :provider from config
      4. fallback-provider
 

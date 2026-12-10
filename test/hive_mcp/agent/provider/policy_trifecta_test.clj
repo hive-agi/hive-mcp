@@ -175,7 +175,7 @@
    ;; a route only ever lands on a subscription provider
    :rel       (fn [[_ mdl] out]
                 (or (nil? out)
-                    (and (string? mdl) (contains? #{:anthropic :chatgpt :kimi} (:provider out)))))
+                    (and (string? mdl) (contains? #{:anthropic :chatgpt :kimi :gemini} (:provider out)))))
    :num-tests 200
    :golden-path "test/golden/agent/provider/policy-subscription-route.edn"})
 
