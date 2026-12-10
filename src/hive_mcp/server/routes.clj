@@ -18,6 +18,7 @@
             [hive-addon.tool-contract :as tool-contract]
             [hive-mcp.tools.schema-keys :as schema-keys]
             [hive-mcp.tools.async-params :as async-params]
+            [hive-mcp.tools.presentation :as presentation]
             [malli.core :as m]
             [hive-mcp.server.routes.wire-coerce :as wire-coerce]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -103,6 +104,11 @@
    (`schema-keys/legal-tool`): an addon param such as `preview?` is
    advertised as its `preview_` alias.
 
+   The emitted def carries the tool's :title and :annotations
+   (`presentation/presentation`), as `tools/get-advertised-tools` does. An
+   :outputSchema is NOT emitted here: the MCP SDK answers a tool that has one
+   with the content array as structuredContent, which is not an object.
+
    WIRE-NUMBERS: the raw handler is wrapped so a declared integer / number /
    boolean param that arrives as its text (\"8\", \"false\") is decoded against
    the tool's inputSchema (its own names AND their advertised aliases) before
@@ -117,11 +123,12 @@
                        (async-params/with-async-params
                         (cond-> checked
                           schema-ext (update-in [:inputSchema :properties] merge schema-ext))))
-        legal (schema-keys/legal-tool
-               (cond-> {:name name
-                        :description description
-                        :inputSchema merged-schema}
-                 deprecated (assoc :deprecated true)))
+        legal (merge (schema-keys/legal-tool
+                      (cond-> {:name name
+                               :description description
+                               :inputSchema merged-schema}
+                        deprecated (assoc :deprecated true)))
+                     (presentation/presentation checked))
         wire-schema {:properties (merge (:properties merged-schema)
                                         (get-in legal [:inputSchema :properties]))}]
     (assoc legal :handler (mw/build-middleware-chain
@@ -136,7 +143,9 @@
 (def MadeTool
   "An SDK-format tool: advertised def plus the middleware-wrapped handler."
   [:map [:name :string] [:inputSchema :map] [:handler :any]
-   [:deprecated {:optional true} [:= true]]])
+   [:deprecated {:optional true} [:= true]]
+   [:title {:optional true} :string]
+   [:annotations {:optional true} :map]])
 
 (m/=> make-tool [:=> [:cat ToolDefIn] MadeTool])
 

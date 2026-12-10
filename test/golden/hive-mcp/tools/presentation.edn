@@ -1,0 +1,54 @@
+{:a-hint-that-is-not-boolean
+ {:tool {:name "unknown_tool", :annotations {:readOnlyHint "true"}},
+  :presentation {}},
+ :an-addon-root-of-its-own
+ {:tool
+  {:name "observe",
+   :title "Observability",
+   :annotations {:readOnlyHint true, :openWorldHint true}},
+  :presentation
+  {:title "Observability",
+   :annotations {:readOnlyHint true, :openWorldHint true}}},
+ :an-unknown-hint
+ {:tool {:name "unknown_tool", :annotations {:madeUpHint true}},
+  :presentation {}},
+ :annotations-not-a-map
+ {:tool {:name "fs", :annotations "read only"},
+  :presentation
+  {:title "Filesystem",
+   :annotations {:destructiveHint true, :openWorldHint false}}},
+ :another-known-root
+ {:tool {:name "web"},
+  :presentation
+  {:title "Web fetch and search",
+   :annotations {:destructiveHint false, :openWorldHint true}}},
+ :blank-own-title-yields
+ {:tool {:name "fs", :title "  "},
+  :presentation
+  {:title "Filesystem",
+   :annotations {:destructiveHint true, :openWorldHint false}}},
+ :known-root
+ {:tool {:name "fs"},
+  :presentation
+  {:title "Filesystem",
+   :annotations {:destructiveHint true, :openWorldHint false}}},
+ :own-hint-added
+ {:tool {:name "web", :annotations {:readOnlyHint true}},
+  :presentation
+  {:title "Web fetch and search",
+   :annotations
+   {:destructiveHint false, :openWorldHint true, :readOnlyHint true}}},
+ :own-hint-over-the-table
+ {:tool {:name "fs", :annotations {:destructiveHint false}},
+  :presentation
+  {:title "Filesystem",
+   :annotations {:destructiveHint false, :openWorldHint false}}},
+ :own-title-wins
+ {:tool {:name "fs", :title "Files"},
+  :presentation
+  {:title "Files",
+   :annotations {:destructiveHint true, :openWorldHint false}}},
+ :string-keyed-hints
+ {:tool {:name "unknown_tool", :annotations {"readOnlyHint" true}},
+  :presentation {:annotations {:readOnlyHint true}}},
+ :unknown-tool {:tool {:name "unknown_tool"}, :presentation {}}}

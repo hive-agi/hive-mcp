@@ -40,6 +40,7 @@
             [hive-mcp.spi.contributions :as contrib]
             [hive-mcp.tools.schema-keys :as schema-keys]
             [hive-mcp.tools.async-params :as async-params]
+            [hive-mcp.tools.presentation :as presentation]
             [malli.core :as m]
             [hive-spi.swarm.guards :as guards]
             [hive-mcp.addons.core :as addons]
@@ -418,12 +419,17 @@
    forwards this surface to an LLM provider, which rejects the whole request
    over one key like `kg-rank?`.
 
+   Each tool carries its :title and :annotations (`presentation/presented`):
+   its own, else the ones hive-mcp states for its roots. A tool's own
+   :outputSchema passes through untouched.
+
    With opts {:compact-schema? true} each advertised :inputSchema omits its
    subcommand-scoped params. Opt-in per request; the zero-arity surface and
    every dispatch path are unchanged."
   ([] (get-advertised-tools nil))
   ([{:keys [compact-schema?]}]
-   (let [tools (mapv (comp schema-keys/legal-tool async-params/with-async-params
+   (let [tools (mapv (comp presentation/presented
+                           schema-keys/legal-tool async-params/with-async-params
                            merge-schema-ext fold-contributions)
                      (advertised-tool-defs))]
      (if compact-schema?
