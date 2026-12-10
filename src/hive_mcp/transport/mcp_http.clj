@@ -14,14 +14,15 @@
             [malli.core :as m]
             [taoensso.timbre :as log]
             [hive-mcp.dns.result :as result]
-            [hive-mcp.transport.exposure :as exposure])
+            [hive-mcp.transport.exposure :as exposure]
+            [propolis.core.jsonrpc :as jsonrpc])
   (:import [java.net InetSocketAddress]))
 
 ;; ── Schemas ──────────────────────────────────────────────────────────────
 
 (def RpcMessage
   [:map
-   [:jsonrpc [:= "2.0"]]
+   [:jsonrpc [:= jsonrpc/version]]
    [:method :string]
    [:id {:optional true} [:or :string :int]]
    [:params {:optional true} [:maybe [:or [:map-of :any :any] [:sequential :any]]]]])
@@ -36,10 +37,10 @@
    [:body {:optional true} :any]])
 
 (def error-codes
-  {:parse-error      -32700
-   :invalid-request  -32600
-   :method-not-found -32601
-   :internal-error   -32603})
+  "The JSON-RPC codes this transport answers, read from propolis.core.jsonrpc."
+  (into {}
+        (map (fn [k] [k (:code (jsonrpc/standard-errors (keyword "jsonrpc" (name k))))]))
+        [:parse-error :invalid-request :method-not-found :internal-error]))
 
 (def ErrorKind
   "A key of `error-codes`."
@@ -48,6 +49,10 @@
 (def RpcId
   "A JSON-RPC id as the message carried it, or nil when it carried none."
   [:maybe [:or :string :int]])
+
+(def ^:private rpc-id?
+  "Compiled once: parse-message checks the id of every refused message."
+  (m/validator RpcId))
 
 (def RpcErrorBody
   [:map [:jsonrpc [:= "2.0"]] [:id RpcId]
@@ -118,17 +123,19 @@
 (m/=> bearer-ok? [:=> [:cat exposure/Secret [:maybe :string]] :boolean])
 
 (defn rpc-error [id kind message]
-  {:jsonrpc "2.0" :id id :error {:code (error-codes kind) :message message}})
+  (jsonrpc/error-response id (jsonrpc/error-object (error-codes kind) message)))
 
 (m/=> rpc-error [:=> [:cat RpcId ErrorKind [:maybe :string]] RpcErrorBody])
 
 (defn rpc-result [id value]
-  {:jsonrpc "2.0" :id id :result value})
+  (jsonrpc/result id value))
 
 (m/=> rpc-result [:=> [:cat RpcId :any] RpcResultBody])
 
 (defn parse-message
-  "BODY string to {:ok msg} or {:error reply-map}."
+  "BODY string to {:ok msg} or {:error reply-map}. A refused message's id is
+   echoed only when it is a JSON-RPC id this transport accepts (string or
+   integer); any other id is answered with null."
   [body]
   (let [parsed (result/rescue ::unreadable (json/read-str body :key-fn keyword))]
     (cond
@@ -137,7 +144,8 @@
 
       (not (rpc-message? parsed))
       {:error {:status 400
-               :body (rpc-error (when (map? parsed) (:id parsed))
+               :body (rpc-error (let [id (when (map? parsed) (:id parsed))]
+                                  (when (rpc-id? id) id))
                                 :invalid-request
                                 "Expected one JSON-RPC 2.0 message")}}
 
