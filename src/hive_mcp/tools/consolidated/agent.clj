@@ -183,7 +183,7 @@
                                          :items {:type "string"}
                                          :description "Preset names for ling (ling only)"}
                               "model" {:type "string"
-                                       :description "Model override for the ling: 'claude' (default, Claude Code CLI) or a model ID (auto-forces headless spawn mode). Claude, ChatGPT and Kimi names run only on their OAuth subscriptions: claude-*, claude, opus, sonnet, haiku, fable -> :anthropic; gpt-*, o3, chatgpt, codex -> :chatgpt; kimi-*, kimi -> :kimi. Supports 'provider:model' prefix, e.g. 'venice:qwen3-coder-480b-a35b-instruct', 'groq:llama-3.3-70b-versatile'; a keyed provider refuses the subscription-only families."}
+                                       :description "Model override for the ling: 'claude' (default, Claude Code CLI) or a model ID (auto-forces headless spawn mode). Claude, ChatGPT, Kimi and Gemini names run only on their OAuth subscriptions: claude-*, claude, opus, sonnet, haiku, fable -> :anthropic; gpt-*, o3, chatgpt, codex -> :chatgpt; kimi-*, kimi -> :kimi; gemini-*, google/gemini-* -> :gemini. Supports 'provider:model' prefix, e.g. 'venice:qwen3-coder-480b-a35b-instruct', 'groq:llama-3.3-70b-versatile'; a keyed provider refuses the subscription-only families."}
                               "tier" {:type "string"
                                       :enum ["cheap" "frontier"]
                                       :description "[spawn] Economy role. cheap delegates model selection to configured ling defaults; frontier permits explicit model selection. Omit to preserve legacy direct-spawn behavior."}
@@ -205,8 +205,10 @@
                               "time_budget_ms" {:type "integer"
                                                 :description "[spawn] Wall-clock budget in ms for the ling's run (hive-agent headless backend), counted from the run's start. Once it passes, the run gets one tool-less wrap-up turn and ends with termination time-budget (announced truncated, collectable). Must be a positive integer; omitted, 0 or negative = no deadline."}
                               "provider" {:type "string"
-                                          :enum ["openrouter" "venice" "groq" "together" "fireworks" "openai" "ollama-compat" "anthropic" "chatgpt" "codex" "kimi"]
-                                          :description "Explicit LLM provider (overrides any 'provider:' prefix in model). anthropic, chatgpt, codex and kimi are OAuth subscriptions; the others are API-key providers, which refuse Claude, GPT and Kimi models. Usually unnecessary: the subscription families route from the model name."}
+                                          ;; :gemini/:google are subscription
+                                          ;; clients too: see the enum below.
+                                          :enum ["openrouter" "venice" "groq" "together" "fireworks" "openai" "ollama-compat" "anthropic" "chatgpt" "codex" "kimi" "gemini" "google"]
+                                          :description "Explicit LLM provider (overrides any 'provider:' prefix in model). anthropic, chatgpt, codex, kimi, gemini (alias google) are OAuth subscriptions; the others are API-key providers, which refuse Claude, GPT, Kimi and Gemini models. gemini runs on the Gemini CLI login (~/.gemini/oauth_creds.json) or GEMINI_API_KEY and is refused up front when neither exists. Usually unnecessary: the subscription families route from the model name."}
                               "task" {:type "string"
                                       :description "Initial task to dispatch on spawn (prompt is accepted as an alias). Without one the ling idles; the response then carries task-attached false and a warning."}
                               "spawn_mode" {:type "string"

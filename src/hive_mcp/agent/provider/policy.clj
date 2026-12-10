@@ -225,8 +225,8 @@
          :model    model
          :pattern  pattern
          :fix      (str "Route " model " through its own subscription (a bare "
-                        "claude-* model goes to :anthropic OAuth; ChatGPT and Kimi "
-                        "run on their subscription runtimes), or name "
+                        "claude-* model goes to :anthropic OAuth; ChatGPT, Kimi and "
+                        "Gemini run on their subscription runtimes), or name "
                         "llm-providers." (name provider) ".deny-models [...]")}))))
 
 (malli.core/=> model-refusal
@@ -313,7 +313,13 @@
     :aliases  #{"chatgpt" "gpt" "codex" "openai"}}
    {:provider :kimi
     :pattern  "^(moonshotai/)?kimi-"
-    :aliases  #{"kimi" "moonshot"}}])
+    :aliases  #{"kimi" "moonshot"}}
+   ;; Gemini: the Google Code Assist login. `google/` and `gemini/` are
+   ;; reseller spellings that would otherwise ride a keyed provider.
+   {:provider :gemini
+    :pattern  "^(google|gemini)/gemini-|^gemini-"
+    :strip    "^(google|gemini)/"
+    :aliases  #{"gemini" "google"}}])
 
 (defn- route-match
   "The {:provider :model} `route` assigns `model`, or nil when the route does
