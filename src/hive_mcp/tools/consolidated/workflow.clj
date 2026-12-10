@@ -326,6 +326,8 @@
                                          :description "[forge strike] Presets applied to every forged ling; default ling, mcp-first, saa."}
                               "model" {:type "string"
                                        :description "[forge strike] Model passed to every forged ling."}
+                              "effort" {:type "string"
+                                        :description "[forge strike] Reasoning effort level passed to every forged ling (the canonical levels the headless backend names). An unknown level is refused at spawn."}
                               "restart" {:type "boolean"
                                          :description "[forge quench] Restart the belt instead of stopping it, making forge strike available again."}}
                  :required ["command"]}

@@ -233,7 +233,8 @@
   "What the kanban event handlers read from the coeffect map."
   [:map
    [:kanban/entry {:optional true} MaybeEntry]
-   [:kanban/project-id {:optional true} [:maybe ProjectId]]])
+   [:kanban/project-id {:optional true} [:maybe ProjectId]]
+   [:kanban/triple-ctx {:optional true} [:map [:enabled? :boolean]]]])
 
 (def Event
   "A dispatched event tuple `[id payload]`."
@@ -273,10 +274,24 @@
    [:kanban/notify-done {:optional true} [:map [:entry :map] [:task-id :any]]]
    [:kanban/archive-external {:optional true} [:map [:entry :map] [:task-id :any]]]])
 
+(def TripleRefused
+  "Effect map of a write the card-triple guard refused: nothing is written."
+  [:map {:closed true}
+   [:kanban/triple-refused
+    [:map [:refused [:= true]] [:rule [:enum :requires-met :establishes-evidence]]
+     [:task-id :any] [:path :keyword] [:message :string]]]])
+
+(def RequiresHeld
+  "Effect map of a requires check that had nothing to change."
+  [:map {:closed true}
+   [:kanban/requires-held [:map [:task-id :any] [:guarded? :boolean] [:requires-met :boolean]]]])
+
 (def FxMap
   "Effect map of a kanban handler. The soft commit is always present, except
-   in a refused claim (`ClaimRefused`), which writes nothing."
-  [:or ClaimRefused CommitFxMap])
+   in a refused claim (`ClaimRefused`), a refused card-triple guard
+   (`TripleRefused`) or a requires check with nothing to do (`RequiresHeld`),
+   which write nothing."
+  [:or ClaimRefused TripleRefused RequiresHeld CommitFxMap])
 
 (def DispatchPayload
   "Payload of a public kanban dispatch entry point."
@@ -295,6 +310,8 @@
    [:agent-id {:optional true} :any]
    [:owner {:optional true} :any]
    [:steal-claim? {:optional true} :any]
+   ;; the commit a move into done is judged on (card-triple evidence basis)
+   [:sha {:optional true} :any]
    [:directory {:optional true} [:maybe :string]]])
 
 (def Result

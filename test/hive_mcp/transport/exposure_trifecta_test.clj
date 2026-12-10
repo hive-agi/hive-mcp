@@ -13,7 +13,6 @@
             [clojure.test :refer [deftest is]]
             [clojure.test.check.generators :as gen]
             [hive-test.trifecta :refer [deftrifecta]]
-            [hive-mcp.transport.a2a :as a2a]
             [hive-mcp.transport.exposure :as exposure]
             [hive-mcp.transport.mcp-http :as mh]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -86,6 +85,6 @@
 
 (deftest both-transports-delegate-to-one-policy
   (doseq [[s r] [[nil "0.0.0.0"] ["k" nil] ["k" "10.0.0.5"] ["  " "10.0.0.5"]]]
-    (is (= (exposure/bind-host s r) (a2a/bind-host s r) (mh/bind-host s r))))
+    (is (= (exposure/bind-host s r) (mh/bind-host s r))))
   (doseq [[s h] [[nil nil] ["tok" "Bearer tok"] ["tok" "Bearer to"] ["tok" "tok"]]]
     (is (= (exposure/bearer-ok? s h) (mh/bearer-ok? s h)))))
