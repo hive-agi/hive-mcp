@@ -328,11 +328,7 @@
   {:from hive-mcp.server.routes.middleware, :to hive-mcp.agent.grant, :since "2026-10-03", :retired-by "CORE-X6", :reason "request boundary calls a hive-spi ICallerVerifier port instead"}
   {:from hive-mcp.server.routes.middleware, :to hive-mcp.agent.identity, :since "2026-10-03", :retired-by "CORE-X6", :reason "request boundary calls a hive-spi ICallerVerifier port instead"}
   {:from hive-mcp.tools.registry, :to hive-mcp.tools.consolidated.hivemind, :since "2026-10-03", :retired-by "step-5", :reason "hive-agent contributes the swarm/hivemind/roster tool roots (plan step-5; no CORE-X card yet)"}
-  {:from hive-mcp.tools.registry, :to hive-mcp.tools.consolidated.swarm, :since "2026-10-03", :retired-by "step-5", :reason "hive-agent contributes the swarm/hivemind/roster tool roots (plan step-5; no CORE-X card yet)"}
-  {:from hive-mcp.transport.a2a, :to hive-mcp.swarm.datascript.queries, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}
-  {:from hive-mcp.transport.a2a.handlers, :to hive-mcp.agent.ling, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}
-  {:from hive-mcp.transport.a2a.handlers, :to hive-mcp.agent.protocol, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}
-  {:from hive-mcp.transport.a2a.handlers, :to hive-mcp.swarm.datascript.queries, :since "2026-10-03", :retired-by "CORE-X8", :reason "A2A and conversation delivery move to hive-agent (census backlog item 8; card not filed yet)"}]
+  {:from hive-mcp.tools.registry, :to hive-mcp.tools.consolidated.swarm, :since "2026-10-03", :retired-by "step-5", :reason "hive-agent contributes the swarm/hivemind/roster tool roots (plan step-5; no CORE-X card yet)"}]
 
  ;; HAD-0 hive-agent census (hive-mcp.kernel.hive-agent-census-test). Every src form is
  ;; read with the reader; per-file counts of hive-agent mentions in two tiers
@@ -377,7 +373,6 @@
   "src/hive_mcp/tools/agent/spawn.clj" 1
   "src/hive_mcp/tools/consolidated/transcript.clj" 3
   "src/hive_mcp/tools/events/commands.clj" 6
-  "src/hive_mcp/transport/a2a/handlers.clj" 3
   "src/hive_mcp/transport/delivery.clj" 3}
 
  ;; prose tier: docstrings, other strings, (comment ...) forms
@@ -453,6 +448,5 @@
   "src/hive_mcp/tools/events/core.clj" 2
   "src/hive_mcp/tools/kanban/list/plan.clj" 1
   "src/hive_mcp/tools/registry.clj" 1
-  "src/hive_mcp/transport/a2a/handlers.clj" 2
   "src/hive_mcp/transport/delivery.clj" 4
   "src/hive_mcp/vectordb/facade.clj" 1}}

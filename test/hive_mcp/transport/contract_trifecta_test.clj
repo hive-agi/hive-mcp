@@ -3,13 +3,10 @@
    schemas generating, and trifectas over the pure fns the contracts describe.
 
    The server lifecycles (start!/stop!/status, the bencode socket servers) are
-   boundaries; their existing suites (a2a-bind, mcp-http, websocket) are run
+   boundaries; their existing suites (mcp-http, websocket) are run
    under instrumentation, and the cases here drive them through their ports."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [hive-mcp.transport.a2a :as a2a]
-            [hive-mcp.transport.a2a.handlers :as handlers]
-            [hive-mcp.transport.a2a.schema :as schema]
             [hive-mcp.transport.core :as tc]
             [hive-mcp.transport.exposure :as exposure]
             [hive-mcp.transport.mcp-http :as mh]
@@ -41,18 +38,16 @@
   {:paths ["src/hive_mcp/transport"]
    :exempt {}})
 
-(coverage/deftest-contract-coverage transport-a2a-contracts-gate
-  {:paths ["src/hive_mcp/transport/a2a"]
-   :exempt {}})
-
 (coverage/deftest-contract-coverage transport-olympus-contracts-gate
   {:paths ["src/hive_mcp/transport/olympus" "src/hive_mcp/transport/olympus.clj"]
    :exempt {}})
 
 (deftest transport-gate-is-not-vacuous
+  ;; Retiring the pre-1.0 A2A implementation removes fourteen contracted
+  ;; functions; the remaining transport tree must still be fully covered.
   (let [r (coverage/coverage {:paths ["src/hive_mcp/transport"]})]
-    (is (= 113 (count (:universe r))))
-    (is (= 113 (count (:covered r))))))
+    (is (= 99 (count (:universe r))))
+    (is (= 99 (count (:covered r))))))
 
 (deftest swarm-gate-covers-task-dispatch
   (let [r (coverage/coverage {:paths ["src/hive_mcp/scheduler/task_dispatch.clj"]})]
@@ -61,8 +56,7 @@
 
 (def ^:private transport-nses
   '[hive-mcp.transport.core hive-mcp.transport.exposure hive-mcp.transport.mcp-http
-    hive-mcp.transport.websocket hive-mcp.transport.a2a hive-mcp.transport.a2a.schema
-    hive-mcp.transport.a2a.handlers hive-mcp.transport.olympus.snapshots
+    hive-mcp.transport.websocket hive-mcp.transport.olympus.snapshots
     hive-mcp.transport.olympus.state-bridge hive-mcp.transport.olympus.stream
     hive-mcp.transport.olympus.http hive-mcp.transport.origin hive-mcp.transport.registry
     hive-mcp.transport.spawn hive-mcp.transport.repl hive-mcp.transport.prompt-watch
@@ -76,135 +70,6 @@
           side (take 2 (m/children arity))]
     (is (= 3 (count (mg/sample side {:size 3 :seed 7})))
         (str ns-sym "/" fn-sym " " (pr-str (m/form side))))))
-
-;;; ---------------------------------------------------------------------------
-;;; a2a.schema
-;;; ---------------------------------------------------------------------------
-
-(def ^:private State [:enum "working" "completed" "failed" "canceled"])
-
-(hst/deftrifecta-from-schema make-message-contract
-  hive-mcp.transport.a2a.schema/make-message
-  {:in          [:cat [:enum "user" "agent"]
-                 [:sequential {:max 3} [:map [:type [:= "text"]] [:text [:enum "a" "b"]]]]]
-   :out         schema/Message
-   :rel         (fn [[role parts] out] (= out {:role role :parts (vec parts)}))
-   :golden-path "test/golden/transport/a2a/make-message.edn"})
-
-(hst/deftrifecta-from-schema make-task-contract
-  hive-mcp.transport.a2a.schema/make-task
-  {:in          [:cat [:enum "t1" "t2"] [:enum "c1" "c2"] State [:enum "ok" "done" ""]
-                 [:alt [:cat]
-                  [:cat [:= :metadata] [:map [:k [:enum 1 2]]]]
-                  [:cat [:= :messages] [:vector {:max 2} [:enum {} {:role "user" :parts [{:type "text" :text "q"}]}]]
-                   [:= :artifacts] [:vector {:max 1} [:enum {} {:a 1}]]]]]
-   :out         schema/Task
-   :rel         (fn [[id ctx state msg & kvs] out]
-                  (let [opts (apply hash-map kvs)]
-                    (and (= id (:id out)) (= ctx (:contextId out))
-                         (= state (get-in out [:status :state]))
-                         (= msg (get-in out [:status :message :parts 0 :text]))
-                         (= (into {} (filter val) (select-keys opts [:messages :artifacts :metadata]))
-                            (select-keys out [:messages :artifacts :metadata])))))
-   :golden-path "test/golden/transport/a2a/make-task.edn"})
-
-(hst/deftrifecta-from-schema make-status-update-event-contract
-  hive-mcp.transport.a2a.schema/make-status-update-event
-  {:in          [:cat [:enum "t1" "t2"] State [:enum "m" "connected"]]
-   :out         schema/StatusUpdateEvent
-   :rel         (fn [[id state msg] out]
-                  (= out {:id id :kind "status-update"
-                          :status {:state state :message {:role "agent" :parts [{:type "text" :text msg}]}}}))
-   :golden-path "test/golden/transport/a2a/make-status-update-event.edn"})
-
-(hst/deftrifecta-from-schema make-artifact-update-event-contract
-  hive-mcp.transport.a2a.schema/make-artifact-update-event
-  {:in          [:cat [:enum "t1" "t2"] [:map [:name [:enum "a" "b"]]]]
-   :out         schema/ArtifactUpdateEvent
-   :rel         (fn [[id art] out] (= out {:id id :artifact art :kind "artifact-update"}))
-   :golden-path "test/golden/transport/a2a/make-artifact-update-event.edn"})
-
-(hst/deftrifecta-from-schema jsonrpc-success-contract
-  hive-mcp.transport.a2a.schema/jsonrpc-success
-  {:in          [:cat [:or [:enum "1" "2"] [:int {:min 0 :max 9}] :nil] [:map [:x [:enum 1 2]]]]
-   :out         schema/RpcSuccess
-   :rel         (fn [[id r] out] (= out {:jsonrpc "2.0" :id id :result r}))
-   :golden-path "test/golden/transport/a2a/jsonrpc-success.edn"})
-
-(hst/deftrifecta-from-schema jsonrpc-error-contract
-  hive-mcp.transport.a2a.schema/jsonrpc-error
-  {:in          [:cat [:or [:enum "1"] [:int {:min 0 :max 9}] :nil]
-                 (into [:enum] (vals schema/error-codes)) [:enum "bad" "missing"]
-                 [:alt [:cat] [:cat [:= :hint] [:enum "h1" "h2"]]]]
-   :out         schema/RpcError
-   :rel         (fn [[id code msg & kvs] out]
-                  (and (= {:jsonrpc "2.0" :id id} (select-keys out [:jsonrpc :id]))
-                       (= {:code code :message msg} (dissoc (:error out) :data))
-                       (= (some->> (seq kvs) (apply hash-map)) (get-in out [:error :data]))))
-   :golden-path "test/golden/transport/a2a/jsonrpc-error.edn"})
-
-;;; ---------------------------------------------------------------------------
-;;; a2a.handlers: the refusal arms are pure (no agent lookup is reached)
-;;; ---------------------------------------------------------------------------
-
-(def ^:private codes schema/error-codes)
-
-(hst/deftrifecta-from-schema handle-get-task-contract
-  hive-mcp.transport.a2a.handlers/handle-get-task
-  {:in          [:map [:id {:optional true} [:enum "" "t1" "a2a-1"]]]
-   :out         handlers/HandlerResult
-   ;; no journal entry for these ids, so a non-blank id is a generic working task
-   :rel         (fn [{:keys [id]} out]
-                  (if (empty? id)
-                    (= (:invalid-params codes) (get-in out [:error :code]))
-                    (and (= id (get-in out [:result :id]))
-                         (= "working" (get-in out [:result :status :state])))))
-   :golden-path "test/golden/transport/a2a/handle-get-task.edn"})
-
-(hst/deftrifecta-from-schema handle-cancel-task-refusals-contract
-  hive-mcp.transport.a2a.handlers/handle-cancel-task
-  ;; no metadata.hive-agent-id: refused before any agent lookup
-  {:in          [:map [:id {:optional true} [:enum "" "t1"]]]
-   :out         handlers/HandlerError
-   :rel         (fn [{:keys [id]} out]
-                  (= (if (empty? id)
-                       "id is required"
-                       "Cannot resolve agent for task. Provide metadata.hive-agent-id")
-                     (get-in out [:error :message])))
-   :golden-path "test/golden/transport/a2a/handle-cancel-task.edn"})
-
-(def ^:private SendRefused
-  "Params refused before the agent lookup: no agent id, or no parts."
-  [:or
-   [:map [:configuration [:map [:agentId [:enum ""]]]]
-    [:message [:map [:parts [:vector {:min 1 :max 2} [:enum {} {:type "text" :text "x"}]]]]]]
-   [:map [:configuration [:map [:agentId [:enum "a1" "a2"]]]] [:message [:map [:parts [:enum {} []]]]]]])
-
-(hst/deftrifecta-from-schema handle-send-message-refusals-contract
-  hive-mcp.transport.a2a.handlers/handle-send-message
-  {:in          SendRefused
-   :out         handlers/HandlerError
-   :rel         (fn [in out]
-                  (= (if (empty? (get-in in [:configuration :agentId]))
-                       "configuration.agentId is required"
-                       "message.parts is required")
-                     (get-in out [:error :message])))
-   :golden-path "test/golden/transport/a2a/handle-send-message.edn"})
-
-(hst/deftrifecta-from-schema handle-send-streaming-message-refusals-contract
-  hive-mcp.transport.a2a.handlers/handle-send-streaming-message
-  {:in          SendRefused
-   :out         handlers/StreamingResult
-   :rel         (fn [in out] (= out (handlers/handle-send-message in)))
-   :golden-path "test/golden/transport/a2a/handle-send-streaming-message.edn"})
-
-(deftest handler-result-arms-discriminate
-  (let [ok  (handlers/handle-get-task {:id "t1"})
-        bad (handlers/handle-get-task {})]
-    (is (m/validate handlers/HandlerSuccess ok))
-    (is (not (m/validate handlers/HandlerError ok)))
-    (is (m/validate handlers/HandlerError bad))
-    (is (not (m/validate handlers/HandlerSuccess bad)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; mcp-http: pure stratum
@@ -317,7 +182,6 @@
   (doseq [secret [nil "" "  " "s"] requested [nil "" " " "10.0.0.1"]]
     (is (m/validate exposure/Host (exposure/bind-host secret requested)))
     (is (= (exposure/bind-host secret requested)
-           (a2a/bind-host secret requested)
            (mh/bind-host secret requested)))))
 
 ;;; ---------------------------------------------------------------------------
@@ -452,8 +316,6 @@
                       m/schema m/children second)
                   (ohttp/status)))
   (is (nil? (ohttp/stop!)) "stopping a stopped olympus server answers nil")
-  (is (m/validate a2a/Status (a2a/status)))
-  (is (nil? (a2a/stop!)))
   (is (false? (:running? (mh/status))))
   (is (nil? (mh/stop!)))
   (is (nil? (ws/stop-server!)))
