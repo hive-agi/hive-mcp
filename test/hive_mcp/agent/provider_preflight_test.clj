@@ -11,7 +11,9 @@
             [hive-mcp.agent.provider.policy :as policy]
             [hive-mcp.agent.provider.preflight :as preflight]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
-            [hive-mcp.tools.agent.spawn :as spawn]))
+            [hive-mcp.tools.agent.spawn :as spawn]
+            [hive-spi.agent.spawn-route.registry :as slot]
+            [hive-spi.agent.spawn-route.stub :as stub]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -168,14 +170,22 @@
 ;; =============================================================================
 
 (deftest spawn-preflight-gate-test
-  (testing "a headless backend spawn is checked"
-    (with-redefs [headless-registry/registered-headless (constantly #{:stub-backend})
-                  preflight/refusal (fn [p] {:error :provider-credential-rejected :provider p :fix "x"})]
-      (is (= :provider-credential-rejected
-             (:error (spawn/provider-preflight-refusal :stub-backend :keyed))))))
+  (testing "a headless backend spawn asks the spawn-route slot and returns its refusal"
+    (with-redefs [headless-registry/registered-headless (constantly #{:stub-backend})]
+      (let [refusal {:error :provider-credential-rejected :message "rejected" :fix "x"}
+            prev (slot/get-router)]
+        (try
+          (slot/set-router! (stub/make-router {} {:preflight refusal}))
+          (is (= :provider-credential-rejected
+                 (:error (spawn/provider-preflight-refusal :stub-backend :keyed))))
+          (finally (if (slot/noop? prev) (slot/clear-router!) (slot/set-router! prev)))))))
 
   (testing "a terminal mode runs its own CLI and is not checked"
-    (with-redefs [headless-registry/registered-headless (constantly #{:stub-backend})
-                  preflight/refusal (fn [_] (throw (ex-info "must not be called" {})))]
-      (is (nil? (spawn/provider-preflight-refusal :vterm :keyed)))
-      (is (nil? (spawn/provider-preflight-refusal :stub-backend nil))))))
+    (with-redefs [headless-registry/registered-headless (constantly #{:stub-backend})]
+      (let [refusal {:error :provider-credential-rejected :message "rejected" :fix "x"}
+            prev (slot/get-router)]
+        (try
+          (slot/set-router! (stub/make-router {} {:preflight refusal}))
+          (is (nil? (spawn/provider-preflight-refusal :vterm :keyed)))
+          (is (nil? (spawn/provider-preflight-refusal :stub-backend nil)))
+          (finally (if (slot/noop? prev) (slot/clear-router!) (slot/set-router! prev))))))))

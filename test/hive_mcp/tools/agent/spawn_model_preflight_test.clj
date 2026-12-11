@@ -1,15 +1,18 @@
 (ns hive-mcp.tools.agent.spawn-model-preflight-test
-  "Card 20261204120536-6691dd83 [SPAWN-MODEL-PREFLIGHT].
+  "Card 20261209175625-74469859 [SPAWN-ROUTE-C]. Model resolution moved out of
+   core: the spawn path asks the hive-spi spawn-route slot, which the agent
+   backend owns. This test drives the slot with a stub and checks that what
+   the router answers is forwarded unchanged: the routed :provider/:model,
+   :requested-model and :available-models (which hive-agent reads to name a
+   rejected model). A refusal from the slot is the spawn refusal, and nothing
+   is spawned.
 
-   A bare model name that resolves to no provider and no alias (model
-   \"deepseek\") is refused at spawn, naming the provider tried and the names
-   it serves, and nothing is spawned. A known alias spawns, and the spawn
-   context carries :requested-model (the name before alias or prefix
-   resolution) and :available-models (the resolved provider's list), which
-   hive-agent reads to name a rejected model.
+   The last two tests pin core's own provider policy (card
+   20261204120536-6691dd83), which core's in-process LLM backends still read;
+   the spawn path no longer calls it.
 
-   No network and no config: the provider registry, the agent-type defaults
-   and the spawn boundary are stubbed."
+   No network and no config: the spawn boundary and the slave registry are
+   stubbed, the slot is the hive-spi stub."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -18,7 +21,9 @@
             [hive-mcp.agent.provider :as provider]
             [hive-mcp.agent.provider.collect :as collect]
             [hive-mcp.agent.provider.policy :as policy]
-            [hive-mcp.tools.agent.spawn :as spawn]))
+            [hive-mcp.tools.agent.spawn :as spawn]
+            [hive-spi.agent.spawn-route.registry :as slot]
+            [hive-spi.agent.spawn-route.stub :as stub]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -36,44 +41,54 @@
                :default-model    "venice-model-0"
                :available-models venice-models}})
 
+(def ^:private routes
+  "The stub's route table: a served name, and an alias routed to another id."
+  {{:provider nil :model "venice-model-3"}
+   {:provider "venice" :model "venice-model-3" :available-models? venice-models}
+   {:provider nil :model "opus"}
+   {:provider "anthropic" :model "claude-opus-5-5"}})
+
+(defn- with-router
+  "Run THUNK with STUB installed in the slot, restoring the previous router."
+  [stub-or-nil thunk]
+  (let [prev (slot/get-router)]
+    (try
+      (if stub-or-nil (slot/set-router! stub-or-nil) (slot/clear-router!))
+      (thunk)
+      (finally
+        (if (slot/noop? prev) (slot/clear-router!) (slot/set-router! prev))))))
+
 (defn- spawn-with
-  "Run `handle-spawn` with PARAMS against the fixture registry, the ling
-   agent-type defaulting to venice. Answers {:res :opts :ling}: the MCP
-   response, the opts the boundary was handed and the Ling record (nil when
-   nothing was spawned)."
+  "Run `handle-spawn` with PARAMS against a stub router over `routes`. Answers
+   {:res :opts :ling}: the MCP response, the opts the boundary was handed and
+   the Ling record (nil when nothing was spawned)."
   [params]
   (let [captured (atom nil)]
-    (with-redefs [provider/effective-registry      (constantly registry)
-                  provider/best-available-provider (constantly :venice)
-                  collect/agent-type-defaults      (constantly {:provider "venice"})
-                  proto/spawn!                     (fn [ling opts]
-                                                     (reset! captured {:ling ling :opts opts})
-                                                     "ling-new")
-                  spawn/provider-preflight-refusal (constantly nil)
-                  spawn/kanban-claim-refusal       (constantly nil)]
-      (binding [spawn/*get-slave*         (constantly nil)
-                spawn/*editor-reachable?* (constantly true)]
-        (let [res (spawn/handle-spawn (merge {:type "ling" :cwd "/tmp" :spawn_mode "headless"
-                                              :project_id "preflight-test"
-                                              :_caller_id "coordinator:t1"
-                                              :task "probe"}
-                                             params))]
-          (assoc @captured :res res))))))
+    (with-router (stub/make-router routes)
+      (fn []
+        (with-redefs [proto/spawn! (fn [ling opts]
+                                     (reset! captured {:ling ling :opts opts})
+                                     "ling-new")
+                      spawn/kanban-claim-refusal (constantly nil)]
+          (binding [spawn/*get-slave*         (constantly nil)
+                    spawn/*editor-reachable?* (constantly true)]
+            (let [res (spawn/handle-spawn (merge {:type "ling" :cwd "/tmp" :spawn_mode "headless"
+                                                  :project_id "preflight-test"
+                                                  :_caller_id "coordinator:t1"
+                                                  :task "probe"}
+                                                 params))]
+              (assoc @captured :res res))))))))
 
-(deftest a-bare-unknown-name-is-refused-with-the-valid-names
-  (let [{:keys [res opts ling]} (spawn-with {:model "deepseek"})]
+(deftest a-name-the-router-refuses-is-refused-and-nothing-is-spawned
+  (let [{:keys [res opts ling]} (spawn-with {:model "deepseek"})
+        body (json/read-str (:text res) :key-fn keyword)]
     (testing "nothing is spawned"
       (is (nil? opts))
       (is (nil? ling)))
-    (testing "the error names the model, the provider tried and the names it serves"
-      (is (:isError res))
-      (is (str/includes? (:text res) "deepseek"))
-      (is (str/includes? (:text res) "venice"))
-      (is (str/includes? (:text res) "venice-model-0")))
-    (testing "the list is capped at 12 names plus a count"
-      (is (str/includes? (:text res) "venice-model-11"))
-      (is (not (str/includes? (:text res) "venice-model-12")))
-      (is (str/includes? (:text res) "(+2 more)")))))
+    (testing "the router's refusal is the spawn refusal: error, message and fix"
+      (is (str/includes? (str (:error body)) "unknown-route"))
+      (is (str/includes? (:message body) "deepseek"))
+      (is (string? (:fix body))))))
 
 (deftest the-refusal-is-data
   (let [err (policy/unknown-model-refusal registry {:model "deepseek"}
@@ -95,11 +110,12 @@
                                             {:model "deepseek"}
                                             {:provider :venice :model "deepseek"})))))
 
-(deftest a-known-alias-spawns-and-the-context-carries-requested-and-available
+(deftest a-routed-name-spawns-and-the-context-carries-requested-and-available
   (let [{:keys [res opts ling]} (spawn-with {:model "venice-model-3"})
         ctx (lifecycle/ling-ctx ling)]
     (is (not (:isError res)) (:text res))
     (is (= "venice-model-3" (:model opts)))
+    (is (= "venice" (:provider opts)))
     (testing "the spawn opts carry both"
       (is (= "venice-model-3" (:requested-model opts)))
       (is (= venice-models (:available-models opts))))

@@ -123,6 +123,7 @@
            :spawn-mode (:spawn-mode ling)
            :model (:model ling)}
     (:provider ling) (assoc :provider (:provider ling))
+    (:substrate ling) (assoc :substrate (:substrate ling))
     (:requested-model ling) (assoc :requested-model (:requested-model ling))
     (seq (:available-models ling)) (assoc :available-models (vec (:available-models ling)))
     (some? (:kg-compress? ling)) (assoc :kg-compress? (:kg-compress? ling))
