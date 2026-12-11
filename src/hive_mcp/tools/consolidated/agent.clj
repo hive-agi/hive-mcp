@@ -187,6 +187,8 @@
     {:model    (or (:model docs) neutral-model-description)
      :provider (or (:provider docs) neutral-provider-description)}))
 
+(m/=> param-docs [:=> [:cat] [:map [:model :string] [:provider :string]]])
+
 (def tool-def
   {:name "agent"
    :consolidated true
