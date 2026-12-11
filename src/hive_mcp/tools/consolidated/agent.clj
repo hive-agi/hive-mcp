@@ -18,6 +18,7 @@
             [malli.core :as m]
             [hive-mcp.agent.ling.spawn :as ling-spawn]
             [hive-mcp.extensions.effort :as effort]
+            [hive-spi.agent.spawn-route.registry :as spawn-route]
             [clojure.data.json :as json]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -163,6 +164,31 @@
 (def handle-cleanup #'lifecycle/handle-cleanup)
 (def handle-list (get handlers :list))
 
+(def ^:private neutral-model-description
+  "The model help text shown when the installed spawn router documents none.
+   Core names no vendor and no model family."
+  "Model override for the ling, resolved by the agent backend from the model name (and any provider:model prefix). Omit to let the backend choose its default.")
+
+(def ^:private neutral-provider-description
+  "The provider help text shown when the installed spawn router documents none.
+   Core names no vendor."
+  "Explicit LLM provider, resolved by the agent backend. Usually unnecessary: the backend routes a provider from the model name.")
+
+(defn param-docs
+  "The model and provider help text the agent tool shows, asked of the
+   installed spawn router through the hive-spi spawn-route slot
+   (`hive-spi.agent.spawn-route.registry/param-docs`). With no router
+   installed, or one that documents nothing, the neutral sentences stand, so
+   core carries no vendor or model-family name in these descriptions. The
+   slot resolves its adapter on every call, so a router installed by an addon
+   documents these parameters without a core change."
+  []
+  (let [docs (spawn-route/param-docs)]
+    {:model    (or (:model docs) neutral-model-description)
+     :provider (or (:provider docs) neutral-provider-description)}))
+
+(m/=> param-docs [:=> [:cat] [:map [:model :string] [:provider :string]]])
+
 (def tool-def
   {:name "agent"
    :consolidated true
@@ -183,7 +209,7 @@
                                          :items {:type "string"}
                                          :description "Preset names for ling (ling only)"}
                               "model" {:type "string"
-                                       :description "Model override for the ling: 'claude' (default, Claude Code CLI) or a model ID (auto-forces headless spawn mode). Claude, ChatGPT and Kimi names run only on their OAuth subscriptions: claude-*, claude, opus, sonnet, haiku, fable -> :anthropic; gpt-*, o3, chatgpt, codex -> :chatgpt; kimi-*, kimi -> :kimi. Supports 'provider:model' prefix, e.g. 'venice:qwen3-coder-480b-a35b-instruct', 'groq:llama-3.3-70b-versatile'; a keyed provider refuses the subscription-only families."}
+                                       :description (:model (param-docs))}
                               "tier" {:type "string"
                                       :enum ["cheap" "frontier"]
                                       :description "[spawn] Economy role. cheap delegates model selection to configured ling defaults; frontier permits explicit model selection. Omit to preserve legacy direct-spawn behavior."}
@@ -205,8 +231,7 @@
                               "time_budget_ms" {:type "integer"
                                                 :description "[spawn] Wall-clock budget in ms for the ling's run (hive-agent headless backend), counted from the run's start. Once it passes, the run gets one tool-less wrap-up turn and ends with termination time-budget (announced truncated, collectable). Must be a positive integer; omitted, 0 or negative = no deadline."}
                               "provider" {:type "string"
-                                          :enum ["openrouter" "venice" "groq" "together" "fireworks" "openai" "ollama-compat" "anthropic" "chatgpt" "codex" "kimi"]
-                                          :description "Explicit LLM provider (overrides any 'provider:' prefix in model). anthropic, chatgpt, codex and kimi are OAuth subscriptions; the others are API-key providers, which refuse Claude, GPT and Kimi models. Usually unnecessary: the subscription families route from the model name."}
+                                          :description (:provider (param-docs))}
                               "task" {:type "string"
                                       :description "Initial task to dispatch on spawn (prompt is accepted as an alias). Without one the ling idles; the response then carries task-attached false and a warning."}
                               "spawn_mode" {:type "string"
