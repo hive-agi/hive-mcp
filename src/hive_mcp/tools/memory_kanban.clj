@@ -722,6 +722,43 @@
   [params]
   (safe-call :kanban/list-failed #(with-store (list-slim* params))))
 
+(defn short-task-id?
+  "True when `s` is the bare 8-hex suffix of a kanban id (the part after the
+   timestamp and dash)."
+  [s]
+  (and (string? s) (boolean (re-matches #"[0-9a-f]{8}" s))))
+
+(defn expand-short-task-id
+  "Pure given `list-ids` (a thunk answering every kanban id). When the params'
+   :task_id (or :id) is a bare 8-hex suffix, resolve it to the full id: a unique
+   match rewrites the id in `params`; several matches refuse, listing them. No
+   match, or a full id, leaves the params untouched so the normal not-found path
+   answers. Returns {:params p} or {:error mcp-error-response}."
+  [{:keys [task_id id] :as params} list-ids]
+  (let [k      (cond (some? task_id) :task_id (some? id) :id)
+        given  (get params k)]
+    (if-not (short-task-id? given)
+      {:params params}
+      (let [suffix  (str "-" given)
+            matches (->> (list-ids)
+                         (filter #(and (string? %) (str/ends-with? % suffix)))
+                         distinct sort vec)]
+        (case (count matches)
+          0 {:params params}
+          1 {:params (assoc params k (first matches))}
+          {:error (mcp-error (str "Ambiguous task id suffix " given ": "
+                                  (str/join ", " matches)
+                                  ". Use the full id."))})))))
+
+(defn- kanban-ids
+  "Every kanban entry id the facade can list; nil-safe on backend failure."
+  []
+  (try (mapv :id (kanban-facade/query-entries :type "note" :tags ["kanban"]
+                                              :limit 10000 :include-content? false))
+       (catch Throwable t
+         (log/debug "short task id lookup failed (non-fatal):" (ex-message t))
+         [])))
+
 (defn handle-mem-kanban-move
   "Update a task via the kanban event bus: status move, content edit, or both.
    Moving to `done` is a SOFT transition: status retagged, entry preserved,
@@ -731,7 +768,10 @@
    priority edit rewrites the `priority-*` tag too, so `list :priority` and
    `get` cannot disagree."
   [params]
-  (safe-call :kanban/move-failed #(with-store (update* params))))
+  (safe-call :kanban/move-failed
+             #(with-store
+                (let [{:keys [params error]} (expand-short-task-id params kanban-ids)]
+                  (or error (update* params))))))
 
 (defn handle-mem-kanban-retag
   "Retag a kanban entry: scope-move (project_id) + optional ±tags.
