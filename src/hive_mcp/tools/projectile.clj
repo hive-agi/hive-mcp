@@ -60,11 +60,35 @@
   (log/info "projectile-find-file" {:filename filename})
   (dispatch-projectile {:op :project/find-file :filename filename}))
 
+(defn- strip-trailing-slash [s]
+  (let [s (str s)]
+    (if (and (> (count s) 1) (str/ends-with? s "/")) (subs s 0 (dec (count s))) s)))
+
+(defn search-directory-refusal
+  "Pure: the refusal text when a search names a `directory` other than the
+   project the vessel searches (SESSION-DIR), else nil. The :project/search op
+   carries no directory, so it always searches the session's project; an
+   answer that silently ignored another directory read as 'no other hit'
+   (friction 20261111164447-3f1aef0d). A blank or absent directory, or the
+   session's own, is fine."
+  [directory session-dir]
+  (when (and (not (str/blank? directory))
+             (not (str/blank? session-dir))
+             (not= (strip-trailing-slash directory) (strip-trailing-slash session-dir)))
+    (str "project search cannot search " directory ": it searches the session's project ("
+         session-dir "), and the search op takes no directory. Nothing was searched. "
+         "Search that directory with carto search / fs grep, or run from a session in that project.")))
+
+(m/=> search-directory-refusal [:=> [:cat :any :any] [:maybe :string]])
+
 (defn handle-projectile-search
-  "Search project for a pattern using ripgrep or grep."
-  [{:keys [pattern]}]
-  (log/info "projectile-search" {:pattern pattern})
-  (dispatch-projectile {:op :project/search :pattern pattern}))
+  "Search project for a pattern using ripgrep or grep. A `directory` other than
+   the session's project is refused, not ignored (see `search-directory-refusal`)."
+  [{:keys [pattern directory]}]
+  (log/info "projectile-search" {:pattern pattern :directory directory})
+  (if-let [refusal (search-directory-refusal directory (some-> (ctx/current-directory) str))]
+    (mcp-error refusal)
+    (dispatch-projectile {:op :project/search :pattern pattern})))
 
 (defn handle-projectile-recent
   "Get recently visited files in current project."

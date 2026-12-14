@@ -43,7 +43,9 @@
     ;; 49, not 50: registry/get-base-tools is `(defn ^:private ...)`, which
     ;; hive-schemas 0.2.5's scanner reads as private (0.2.2 looked only at the
     ;; head). The var is private; its m/=> contract stays.
-    (is (= 49 (count (:universe top)) (count (:covered top))) "every top-level public defn")
+    ;; 50 = 49 + projectile/search-directory-refusal (project search refuses a
+    ;; directory it cannot honour; carries its m/=> contract, so covered == universe).
+    (is (= 50 (count (:universe top)) (count (:covered top))) "every top-level public defn")
     ;; 49 on staging (tier-model and request-caller) + 6 card-brief fns in
     ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
     ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56;

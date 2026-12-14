@@ -52,8 +52,10 @@
     ;;           (friction fix: memory add stage-budget overrun parks its KG
     ;;           edges in a durable queue). Each carries an m/=> contract, so
     ;;           covered == universe; the check stays exactly as strict.
-    (is (= 203 (count (:universe report))) "every public defn of the batch")
-    (is (= 203 (count (:covered report))))))
+    ;; 204 = 203 + memory.crud.retrieve/tag-update-plan (m/=> contract; the
+    ;;           plan of a memory edit's tag update), so covered == universe.
+    (is (= 204 (count (:universe report))) "every public defn of the batch")
+    (is (= 204 (count (:covered report))))))
 
 (deftest every-m29-contract-generates-both-sides
   (let [nss (set (map (comp symbol namespace)

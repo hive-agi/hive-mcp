@@ -293,18 +293,22 @@
    config, it does not rewrite the developer's ~/.config/hive-mcp."
   ([key-str value] (set-config-value! key-str value config-io/config-path))
   ([key-str value path]
-   (let [kp (merge/parse-key-path key-str)]
-     (when (empty? kp)
+   (let [kp0 (merge/parse-key-path key-str)]
+     (when (empty? kp0)
        (throw (ex-info "Invalid config key path" {:key key-str})))
      (if *config-source*
-       (swap! (active-config-atom) assoc-in kp value)
+       (let [a (active-config-atom)
+             kp (merge/resolve-key-path @a kp0)]
+         (swap! a assoc-in kp value))
        (do
          (when-not @global-config
            (load-global-config! path))
-         (let [updated (swap! global-config assoc-in kp value)
+         (let [kp (merge/resolve-key-path @global-config kp0)
+               updated (swap! global-config assoc-in kp value)
                on-disk (config-io/read-config-file path)]
            (if (result/ok? on-disk)
-             (config-io/write-config! (assoc-in (or (:ok on-disk) {}) kp value) path)
+             (let [disk (or (:ok on-disk) {})]
+               (config-io/write-config! (assoc-in disk (merge/resolve-key-path disk kp0) value) path))
              (log/warn "Config file unreadable, not persisting" key-str on-disk))
            (log/info "Config updated:" key-str "=" value)
            updated))))))

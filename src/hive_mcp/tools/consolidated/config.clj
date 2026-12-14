@@ -93,6 +93,9 @@
 ;; the tree comes back in its own shape, secret leaves replaced
 (m/=> redact-tree [:=> [:cat :any :boolean] :any])
 
+;; Any value in (only maps and vectors are walked), the same-shaped value out.
+(m/=> coerce-map-leaves [:=> [:cat :any] :any])
+
 (defn- redact-secrets-map
   [m raw]
   (if (map? m)
@@ -201,6 +204,18 @@
       (re-matches #"^[\[(\{#].*" v) (try (edn/read-string v) (catch Throwable _ v))
       :else                      v)))
 
+(defn coerce-map-leaves
+  "Apply the scalar `:kw` coercion to every leaf of a map or vector value that
+   `coerce-value` read from a collection literal, so {\"backend\" \":datalevin\"}
+   stores the keyword :datalevin. Only strings that start with a colon change;
+   every other leaf, and every key, is left alone. Pure."
+  [v]
+  (cond
+    (map? v)  (into (empty v) (map (fn [[k x]] [k (coerce-map-leaves x)])) v)
+    (vector? v) (mapv coerce-map-leaves v)
+    (and (string? v) (re-matches #":[^\s:][^\s]*" v)) (keyword (subs v 1))
+    :else v))
+
 (defn- set*
   [{:keys [key value]}]
   (if (or (nil? key) (= "" key))
@@ -208,7 +223,8 @@
                 {:message (str "Missing required parameter: key. Example: "
                                "config set {\"key\": \"embeddings.ollama.host\", "
                                "\"value\": \"http://new:11434\"}")})
-    (let [coerced (coerce-value value)
+    (let [coerced (let [c (coerce-value value)]
+                    (if (coll? c) (coerce-map-leaves c) c))
           kp      (config/parse-key-path key)
           shown   (redact-config kp coerced)
           secret? (not= shown coerced)]
