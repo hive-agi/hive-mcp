@@ -89,6 +89,10 @@
         (mcp-error (str "memory: " error ". Nothing was written."))
         (h ok)))))
 
+(m/=> read-plain-file [:=> [:cat :string]
+                        [:map
+                         [:text {:optional true} :string]
+                         [:error {:optional true} :string]]])
 (m/=> resolve-params [:function
                       [:=> [:cat :map] :map]
                       [:=> [:cat :map ifn?] :map]])

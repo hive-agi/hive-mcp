@@ -64,6 +64,7 @@
       (seq sealed) (assoc :sealed sealed))))
 
 (m/=> sealed-explanation [:=> [:cat :any] [:maybe [:map [:enclave :string] [:next :string]]]])
+(m/=> explain [:=> [:cat :string] [:maybe [:map [:enclave :string] [:next :string]]]])
 (m/=> message [:=> [:cat :string :map] :string])
 (m/=> partition-missing [:=> [:cat [:sequential :string]] :map])
 (m/=> sealed-response [:=> [:cat :string] [:maybe core/McpResponse]])
