@@ -344,6 +344,15 @@
 
 (defonce ^:private process-registry (atom nil))
 
+(defn current-registry
+  "The process registry when one is up, else nil. Unlike `default-registry`
+   it never initialises one (no file lock, no restore), so a hot path such as
+   `agent dispatch` can ask whether any awaiter exists without side effects."
+  []
+  @process-registry)
+
+(m/=> current-registry [:=> [:cat] [:maybe Registry]])
+
 (defn lookup-awaiter
   "The awaiter `id` in the process registry, or nil.
 
@@ -390,7 +399,7 @@
   (swap! (:state reg) assoc-in [:resumes id] result)
   result)
 
-(declare resume!)
+(declare resume! redeliver-late!)
 
 (defn- redrive!
   "Schedule one more resume attempt for `id`, on the deadline executor,
@@ -471,12 +480,19 @@
               _       (observe! reg a result)
               still?  (fn [st] (domain/waking? (get-in st [:awaiters id])))]
           (if (:ok? result)
-            (let [[old _] (swap-vals! (:state reg)
+            (let [successor (some-> (get-in result [:value :spawned]) str)
+                  [old _] (swap-vals! (:state reg)
                                       #(if (still? %)
-                                         (-> % (update-in [:awaiters id] domain/mark-woken)
+                                         (-> % (update-in [:awaiters id] domain/mark-woken successor)
                                              (update :resumers dissoc id))
                                          %))]
-              (when (still? old) (persist! reg))
+              (when (still? old)
+                (persist! reg)
+                ;; a dispatch recorded after the prompt was built is not in it
+                (when successor
+                  (redeliver-late! id successor
+                                   (drop (count (:forwarded a))
+                                         (get-in old [:awaiters id :forwarded])))))
               (record-result! reg id result))
             (let [give-up? (>= (long attempt) (long (:max-attempts reg default-max-attempts)))]
               (record-result! reg id (assoc result :give-up? give-up?))
@@ -499,6 +515,46 @@
           (or (resume-result reg id) {:ok? false :error "not waking"}))))))
 
 (m/=> resume! [:=> [:cat Registry domain/AwaiterId] [:maybe ResumeResult]])
+
+(defn record-forward!
+  "Keep `entry` (a domain/Forwarded) on awaiter `id` for its successor, in ONE
+   swap and only while the awaiter is parked (:armed, or :waking) and has
+   room (domain/can-forward?). Persisted, so a restart keeps it. Answers the
+   awaiter as it stands, or nil when nothing was recorded."
+  [reg id entry]
+  (let [id (str id)
+        [old new] (swap-vals! (:state reg)
+                              (fn [st]
+                                (let [a (get-in st [:awaiters id])]
+                                  (if (and a (domain/can-forward? a))
+                                    (update-in st [:awaiters id :forwarded] (fnil conj []) entry)
+                                    st))))]
+    (when-not (identical? old new)
+      (persist! reg)
+      (get-in new [:awaiters id]))))
+
+(m/=> record-forward! [:=> [:cat Registry domain/AwaiterId domain/Forwarded]
+                       [:maybe domain/Awaiter]])
+
+(defonce ^{:doc "Atom holding a fn (successor-name entries) -> any, called off
+  the resume thread with the dispatches that reached a parked ling's id AFTER
+  its resume prompt was built. nil means they are only logged. Installed by
+  hive-mcp.await.forward, which owns the delivery side."}
+  late-forward-sink
+  (atom nil))
+
+(defn- redeliver-late!
+  "Hand `entries` (forwarded dispatches the wake prompt did not carry) to the
+   successor `successor` through the sink. Never throws."
+  [id successor entries]
+  (when (seq entries)
+    (try (if-let [f @late-forward-sink]
+           (f successor entries)
+           (log/warn "await: dispatches arrived during the wake and no sink delivers them"
+                     {:id id :successor successor :count (count entries)}))
+         (catch Throwable t
+           (log/warn t "await: late forwarded dispatches could not be delivered"
+                     {:id id :successor successor :count (count entries)})))))
 
 (defn- launch-wake!
   "The effects of a wake THIS thread started (its swap moved the row to
