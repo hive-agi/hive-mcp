@@ -468,6 +468,17 @@
 
 (m/=> conversion-guard [:=> [:cat :any [:maybe :map] :any] [:maybe :map]])
 
+(defn content-text
+  "Plan content as text for the parser. A pure-EDN plan stored by `memory add`
+   comes back as a map or vector, not a string; it is printed so the EDN parser
+   reads it. Strings and nil pass through."
+  [content]
+  (if (or (nil? content) (string? content))
+    content
+    (pr-str content)))
+
+(m/=> content-text [:=> [:cat :any] [:maybe :string]])
+
 (defn- plan-source
   "Collect: the plan content and the ids it converts under. A plan_path is
    read from disk and scoped to the request's project; otherwise the
@@ -479,7 +490,7 @@
          :project-id (ctx/current-project-id)
          :plan-id (str "file:" plan-path)
          :source :file})
-    {:content (:content entry)
+    {:content (content-text (:content entry))
      :project-id (:project-id entry)
      :plan-id plan-memory-id
      :source :memory}))
@@ -542,14 +553,27 @@
 
 (m/=> run-conversion! [:=> [:cat PlanSource [:maybe :map] [:maybe :string] [:maybe :string]] :map])
 
+(defn root-cause-message
+  "The message of the innermost cause of `e`, or nil when `e` has no cause.
+   The FSM wraps a throwing handler as a generic 'handler error'; the cause
+   is what names the real failure."
+  [^Throwable e]
+  (loop [t e]
+    (if-let [c (.getCause t)]
+      (recur c)
+      (when-not (identical? t e) (ex-message t)))))
+
 (defn- conversion-failure
   "The error envelope for a conversion that threw. An ex-info carries the
-   FSM's validation and errors into the message."
+   FSM's validation and errors into the message; the root cause is appended
+   so a wrapped handler error still says what failed."
   [e]
   (if (instance? clojure.lang.ExceptionInfo e)
     (let [data (ex-data e)]
       (log/error e "plan_to_kanban FSM failed" data)
       (mcp-error (str "Plan conversion failed: " (ex-message e)
+                      (when-let [cause (root-cause-message e)]
+                        (str "\nCause: " cause))
                       (when-let [v (:validation data)]
                         (str "\nValidation: " (pr-str v)))
                       (when-let [errs (:errors data)]
@@ -558,6 +582,40 @@
         (mcp-error (str "Failed to convert plan to kanban: " (ex-message e))))))
 
 (m/=> conversion-failure [:=> [:cat [:fn #(instance? Throwable %)]] :map])
+
+(defn dry-run-response
+  "Pure: the preview a dry run answers for a parsed, validated plan. Lists the
+   cards a conversion would create (step id, title, wave, dependencies) and the
+   waves. Nothing is written."
+  [plan-id source {:keys [plan valid? validation]}]
+  (let [steps (:steps plan)
+        waves (merge-waves (compute-waves steps) (:waves plan))]
+    {:success true
+     :dry-run true
+     :written false
+     :plan-id plan-id
+     :plan-title (:title plan)
+     :plan-source source
+     :valid? (boolean valid?)
+     :validation (when-not valid? validation)
+     :step-count (count steps)
+     :waves waves
+     :max-wave (when (seq waves) (apply max (vals waves)))
+     :would-create (mapv (fn [s]
+                           {:step-id (:id s)
+                            :title (:title s)
+                            :wave (get waves (:id s))
+                            :depends-on (vec (:depends-on s))})
+                         steps)}))
+
+(m/=> dry-run-response [:=> [:cat :any :any :map] :map])
+
+(defn- dry-run-conversion
+  "Boundary-free preview: parse and validate through the FSM's draft->validated
+   half, then answer `dry-run-response`. No card, edge or plan-status write."
+  [{:keys [plan-id content source]}]
+  (mcp-json (dry-run-response plan-id source
+                              (plan-fsm/draft->validated {:content content :plan-id plan-id}))))
 
 (defn plan-to-kanban
   "Convert a plan memory entry (or file) to kanban tasks with KG edges.
@@ -595,7 +653,7 @@
 
    Stages: `conversion-guard` -> `plan-source` -> `run-conversion!`
    (-> `conversion-response`); a throw answers `conversion-failure`."
-  [plan-memory-id & {:keys [directory plan-path force]}]
+  [plan-memory-id & {:keys [directory plan-path force dry-run]}]
   (log/info "plan_to_kanban" {:plan-id plan-memory-id :plan-path plan-path
                               :directory directory :force force})
   (try
@@ -604,10 +662,16 @@
           ;; status off it, and writes the conversion back to it.
           entry (when-not (str/blank? (str plan-memory-id))
                   (facade/get-entry-by-id plan-memory-id))]
-      (or (conversion-guard plan-memory-id entry force)
+      (or (when-not dry-run (conversion-guard plan-memory-id entry force))
           (let [source (plan-source plan-memory-id plan-path entry)]
-            (if-not (:content source)
+            (cond
+              (not (:content source))
               (plan-not-found plan-memory-id plan-path)
+
+              dry-run
+              (dry-run-conversion source)
+
+              :else
               (run-conversion! source entry directory
                                (System/getenv "CLAUDE_SWARM_SLAVE_ID"))))))
     (catch Exception e
@@ -617,14 +681,15 @@
   "MCP tool handler for plan_to_kanban.
    Accepts plan_id (memory entry) OR plan_path (file path). At least one required.
    force=true re-converts a plan that is already active, completed or superseded."
-  [{:keys [plan_id plan_path directory auto_assign force]}]
+  [{:keys [plan_id plan_path directory auto_assign force dry_run]}]
   (if (and (str/blank? plan_id) (str/blank? plan_path))
     (mcp-error "Either plan_id or plan_path is required")
     (plan-to-kanban plan_id
                     :directory directory
                     :plan-path plan_path
                     :auto-assign? auto_assign
-                    :force (boolean force))))
+                    :force (boolean force)
+                    :dry-run (contains? #{true "true"} dry_run))))
 
 (defn- json-get
   "Read k from a JSON-Schema map whose keys may be keywords or strings."
