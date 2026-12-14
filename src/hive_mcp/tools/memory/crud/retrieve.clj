@@ -10,6 +10,7 @@
             [taoensso.timbre :as log]
             [hive-mcp.vectordb.resilience :refer [with-resilience]]
             [hive-mcp.tools.memory.crud.deferred :as deferred]
+            [hive-mcp.tools.memory.crud.refusal :as refusal]
             [hive-mcp.context.request :as ctx]
             [hive-mcp.extensions.delegate :as ext]
             [hive-mcp.extensions.registry :as ext-registry]
@@ -119,7 +120,8 @@
                          (seq outgoing) (assoc :kg_outgoing outgoing)
                          (seq incoming) (assoc :kg_incoming incoming))]
             (mcp-json result))
-          (mcp-json {:error "Entry not found" :id id}))))))
+          (or (refusal/sealed-response id)
+              (mcp-json {:error "Entry not found" :id id})))))))
 
 (defn handle-get-metadata
   "Get a single entry by ID, projected to the metadata shape.
@@ -143,7 +145,8 @@
           (read-failed-response id cause)
           (if entry
             (mcp-json [(fmt/entry->metadata entry)])
-            (mcp-error (str "Entry not found: " id))))))))
+            (or (refusal/sealed-response id)
+                (mcp-error (str "Entry not found: " id)))))))))
 
 (defn- in-kanban-store?
   "True when ID resolves in the dedicated :kanban store slot. Best-effort:
@@ -200,10 +203,11 @@
                           ids)
             unreadable (filterv :unreadable results)
             found   (filterv #(not (or (:error %) (:unreadable %))) results)
-            missing (mapv :id (filterv :error results))]
+            {:keys [missing sealed]} (refusal/partition-missing (mapv :id (filterv :error results)))]
         (mcp-json (cond-> (merge {:entries found :count (count found)}
                                  (when (seq missing)
                                    (missing-payload missing (filterv in-kanban-store? missing))))
+                    (seq sealed) (assoc :sealed sealed)
                     (seq unreadable) (assoc :unreadable (mapv (fn [{:keys [id unreadable]}]
                                                                 {:id id :cause unreadable})
                                                               unreadable))))))))
@@ -285,7 +289,8 @@
                 (log/info "Updated tags for entry:" id)
                 (mcp-json {:id id
                            :tags (vec (or (:tags updated) tags))}))))
-          (mcp-json {:error "Entry not found" :id id}))))))
+          (or (refusal/sealed-response id)
+              (mcp-json {:error "Entry not found" :id id})))))))
 
 ;;; =============================================================================
 ;;; Contracts

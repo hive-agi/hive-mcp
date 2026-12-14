@@ -340,6 +340,8 @@
                                     :description "[review] Type a REJECTED candidate lands as (default: principle). Ignored on approve."}
                               "content" {:type "string"
                                          :description "[add] Content of the memory entry"}
+                              "content_path" {:type "string"
+                                              :description "[add/edit] Absolute path of a plain text file (UTF-8, at most 1 MiB) to read the content from; stored as given, never sealed (content_file is the sealing source). Exclusive with content, content_file, find and replace."}
                               "find" {:type "string"
                                       :description "[edit] Exact text to replace; must occur exactly once in the entry content. Requires replace; exclusive with content."}
                               "replace" {:type "string"
