@@ -479,6 +479,8 @@
 
 (m/=> content-text [:=> [:cat :any] [:maybe :string]])
 
+(m/=> root-cause-message [:=> [:cat [:fn #(instance? Throwable %)]] [:maybe :string]])
+
 (defn- plan-source
   "Collect: the plan content and the ids it converts under. A plan_path is
    read from disk and scoped to the request's project; otherwise the

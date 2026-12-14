@@ -220,3 +220,8 @@
 (m/=> deep-merge [:=> [:cat ConfigMap [:maybe ConfigMap]] [:maybe ConfigMap]])
 
 (m/=> parse-key-path [:=> [:cat [:maybe :string]] [:maybe KeyPath]])
+
+;; Same length as the path in, one resolved segment (keyword or string) per
+;; input segment; any value as config, since a non-map node leaves the rest
+;; of the path as keywords.
+(m/=> resolve-key-path [:=> [:cat :any [:maybe [:sequential :keyword]]] [:vector [:or :keyword :string]]])

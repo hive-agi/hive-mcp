@@ -93,6 +93,9 @@
 ;; the tree comes back in its own shape, secret leaves replaced
 (m/=> redact-tree [:=> [:cat :any :boolean] :any])
 
+;; Any value in (only maps and vectors are walked), the same-shaped value out.
+(m/=> coerce-map-leaves [:=> [:cat :any] :any])
+
 (defn- redact-secrets-map
   [m raw]
   (if (map? m)
