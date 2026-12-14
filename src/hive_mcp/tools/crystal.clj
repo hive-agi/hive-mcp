@@ -156,17 +156,19 @@
    summaries. A multi-project synthesis writes multiple summaries; only IDs
    returned by successful stores count as newly written entries."
   [agent-id harvested cr-result project-id stats]
-  (let [created-ids (->> (concat (map :id (:memory-ids-created harvested))
+  (let [cards-moved (vec (:cards-moved harvested))
+        created-ids (->> (concat (map :id (:memory-ids-created harvested))
                                  (map :summary-id (or (:sub-summaries cr-result)
                                                       [cr-result])))
                          (remove nil?)
                          distinct
                          vec)]
-    {:agent-id agent-id
-     :session-id (:session cr-result)
-     :project-id project-id
-     :created-ids created-ids
-     :stats (assoc stats :wrapped (count created-ids))}))
+    (cond-> {:agent-id agent-id
+             :session-id (:session cr-result)
+             :project-id project-id
+             :created-ids created-ids
+             :stats (assoc stats :wrapped (count created-ids))}
+      (seq cards-moved) (assoc :cards-moved cards-moved))))
 
 (defn- emit-wrap-notify!
   "Best-effort event dispatch for wrap notification."
@@ -223,6 +225,7 @@
                       :message (str "No activity by " effective-agent " or its lings in "
                                     project-id " since its session start; no synthesis written.")
                       :scope {:project-id project-id :agent-id effective-agent}
+                      :cards-moved []
                       :session (:session harvested)
                       :project-id project-id
                       :stats (:summary harvested)}))
@@ -242,7 +245,10 @@
             (emit-wrap-notify! effective-agent harvested cr-result project-id safe-stats)
             (crystal/reset-session-start! effective-agent)
             (log/info "wrap-crystallize: total" (- (System/currentTimeMillis) t-start) "ms")
-            (result/ok (assoc cr-result :project-id project-id))))))))
+            (result/ok (assoc cr-result
+                              :project-id project-id
+                              :agent-id effective-agent
+                              :cards-moved (vec (:cards-moved harvested))))))))))
 
 (defn- permeate*
   "Process wrap queue entries. Returns Result."
