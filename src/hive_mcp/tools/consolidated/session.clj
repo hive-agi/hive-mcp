@@ -15,6 +15,7 @@
             [hive-mcp.tools.consolidated.session-config :as session-config]
             [hive-mcp.embeddings.shared-gate :as embed-gate]
             [malli.core :as m]
+            [clojure.data.json :as json]
             [hive-mcp.crystal.history :as history]
             [hive-mcp.crystal.trajectory :as trajectory]
             [hive-mcp.presence.hooks :as presence-hooks]))
@@ -153,6 +154,58 @@
 
 (m/=> handle-whoami [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
 
+(def ^:private wrap-ledger-cap 200)
+
+(defonce ^:private wrap-ledger
+  ;; wrap-id -> status row. Written by the background wrap, read (never
+  ;; consumed) by `session wrap-status`. In-memory: it answers for the life of
+  ;; this server, and an unknown id says so instead of guessing.
+  (atom {}))
+
+(defn new-wrap-id
+  "A correlation id for one accepted wrap."
+  []
+  (str "wrap-" (subs (.replace (str (java.util.UUID/randomUUID)) "-" "") 0 12)))
+
+(defn- ledger-put!
+  "Record `row` under `wrap-id`, merging over any earlier row and evicting the
+   oldest rows beyond `wrap-ledger-cap`."
+  [wrap-id row]
+  (swap! wrap-ledger
+         (fn [m]
+           (let [m' (update m wrap-id merge row)]
+             (if (> (count m') wrap-ledger-cap)
+               (into {} (take wrap-ledger-cap)
+                     (sort-by (comp :accepted-at-ms val) > m'))
+               m')))))
+
+(defn wrap-outcome
+  "Project the MCP response `resp` of the crystallization into the terminal
+   facts a status reader needs. Pure; never throws on a malformed body."
+  [resp]
+  (let [body (try (some-> (:text resp) (json/read-str :key-fn keyword))
+                  (catch Throwable _ nil))]
+    (cond-> {:error? (boolean (:isError resp))}
+      (map? body)
+      (assoc :summary-id (:summary-id body)
+             :skipped (:skipped body)
+             :reason (:reason body)
+             :project-id (:project-id body)
+             :cards-moved (vec (:cards-moved body))
+             :message (:message body))
+      (and (:isError resp) (string? (:text resp)))
+      (assoc :message (:text resp)))))
+
+(defn wrap-status*
+  "The recorded status of `wrap-id` from `ledger` (a map). Pure and
+   non-consuming: reading it changes nothing. Result:
+   {:found? false :wrap-id ..} for an unknown id, else the row."
+  [ledger wrap-id]
+  (if-let [row (get ledger wrap-id)]
+    (assoc row :found? true :wrap-id wrap-id)
+    {:found? false :wrap-id wrap-id
+     :message "no wrap with this id on this server (ids live until the server restarts)"}))
+
 (defn- wrap-async!
   "Execute wrap crystallization + eviction in background thread.
    Logs completion/failure. Notifies via hivemind shout (already in crystallize path).
@@ -161,16 +214,24 @@
    does it with crystal/resolve-agent): the future runs after the request
    returns, so the identity is handed over as a value instead of being read
    from a context the background thread may no longer see."
-  [agent-id directory]
+  [wrap-id agent-id directory]
   (let [t0 (System/currentTimeMillis)]
+    (ledger-put! wrap-id {:state :running :agent-id agent-id :directory directory
+                          :accepted-at-ms t0})
     (future (embed-gate/with-lane :batch (try
         (trigger-gc-sweep!)
-        (crystal/handle-wrap-crystallize {:directory directory :agent_id agent-id})
-        (evict-agent-context! agent-id)
-        (log/info "session-wrap: DONE" (- (System/currentTimeMillis) t0) "ms")
+        (let [resp (crystal/handle-wrap-crystallize {:directory directory :agent_id agent-id})
+              outcome (wrap-outcome resp)]
+          (evict-agent-context! agent-id)
+          (ledger-put! wrap-id (assoc outcome
+                                      :state (if (:error? outcome) :failed :done)
+                                      :finished-at-ms (System/currentTimeMillis)))
+          (log/info "session-wrap: DONE" wrap-id (- (System/currentTimeMillis) t0) "ms"))
         (catch Throwable t
+          (ledger-put! wrap-id {:state :failed :error? true :message (ex-message t)
+                                :finished-at-ms (System/currentTimeMillis)})
           (log/error t "session-wrap: background crystallization failed"
-                     {:agent agent-id :elapsed-ms (- (System/currentTimeMillis) t0)})))))))
+                     {:wrap-id wrap-id :agent agent-id :elapsed-ms (- (System/currentTimeMillis) t0)})))))))
 
 (defn handle-wrap
   "Wrap session -- fire-and-forget crystallization.
@@ -182,16 +243,29 @@
    background crystallization use that one value. Kanban 20261002152638-34671747."
   [{:keys [directory] :as params}]
   (let [directory (or directory (ctx/current-directory))
-        agent-id  (crystal/resolve-agent params)]
-    (log/info "session-wrap: START (async)" {:agent agent-id :directory directory})
+        agent-id  (crystal/resolve-agent params)
+        wrap-id   (new-wrap-id)]
+    (log/info "session-wrap: START (async)" {:wrap-id wrap-id :agent agent-id :directory directory})
     (presence-hooks/remove-for-agent! agent-id)
-    (wrap-async! agent-id directory)
+    (wrap-async! wrap-id agent-id directory)
     (mcp-json {:status "wrap-started"
+               :wrap-id wrap-id
                :agent-id agent-id
                :directory directory
                :message "Crystallization running in background. Completion notified via hivemind."})))
 
 (m/=> handle-wrap [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
+
+(defn handle-wrap-status
+  "Non-consuming status of one wrap, by the `wrap_id` `session wrap` answered.
+   Reads the in-memory ledger only: it touches no wrap queue and no memory
+   store, so asking changes nothing."
+  [{:keys [wrap_id]}]
+  (if (or (nil? wrap_id) (not (string? wrap_id)) (.isBlank ^String wrap_id))
+    (mcp-error "Missing required field: wrap_id (the id `session wrap` answered)")
+    (mcp-json (wrap-status* @wrap-ledger wrap_id))))
+
+(m/=> handle-wrap-status [:=> [:cat [:maybe :map]] tc/McpResponse])
 
 (defn- auto-arm-coordinator-inbox!
   "Bind a coordinator caller to its encoded inbox (`coordinator-<pid>`) so no
@@ -324,6 +398,7 @@
    old function."
   {:complete             #'handle-complete
    :wrap                 #'handle-wrap
+   :wrap-status          #'handle-wrap-status
    :whoami               #'handle-whoami
    :catchup              #'handle-catchup
    :history              #'handle-history
@@ -340,10 +415,10 @@
 (def tool-def
   {:name "session"
    :consolidated true
-   :description "Session lifecycle: complete (commit + kanban + wrap + shout), wrap (crystallize only without commit), whoami (get agent identity context), catchup (restore session context from memory), history (the project's wrap summaries newest-first along their :supersedes chain, with date + one-line digest; limit default 10, max 100). Context store: context-put (store data, get ID), context-get (retrieve by ID), context-query (search by tags), context-evict (remove by ID), context-stats (store metrics), context-reconstruct (compressed reconstruction from refs). Use command='help' to list all."
+   :description "Session lifecycle: complete (commit + kanban + wrap + shout), wrap (crystallize only without commit; answers a wrap_id), wrap-status (non-consuming status of one wrap by wrap_id: running/done/failed, summary id, cards moved), whoami (get agent identity context), catchup (restore session context from memory), history (the project's wrap summaries newest-first along their :supersedes chain, with date + one-line digest; limit default 10, max 100). Context store: context-put (store data, get ID), context-get (retrieve by ID), context-query (search by tags), context-evict (remove by ID), context-stats (store metrics), context-reconstruct (compressed reconstruction from refs). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command" {:type "string"
-                                         :enum ["complete" "wrap" "whoami" "catchup" "history"
+                                         :enum ["complete" "wrap" "wrap-status" "whoami" "catchup" "history"
                                                 "context-put" "context-get" "context-query"
                                                 "context-evict" "context-stats"
                                                 "context-reconstruct" "help"]
@@ -353,6 +428,8 @@
                               "task_ids" {:type "array"
                                           :items {:type "string"}
                                           :description "Kanban task IDs to mark done"}
+                              "wrap_id" {:type "string"
+                                         :description "[wrap-status] The wrap_id `session wrap` answered"}
                               "agent_id" {:type "string"
                                           :description "Ling's slave-id (CLAUDE_SWARM_SLAVE_ID)"}
                               "directory" {:type "string"
