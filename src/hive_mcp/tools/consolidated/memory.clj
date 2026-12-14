@@ -348,7 +348,13 @@
                                          :description "[edit] Replacement for find (may be empty to delete it)."}
                               "tags" {:type "array"
                                       :items {:type "string"}
-                                      :description "[add/query/tags] Tags for categorization. On add, a scope:project:<id> tag sets the entry's project-id and wins over `directory` and the session project."}
+                                      :description "[add/query/tags] Tags for categorization. On `tags` it REPLACES the whole set (use add_tags/remove_tags to edit it; a call with none of the three is refused and writes nothing), and the answer is {id, tags} only. On add, a scope:project:<id> tag sets the entry's project-id and wins over `directory` and the session project."}
+                              "add_tags" {:type "array"
+                                          :items {:type "string"}
+                                          :description "[tags] Tags to ADD to the entry's existing set (union, no duplicates). Use instead of `tags`, which replaces the whole set."}
+                              "remove_tags" {:type "array"
+                                             :items {:type "string"}
+                                             :description "[tags] Tags to REMOVE from the entry's existing set. Use instead of `tags`, which replaces the whole set."}
                               "duration" {:type "string"
                                           :enum ["ephemeral" "short" "medium" "long" "permanent"]
                                           :description "[add/query] Duration/TTL category"}
