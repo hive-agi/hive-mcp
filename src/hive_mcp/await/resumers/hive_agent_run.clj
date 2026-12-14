@@ -28,6 +28,7 @@
    hive-mcp.tools.agent.spawn/handle-spawn), so loading this namespace pulls
    in nothing of the agent stack and a test can stand a double in."
   (:require [clojure.string :as str]
+            [hive-mcp.await.lineage :as lineage]
             [hive-mcp.await.ports :as ports]
             [malli.core :as m]
             [hive-mcp.resilience.swallow :as swallow]))
@@ -65,20 +66,18 @@
   (atom nil))
 
 (defn successor-name
-  "Pure: the successor ling's name for `owner` woken by awaiter
-   `awaiter-id` on `attempt`: the parked ling id (or \"await\") plus -w-, the
-   first 8 characters of the awaiter id and -<attempt>. The attempt is part
-   of the NAME so a re-driven wake cannot start a second successor while the
-   first is still registered: the spawn refuses a duplicate name.
+  "Pure: the successor ling's name for `owner` on `attempt`: the root of the
+   parked ling id (or \"await\") plus the next generation, <root>-wg<n>, and
+   a<attempt> from the second attempt on (hive-mcp.await.lineage). The name
+   no longer grows with every wake, and the attempt stays part of it so a
+   re-driven wake cannot start a second successor while the first is still
+   registered: the spawn refuses a duplicate name. `awaiter-id` is kept for
+   the arity; the lineage lives in the chat-point ancestry, not the name.
 
    Answers a string; a caller that already has the name keeps it."
   ([owner awaiter-id] (successor-name owner awaiter-id 1))
-  ([owner awaiter-id attempt]
-   (let [aid (str awaiter-id)
-         n   (long (or attempt 1))]
-     (str (or (not-empty (:ling-id owner)) "await")
-          "-w-" (subs aid 0 (min 8 (count aid)))
-          "-" n))))
+  ([owner _awaiter-id attempt]
+   (lineage/successor-id (or (not-empty (:ling-id owner)) "await") attempt)))
 
 (m/=> successor-name [:function [:=> [:cat :map :any] :string]
                       [:=> [:cat :map :any :any] :string]])
