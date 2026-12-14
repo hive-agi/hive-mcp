@@ -48,4 +48,5 @@
  :errors nil
  :session-ref nil
  :harvested-task-ids ["task-1"]
- :harvested-movement-ids []}
+ :harvested-movement-ids []
+ :cards-moved []}
