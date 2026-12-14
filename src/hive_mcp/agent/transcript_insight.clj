@@ -425,6 +425,8 @@
       (let [t (entry-timestamp e)]
         (boolean (and t (>= t (long since-ms)))))))
 
+(m/=> entry-in-window? [:=> [:cat [:maybe :map] [:maybe :int]] :boolean])
+
 (defn find-hits
   "Hits of `needle` in one ling's entries, in turn order, at most one per
    segment. opts {:role r :tool name :since-ms epoch-ms}. Pure.
