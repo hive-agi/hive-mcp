@@ -12,8 +12,8 @@
    can be different lings. The root of an id is what precedes its first -w-
    or -wg marker; an id with no such marker is its own root, generation 0.
 
-   hive-agent keeps its own copy of the matcher
-   (hive-agent.loop.park-owner), because it cannot depend on hive-mcp."
+   The headless agent backend keeps its own copy of the matcher, because it
+   cannot depend on hive-mcp."
   (:require [clojure.string :as str]
             [malli.core :as m]))
 
