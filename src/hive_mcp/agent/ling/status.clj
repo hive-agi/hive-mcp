@@ -41,7 +41,7 @@
 
 (defn interrupt-ling!
   "Interrupt a running ling through its spawn mode's strategy. What that does
-   is the backend's: on hive-agent headless it ends the whole run, not just the
+   is the backend's: on the headless backend it ends the whole run, not just the
    current query."
   [ling-id]
   (if-let [ling (get-ling ling-id)]

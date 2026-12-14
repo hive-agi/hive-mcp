@@ -21,7 +21,7 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (defn handle-interrupt
-  "Interrupt a running ling through its strategy. On the hive-agent headless
+  "Interrupt a running ling through its strategy. On the headless
    backend this ends the ling's whole run (the same end as kill's abort, row
    kept), not just its current query or tool call; a loop still inside a tool
    call answers :aborting."
