@@ -21,7 +21,10 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (defn handle-interrupt
-  "Interrupt the current query/task of a running agent-sdk ling."
+  "Interrupt a running ling through its strategy. On the hive-agent headless
+   backend this ends the ling's whole run (the same end as kill's abort, row
+   kept), not just its current query or tool call; a loop still inside a tool
+   call answers :aborting."
   [{:keys [agent_id]}]
   (if (str/blank? agent_id)
     (mcp-error "agent_id is required for interrupt")
