@@ -808,9 +808,24 @@
                (assoc :sandbox (normalize-sandbox (:sandbox params))))]
     (ling-runtime-options base context)))
 
+(defn resume-task-id
+  "The task id a resumed run serves, in the host's dispatch shape
+   task-<NOW>-<first 8 of AGENT-ID>, or nil when the spawn is no resume or has
+   no brief. A resume given no task still starts on the resume brief, but its
+   caller was never told an id to collect it by; the backend adopts a :task-id
+   given in the spawn opts as the run's task id, so the id minted here is the
+   one the spawn answer hands back to `agent collect`. Pure: the caller
+   supplies the clock."
+  [resume brief agent-id now]
+  (when (and (some? resume) (not (str/blank? (str brief))))
+    (let [id (str agent-id)]
+      (str "task-" now "-" (subs id 0 (min 8 (count id)))))))
+
+(m/=> resume-task-id [:=> [:cat :any :any :any :int] [:maybe :string]])
+
 (defn- prepare-ling!
   "Promote the collected request into a ling and its construction options."
-  [{:keys [params agent-id] :as context}]
+  [{:keys [params agent-id loop-params] :as context}]
   (let [{:keys [presets spawn_mode agents]} params
         presets-vec (normalize-preset-names presets)
         mode (choose-spawn-mode! spawn_mode)
@@ -821,10 +836,13 @@
                 (:kanban_task_id params) (:chat-run-id ling-agent)
                 (headless-registry/headless-capabilities (:spawn-mode ling-agent))
                 spawn-impl/new-chat-run-id)
-        ling-agent (cond-> ling-agent run-id (assoc :chat-run-id run-id))]
+        ling-agent (cond-> ling-agent run-id (assoc :chat-run-id run-id))
+        task-id (resume-task-id (:resume loop-params) (:brief context) agent-id
+                                (System/currentTimeMillis))]
     (cond-> (assoc context :ling-agent ling-agent :mode (:spawn-mode ling-agent)
                    :presets-vec presets-vec)
-      run-id (assoc :run-id run-id))))
+      run-id (assoc :run-id run-id)
+      task-id (assoc :task-id task-id))))
 
 (defn- ensure-ling-preflight!
   [{:keys [mode loop-params]}]
@@ -839,7 +857,7 @@
     (throw (ex-info refusal {:spawn-mode mode :fallback "headless"}))))
 
 (defn- seed-spawn-options
-  [{:keys [params parent child-depth child-grant brief mode
+  [{:keys [params parent child-depth child-grant brief mode task-id
            seed-model seed-provider substrate requested-model available-models]}]
   (let [{:keys [kanban_task_id max_budget_usd]} params]
     (cond-> {:task brief
@@ -855,6 +873,7 @@
       requested-model (assoc :requested-model requested-model)
       (seq available-models) (assoc :available-models available-models)
       max_budget_usd (assoc :max-budget-usd max_budget_usd)
+      task-id (assoc :task-id task-id)
       child-grant (assoc :grant child-grant))))
 
 (defn- route-spawn!
@@ -895,7 +914,7 @@
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
            seed-model seed-provider token-budget brief params presets-vec project-id
-           child-grant run-id brief-source tier-route effort]}]
+           child-grant run-id task-id brief-source tier-route effort]}]
   (mcp-json
    (cond-> {:success true :agent-id slave-id :type :ling :parent parent
             :spawn-mode mode :provider routed-provider :model routed-model
@@ -907,6 +926,7 @@
      effort (assoc :effort effort)
      child-grant (assoc :grant child-grant)
      run-id (assoc :run-id run-id)
+     task-id (assoc :task-id task-id)
      (:kanban_task_id params) (assoc :kanban-task-id (:kanban_task_id params))
      (= :card brief-source) (assoc :brief-source brief-source)
      tier-route (assoc :tier-route (select-keys tier-route [:route :chain :skipped :fell-through?]))

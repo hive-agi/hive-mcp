@@ -95,6 +95,10 @@ Addressing, for shout: `to` names ONE peer and the message reaches that agent an
                                     :description "ask: other agent ids that are told the answer"}
                               "timeout_ms" {:type "integer"
                                             :description "Timeout in ms (default 300000)"}
+                              "summary" {:type "boolean"
+                                         :description "status: drop every agent's message ring (message-count stays). Use for a roster census."}
+                              "message_limit" {:type "integer"
+                                               :description "status: messages kept per agent (default 5, newest). 0 keeps none."}
                               "ask_id" {:type "string"
                                         :description "respond: ID of the ask to answer"}
                               "answer" {:type "string"
