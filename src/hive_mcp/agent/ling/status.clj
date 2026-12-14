@@ -40,7 +40,9 @@
 (m/=> get-ling-for-task [:=> [:cat :any] [:maybe spawn/LingValue]])
 
 (defn interrupt-ling!
-  "Interrupt the current query/task of a running ling."
+  "Interrupt a running ling through its spawn mode's strategy. What that does
+   is the backend's: on the headless backend it ends the whole run, not just the
+   current query."
   [ling-id]
   (if-let [ling (get-ling ling-id)]
     (let [mode (or (:spawn-mode ling)
