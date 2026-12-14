@@ -20,6 +20,7 @@
    registry's late-forward-sink when this namespace loads."
   (:require [hive-dsl.result :as r]
             [hive-mcp.await.domain :as domain]
+            [hive-mcp.await.ports :as ports]
             [hive-mcp.await.registry :as registry]
             [hive-mcp.transport.delivery :as delivery]
             [malli.core :as m]
@@ -30,11 +31,12 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (defn- owned-by
-  "The :hive-agent-run awaiters of `awaiters` whose owner is the ling `id`,
-   newest first. Pure."
+  "The run-owner awaiters of `awaiters` (owner kind in
+   `ports/deferred-owner-kinds`) whose owner is the ling `id`, newest first.
+   Pure."
   [awaiters id]
   (->> awaiters
-       (filter #(and (= :hive-agent-run (get-in % [:owner :kind]))
+       (filter #(and (contains? ports/deferred-owner-kinds (get-in % [:owner :kind]))
                      (= (str id) (some-> (get-in % [:owner :ling-id]) str))))
        (sort-by (juxt #(or (:created %) 0) :id))
        reverse))
