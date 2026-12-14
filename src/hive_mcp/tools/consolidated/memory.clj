@@ -365,6 +365,8 @@
                                                    :minimum 1
                                                    :maximum 4
                                                    :description "[add] Abstraction level 1-4"}
+                              "reserved_id" {:type "string"
+                                             :description "[add] Entry id a timed-out add answered as reserved_id. Repeat the add with it to retry without duplicating: an entry already stored under that id is answered, not written twice."}
                               "limit" {:type "integer"
                                        :description "[query/search/expiring] Maximum number of results"}
                               "scope" {:type "string"
