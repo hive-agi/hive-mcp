@@ -167,6 +167,8 @@
   []
   (str "wrap-" (subs (.replace (str (java.util.UUID/randomUUID)) "-" "") 0 12)))
 
+(m/=> new-wrap-id [:=> [:cat] :string])
+
 (defn- ledger-put!
   "Record `row` under `wrap-id`, merging over any earlier row and evicting the
    oldest rows beyond `wrap-ledger-cap`."
@@ -196,6 +198,8 @@
       (and (:isError resp) (string? (:text resp)))
       (assoc :message (:text resp)))))
 
+(m/=> wrap-outcome [:=> [:cat [:maybe :map]] :map])
+
 (defn wrap-status*
   "The recorded status of `wrap-id` from `ledger` (a map). Pure and
    non-consuming: reading it changes nothing. Result:
@@ -205,6 +209,8 @@
     (assoc row :found? true :wrap-id wrap-id)
     {:found? false :wrap-id wrap-id
      :message "no wrap with this id on this server (ids live until the server restarts)"}))
+
+(m/=> wrap-status* [:=> [:cat [:maybe :map] :any] :map])
 
 (defn- wrap-async!
   "Execute wrap crystallization + eviction in background thread.

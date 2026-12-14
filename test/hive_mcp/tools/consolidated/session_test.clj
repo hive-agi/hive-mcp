@@ -513,12 +513,22 @@
     (with-redefs [crystal/handle-wrap-crystallize
                   (fn [_] {:type "text" :text "{\"status\":\"ok\"}"})]
       (let [result (deref (#'session/wrap-async!
+                           "wrap-test-id-1"
                            "swarm-wrap-test-1"
                            "/tmp/test")
                           2000
                           ::timeout)]
         (is (not= ::timeout result))
-        (is (= 0 (:total (ctx-store/context-stats))))))))
+        (is (= 0 (:total (ctx-store/context-stats))))
+        (let [status (session/wrap-status* @@#'session/wrap-ledger "wrap-test-id-1")]
+          (is (:found? status))
+          (is (= :done (:state status))))))))
+
+(deftest test-wrap-status-unknown-id
+  (testing "wrap-status answers found? false for an id it never issued"
+    (let [parsed (parse-response (session/handle-session {:command "wrap-status"
+                                                          :wrap_id "wrap-nope"}))]
+      (is (false? (:found? parsed))))))
 
 (deftest test-complete-evicts-context
   (testing "handle-complete evicts agent context after session completion"

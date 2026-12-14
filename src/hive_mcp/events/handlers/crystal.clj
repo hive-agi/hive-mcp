@@ -303,6 +303,8 @@
                              cards-moved))
          "]")))
 
+(m/=> cards-moved-suffix [:=> [:cat [:maybe [:sequential [:maybe :map]]]] [:maybe :string]])
+
 (defn handle-crystal-wrap-notify
   "Handler for :crystal/wrap-notify events.
 

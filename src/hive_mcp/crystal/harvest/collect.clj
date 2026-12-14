@@ -270,6 +270,8 @@
              :ds-count (count (filter #(= :datascript (:source %)) mine))
              :chroma-count (count (filter #(= :chroma (:source %)) mine))))))
 
+(m/=> scope-task-harvest [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
 (defn scope-kanban-activity
   "Narrow a `harvest-kanban-activity` result to LINEAGE by :agent-id. Pure."
   [h lineage]
@@ -277,6 +279,8 @@
     h
     (let [mine (scope-rows-by-agent (:tasks-completed h) :agent-id lineage)]
       (assoc h :tasks-completed mine :completed-count (count mine)))))
+
+(m/=> scope-kanban-activity [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
 
 (defn scope-kanban-movements
   "Narrow a `harvest-kanban-movements-direct` result to LINEAGE by the
@@ -291,6 +295,8 @@
                            (map #(str (or (:kanban-movement/from %) "nil") "->" (:kanban-movement/to %))
                                 mine))))))
 
+(m/=> scope-kanban-movements [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
 (defn moved-cards
   "The cards a harvest's kanban movements moved: [{:id :from :to :title}] in
    movement order. Pure. This is what the wrap's `kanban->done` count counts,
@@ -302,6 +308,8 @@
                   :to (:kanban-movement/to mv)
                   :title (:kanban-movement/title mv)})
         (:movements kanban-movements)))
+
+(m/=> moved-cards [:=> [:cat [:maybe :map]] [:vector :map]])
 
 (defn- harvest-progress-direct
   "Harvest progress notes directly from Chroma (no Emacs roundtrip).
