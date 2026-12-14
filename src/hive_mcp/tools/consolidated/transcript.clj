@@ -663,6 +663,11 @@
     (cond-> {:lings rows :count (count rows)}
       (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped)))))
 
+(defn- max-chars-param
+  "The max_chars a call names under either spelling."
+  [params]
+  (or (:max_chars params) (:max-chars params)))
+
 (defn- multi-digest
   "One compact digest row per ling the listing filters of `params` select."
   [source parents runs params now-ms]
@@ -691,11 +696,6 @@
   "The agent id a call names under any of its spellings."
   [params]
   (or (:agent-id params) (:agent_id params) (:id params)))
-
-(defn- max-chars-param
-  "The max_chars a call names under either spelling."
-  [params]
-  (or (:max_chars params) (:max-chars params)))
 
 (defn- with-entries-render
   "Coerce the content mode of `params`, then call `f` with the entries
