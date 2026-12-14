@@ -46,8 +46,9 @@
     (is (= 49 (count (:universe top)) (count (:covered top))) "every top-level public defn")
     ;; 49 on staging (tier-model and request-caller) + 6 card-brief fns in
     ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
-    ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56.
-    (is (= 56 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56;
+    ;; + resume-task-id (spawn, with its m/=> contract): 57.
+    (is (= 57 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

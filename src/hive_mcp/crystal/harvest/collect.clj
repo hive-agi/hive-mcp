@@ -222,9 +222,101 @@
 ;; Direct Harvest Functions (bypass Emacs — JVM-native)
 ;; =============================================================================
 
+(defn- tag-id
+  "The part of tag T after PREFIX, nil when T does not start with it."
+  [t prefix]
+  (when (and (string? t) (str/starts-with? t prefix))
+    (subs t (count prefix))))
+
+(defn authored-by-lineage?
+  "True when memory entry ENTRY carries an `agent:<id>` or `agent-session:<id>`
+   tag whose id is in LINEAGE. Pure. The bare `coordinator` role is never in a
+   lineage, so the shared `agent:coordinator` tag attributes nothing; the
+   per-session `agent-session:coordinator:<hex>` tag does.
+   Kanban 20261214102140-0d437abb."
+  [entry lineage]
+  (boolean (some (fn [t] (or (contains? lineage (tag-id t "agent:"))
+                             (contains? lineage (tag-id t "agent-session:"))))
+                 (:tags entry))))
+
+(m/=> authored-by-lineage? [:=> [:cat [:maybe :map] [:set :string]] :boolean])
+
+(defn scope-rows-by-agent
+  "Keep the registry rows whose AGENT-KEY value is in LINEAGE. Pure. A nil
+   lineage means the caller asked for no scoping and ROWS come back as they
+   are; with a lineage, a row that names no agent cannot be attributed to the
+   caller and is dropped.
+   Kanban 20261214102140-0d437abb."
+  [rows agent-key lineage]
+  (if (nil? lineage)
+    rows
+    (filterv #(contains? lineage (get % agent-key)) rows)))
+
+(m/=> scope-rows-by-agent [:=> [:cat [:maybe [:sequential [:maybe :map]]] :keyword [:maybe [:set :string]]] [:sequential :any]])
+
+(defn scope-task-harvest
+  "Narrow a `harvest-tasks-direct` result to LINEAGE. Pure. A DataScript row is
+   the caller's when its :agent-id is in the lineage; a Chroma card note when
+   it carries a lineage `agent:`/`agent-session:` tag. nil lineage: unchanged.
+   Kanban 20261214102140-0d437abb."
+  [h lineage]
+  (if (nil? lineage)
+    h
+    (let [mine (filterv #(if (= :chroma (:source %))
+                           (authored-by-lineage? % lineage)
+                           (contains? lineage (:agent-id %)))
+                        (:tasks h))]
+      (assoc h :tasks mine :count (count mine)
+             :ds-count (count (filter #(= :datascript (:source %)) mine))
+             :chroma-count (count (filter #(= :chroma (:source %)) mine))))))
+
+(m/=> scope-task-harvest [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
+(defn scope-kanban-activity
+  "Narrow a `harvest-kanban-activity` result to LINEAGE by :agent-id. Pure."
+  [h lineage]
+  (if (nil? lineage)
+    h
+    (let [mine (scope-rows-by-agent (:tasks-completed h) :agent-id lineage)]
+      (assoc h :tasks-completed mine :completed-count (count mine)))))
+
+(m/=> scope-kanban-activity [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
+(defn scope-kanban-movements
+  "Narrow a `harvest-kanban-movements-direct` result to LINEAGE by the
+   movement's :kanban-movement/agent-id, recomputing :count and :transitions.
+   Pure. A movement stamped with no agent cannot be attributed and is dropped."
+  [h lineage]
+  (if (nil? lineage)
+    h
+    (let [mine (scope-rows-by-agent (:movements h) :kanban-movement/agent-id lineage)]
+      (assoc h :movements mine :count (count mine)
+             :transitions (frequencies
+                           (map #(str (or (:kanban-movement/from %) "nil") "->" (:kanban-movement/to %))
+                                mine))))))
+
+(m/=> scope-kanban-movements [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
+(defn moved-cards
+  "The cards a harvest's kanban movements moved: [{:id :from :to :title}] in
+   movement order. Pure. This is what the wrap's `kanban->done` count counts,
+   so a reader can check the count against the board.
+   Kanban 20261214102140-0d437abb."
+  [kanban-movements]
+  (mapv (fn [mv] {:id (:kanban-movement/task-id mv)
+                  :from (:kanban-movement/from mv)
+                  :to (:kanban-movement/to mv)
+                  :title (:kanban-movement/title mv)})
+        (:movements kanban-movements)))
+
+(m/=> moved-cards [:=> [:cat [:maybe :map]] [:vector :map]])
+
 (defn- harvest-progress-direct
-  "Harvest progress notes directly from Chroma (no Emacs roundtrip)."
-  [{:keys [directory]}]
+  "Harvest progress notes directly from Chroma (no Emacs roundtrip).
+
+   :lineage, when given, keeps only the notes written by the caller or its
+   lings; without it every author's ephemeral notes in the project come back."
+  [{:keys [directory lineage]}]
   (result/rescue {:notes [] :count 0}
                  (let [dir (or directory (ctx/current-directory))
                        project-id (when dir (scope/get-current-project-id dir))
@@ -234,6 +326,7 @@
                                                  :limit 100)
                        notes (->> raw
                                   (filter #(= "ephemeral" (:duration %)))
+                                  (filter #(or (nil? lineage) (authored-by-lineage? % lineage)))
                                   (take 50)
                                   vec)
                        ms (- (System/currentTimeMillis) t0)]
@@ -672,17 +765,17 @@
   "Boundary: start the 8 parallel source reads on the IO pool. Returns a map of
    source key -> future."
   [{:keys [dir effective-agent project-id scoped lineage]}]
-  {:progress   (pool/with-io (harvest-progress-direct {:directory dir}))
-   :tasks      (pool/with-io (harvest-tasks-direct scoped))
+  {:progress   (pool/with-io (harvest-progress-direct {:directory dir :lineage lineage}))
+   :tasks      (pool/with-io (scope-task-harvest (harvest-tasks-direct scoped) lineage))
    :commits    (pool/with-io (harvest-commits-direct {:directory dir :agent-id effective-agent}))
    :recalls    (pool/with-io (let [all (result/rescue {} (recall/get-buffered-recalls))]
                                (if lineage
                                  (scope-recalls all lineage project-id)
                                  all)))
    :hivemind   (pool/with-io (harvest-hivemind-messages {:directory dir, :agent-id effective-agent, :lineage lineage}))
-   :kanban     (pool/with-io (harvest-kanban-activity scoped))
+   :kanban     (pool/with-io (scope-kanban-activity (harvest-kanban-activity scoped) lineage))
    :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent}))
-   :kanban-mvs (pool/with-io (harvest-kanban-movements-direct scoped))})
+   :kanban-mvs (pool/with-io (scope-kanban-movements (harvest-kanban-movements-direct scoped) lineage))})
 
 (defn- await-harvest-sources
   "Boundary: deref every source future against the harvest deadline. A source
@@ -767,6 +860,7 @@
       :harvested-task-ids     (vec (distinct (keep :id (:tasks tasks))))
       :harvested-movement-ids (vec (distinct (keep :kanban-movement/id
                                                    (:movements kanban-mvs))))
+      :cards-moved            (moved-cards kanban-mvs)
       :session-ref            session-ref)
       lineage (assoc :project-id project-id
                      :coordination-agent-ids (vec (sort lineage))))))

@@ -18,6 +18,15 @@
       (is (str/includes? d "success:true means Emacs was asked to open the session"))
       (is (str/includes? d "agent status")))))
 
+(deftest interrupt-states-it-ends-the-whole-run
+  (let [d  (:description agent/tool-def)
+        ap (get-in agent/tool-def [:inputSchema :properties "agent_id" :description])]
+    (is (str/includes? d "interrupt (ends the ling's whole run"))
+    (is (str/includes? d "does NOT cancel one query or tool call"))
+    (is (not (str/includes? d "interrupt current query")))
+    (is (str/includes? ap "interrupt"))
+    (is (str/includes? ap "whole run"))))
+
 (deftest kill-batch-states-what-killed-means
   (let [d (:description agent/tool-def)]
     (is (str/includes? d ":killed only once its run loop has exited"))

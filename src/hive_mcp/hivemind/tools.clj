@@ -60,6 +60,52 @@
   "What a ling reads when its shout carried nothing to send."
   "Shout NOT sent: empty payload. Pass `message` (and optionally `task`) as TOP-LEVEL params, not only as keys under `data`.")
 
+(defn ask-refusal
+  "Pure: the refusal an ask gets before any popup opens, or nil when it can be
+   asked. An ask with no question text shows the human only option buttons, so
+   it is refused and the reply names the param the caller probably meant."
+  [{:keys [question message help] :as _args}]
+  (when-not (present-text question)
+    {:type "text"
+     :isError true
+     :text (json/write-str
+            {:error "question is required: an ask without question text shows the human nothing to answer"
+             :hint (cond
+                     (present-text message)
+                     "hivemind ask takes `question`, not `message` (`message` is for shout). Nothing was asked."
+                     (or (true? help) (= "true" help))
+                     "ask has no `help` param. Params: question (required), context, expects, options, cc, timeout_ms. Nothing was asked."
+                     :else
+                     "Pass `question` (one line) and optionally context, expects, options, cc, timeout_ms. Nothing was asked.")})}))
+
+(m/=> ask-refusal [:=> [:cat [:maybe :map]] [:maybe :map]])
+
+(def ^:private default-status-message-limit
+  "Messages kept per agent in a hivemind status answer unless the caller asks
+   for more. A whole-roster read with every ring in full passed 116k chars."
+  5)
+
+(defn shape-status
+  "Pure: bound a `get-status` answer for the wire. `summary?` drops every
+   agent's messages (keeping :message-count); otherwise each agent keeps its
+   last `message-limit` messages (default 5). :message-count always carries the
+   true count."
+  [status {:keys [summary? message-limit]}]
+  (let [n (if (and (integer? message-limit) (<= 0 message-limit))
+            message-limit
+            default-status-message-limit)]
+    (update status :agents
+            (fn [agents]
+              (into {}
+                    (map (fn [[id agent]]
+                           (let [msgs (vec (:messages agent))]
+                             [id (-> agent
+                                     (assoc :message-count (count msgs))
+                                     (assoc :messages (if summary? [] (vec (take-last n msgs)))))]))
+                         agents))))))
+
+(m/=> shape-status [:=> [:cat :map :map] :map])
+
 (def tools
   [{:name "hivemind_shout"
     :description "Send a message into the swarm.
@@ -244,30 +290,32 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                                              :description "Explicit project-id override. Wins over directory-derivation."}}
                   :required ["question"]}
     :handler (fn [{:keys [agent_id _caller_id question context expects options cc
-                          timeout_ms directory project_id]}]
-               (let [effective-id (or (ctx/session-agent-id agent_id _caller_id)
-                                      (ctx/current-agent-id)
-                                      (System/getenv "CLAUDE_SWARM_SLAVE_ID")
-                                      "unknown-agent")
-                     effective-dir (or directory
-                                       (ctx/current-directory))
-                     effective-project-id (or project_id
-                                              (when effective-dir (project-scope/get-current-project-id effective-dir)))
-                     result (messaging/ask! effective-id question options
-                                            :timeout-ms (or timeout_ms 300000)
-                                            :project-id effective-project-id
-                                            :context context
-                                            :expects expects
-                                            :cc cc)]
-                 {:type "text"
-                  :text (json/write-str
-                         (if (:timeout result)
-                           {:timeout true :message "No response within timeout"}
-                           {:answer (:answer result (:decision result))
-                            :decision (:decision result)
-                            :by (:by result)
-                            :directory effective-dir
-                            :project-id effective-project-id}))}))}
+                          timeout_ms directory project_id] :as args}]
+               (if-let [refusal (ask-refusal args)]
+                 refusal
+                 (let [effective-id (or (ctx/session-agent-id agent_id _caller_id)
+                                        (ctx/current-agent-id)
+                                        (System/getenv "CLAUDE_SWARM_SLAVE_ID")
+                                        "unknown-agent")
+                       effective-dir (or directory
+                                         (ctx/current-directory))
+                       effective-project-id (or project_id
+                                                (when effective-dir (project-scope/get-current-project-id effective-dir)))
+                       result (messaging/ask! effective-id question options
+                                              :timeout-ms (or timeout_ms 300000)
+                                              :project-id effective-project-id
+                                              :context context
+                                              :expects expects
+                                              :cc cc)]
+                   {:type "text"
+                    :text (json/write-str
+                           (if (:timeout result)
+                             {:timeout true :message "No response within timeout"}
+                             {:answer (:answer result (:decision result))
+                              :decision (:decision result)
+                              :by (:by result)
+                              :directory effective-dir
+                              :project-id effective-project-id}))})))}
 
    {:name "hivemind_status"
     :description "Get current hivemind coordinator status.
@@ -283,14 +331,21 @@ This prevents cross-project pollution in multi-project hivemind sessions."
                   :properties {"directory" {:type "string"
                                             :description "Working directory to scope results to a specific project. Pass your cwd to see only agents from your project."}
                                "project_id" {:type "string"
-                                             :description "Explicit project-id override. Wins over directory-derivation; use when caller already knows the project (e.g. cross-project audits)."}}
+                                             :description "Explicit project-id override. Wins over directory-derivation; use when caller already knows the project (e.g. cross-project audits)."}
+                               "summary" {:type "boolean"
+                                          :description "Drop every agent's message ring (message-count stays). Use for a roster census."}
+                               "message_limit" {:type "integer"
+                                                :description "Messages kept per agent (default 5, newest). 0 keeps none."}}
                   :required []}
-    :handler (fn [{:keys [directory project_id]}]
+    :handler (fn [{:keys [directory project_id summary message_limit]}]
                (let [effective-dir (or directory (ctx/current-directory))
                      project-id (or project_id
                                     (when effective-dir (project-scope/get-current-project-id effective-dir)))]
                  {:type "text"
-                  :text (json/write-str (status/get-status project-id))}))}
+                  :text (json/write-str
+                         (shape-status (status/get-status project-id)
+                                       {:summary? (or (true? summary) (= "true" summary))
+                                        :message-limit message_limit}))}))}
 
    {:name "hivemind_respond"
     :description "Answer a pending ask from an agent.
