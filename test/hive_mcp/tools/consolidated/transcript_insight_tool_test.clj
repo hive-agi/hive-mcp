@@ -7,6 +7,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [hive-dsl.result :as r]
+            [hive-mcp.agent.transcript-insight :as ti]
             [hive-mcp.agent.transcript-source :as src]
             [hive-mcp.tools.consolidated.transcript :as transcript]
             [hive-mcp.schema.tools :as schema]))
@@ -188,3 +189,34 @@
   (is (= ["e3-c"] (map :agent (:lings (body (call {:command "digest" :agent "e3-*"}))))))
   (is (= 1 (:errors (first (:lings (body (call {:command "digest" :agent "e3-*"})))))))
   (is (:isError (call {:command "digest" :agent "ghost"}))))
+
+(deftest find-since-selects-entries-by-their-own-time
+  ;; ss-a was modified 1s ago, so a run-level since keeps it whole; its
+  ;; entries are stamped 0s, 1s and 2s after the epoch (now = 100000s).
+  (let [hits (fn [since] (->> (body (call {:command "find" :query "bug" :since since}))
+                              :hits
+                              (map (juxt :agent :turn))
+                              set))]
+    (is (= #{["ss-a" 0] ["ss-a" 1] ["ss-a" 2] ["e3-c" 0]} (hits "2d")))
+    (is (= #{["ss-a" 2]} (hits "99998s"))
+        "turns 0 and 1 of the recent run are older than the instant")
+    (is (= #{["ss-a" 1] ["ss-a" 2]} (hits "99999s")))
+    (is (= #{} (hits "1s")) "no entry is that new"))
+  (testing "an entry with no timestamp cannot be shown newer, so a window leaves it out"
+    (is (not (ti/entry-in-window? {:transcript/turn 1 :transcript/content "x"} 5)))
+    (is (ti/entry-in-window? {:transcript/turn 1 :transcript/content "x"} nil))))
+
+(deftest digest-rows-carry-the-whole-final-message-on-request
+  (let [long-final (apply str (repeat 50 "closing sentence. "))
+        ports*     (assoc ports :source
+                          (reify src/TranscriptSource
+                            (list-transcripts [_]
+                              (r/ok [{:agent-id "w-1" :project-id "p" :source :datalevin :modified now}]))
+                            (read-entries [_ _]
+                              (r/ok [(e "w-1" 0 :user "go") (e "w-1" 1 :assistant long-final)]))))
+        digest     (fn [params] (transcript/handle-transcript ports* (merge {:command "digest" :agent "w-*"} params)))
+        final-of   (fn [params] (-> (digest params) body :lings first :final))]
+    (is (= 120 (count (final-of {}))) "the default stays a preview")
+    (is (= long-final (final-of {:full true})))
+    (is (= (subs long-final 0 300) (final-of {:max_chars 300})))
+    (is (:isError (digest {:max_chars 0})))))
