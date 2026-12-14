@@ -135,6 +135,13 @@
                      [:=> [:cat ifn? [:sequential EdgeRequest]] EdgeOutcome]
                      [:=> [:cat ifn? [:sequential EdgeRequest] :any] EdgeOutcome]])
 
+(def ^:private QueuedStatus
+  [:maybe [:map [:status [:= "queued"]] [:idempotency_key :string]
+           [:edges [:vector [:map [:from :any] [:to :any] [:relation :any]]]]
+           [:how :string]]])
+
+(m/=> queued-status [:=> [:cat :string [:maybe [:sequential :map]]] QueuedStatus])
+
 (m/=> outcome-check
   [:function
    [:=> [:cat :string [:maybe [:sequential :map]] [:maybe :map]] OutcomeCheck]

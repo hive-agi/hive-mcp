@@ -1089,6 +1089,11 @@
 
 (m/=> handle-add [:=> [:cat [:maybe :map]] core/McpResponse])
 
+(m/=> valid-reserved-id? [:=> [:cat :any] :boolean])
+(m/=> reserved-id-note [:=> [:cat [:maybe :string]] :string])
+(m/=> drain-queued-edges! [:=> [:cat] [:map [:total :int] [:applied :int]
+                                      [:stuck {:optional true} [:vector :string]]]])
+
 (m/=> index-receipt [:=> [:cat :any] IndexReceipt])
 (m/=> dedup-merged-tags [:=> [:cat [:maybe [:sequential :any]] [:maybe [:sequential :any]]] [:sequential :any]])
 (m/=> kg-link-params [:=> [:cat [:maybe :map]] [:map-of :keyword :any]])

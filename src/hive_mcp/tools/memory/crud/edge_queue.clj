@@ -127,3 +127,5 @@
 (m/=> park! [:=> [:cat [:map [:entry-id :string] [:edges [:sequential EdgeIntent]]]] :string])
 (m/=> pending-ids [:=> [:cat] [:vector :string]])
 (m/=> drain! [:=> [:cat ifn?] [:map [:total :int] [:applied :int]]])
+(m/=> lookup [:=> [:cat :any] [:maybe :map]])
+(m/=> remove! [:=> [:cat :any] :boolean])
