@@ -285,6 +285,9 @@
                                           :tags tags :directory eff-dir
                                           :agent_id eff-agent :duration "permanent"
                                           :knowledge_gaps []
+                                          ;; a retry of a timed-out create names the id the
+                                          ;; timeout error reserved; see handle-add
+                                          :reserved_id (:reserved_id params)
                                           :store-key (kanban-facade/active-key)})]
     (log/info "kanban-create result:" crud-result)
     (if (:isError crud-result)

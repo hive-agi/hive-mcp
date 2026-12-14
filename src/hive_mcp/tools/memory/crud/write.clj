@@ -28,6 +28,7 @@
             [hive-mcp.tools.memory.crud.deferred :as deferred]
             [hive-mcp.embeddings.shared-gate :as embed-gate]
             [hive-mcp.tools.memory.crud.edge-outcome :as edge-outcome]
+            [hive-mcp.tools.memory.crud.edge-queue :as edge-queue]
             [hive-mcp.extensions.registry :as ext]
             [malli.core :as m]
             [hive-mcp.memory.write-latency :as write-latency]
@@ -96,6 +97,25 @@
     (swap! progress assoc :stage stage :stage-since-ns (System/nanoTime)))
   nil)
 
+(defn valid-reserved-id?
+  "Pure: true when `id` can serve as a caller-supplied reserved entry id: a
+   string of 8-64 letters, digits, '-' or '_'. Keeps a caller-controlled id out
+   of path and query position."
+  [id]
+  (boolean (and (string? id) (re-matches #"[A-Za-z0-9_-]{8,64}" id))))
+
+(defn reserved-id-note
+  "Pure: the sentence telling a caller whose add did not answer which id it
+   reserved and how to learn whether the write landed without duplicating it,
+   or \"\" when no id was reserved."
+  [reserved-id]
+  (if reserved-id
+    (str " reserved_id=" reserved-id ". The entry may have landed: poll with `memory get id="
+         reserved-id "`. To retry without duplicating, repeat the same add with"
+         " reserved_id=" reserved-id "; an entry already stored under that id is"
+         " answered, not written twice.")
+    ""))
+
 (defn- record-stage-ms!
   "Add `ms` to `stage`'s wall time under :timings on `progress` (a stage may
    run more than once, e.g. :kg-edges per relation). nil `progress` is a no-op.
@@ -114,23 +134,25 @@
    (stage :queued), :stage-stalled when a stage was entered and did not
    return in time."
   [snapshot timeout-ms now-ns]
-  (let [{:keys [stage started-ns stage-since-ns]} snapshot
+  (let [{:keys [stage started-ns stage-since-ns reserved-id]} snapshot
         stage (or stage :queued)
         ->ms  (fn [from] (if from (quot (max 0 (- now-ns from)) 1000000) 0))]
-    {:stage            stage
-     :elapsed-ms       (->ms started-ns)
-     :stage-elapsed-ms (->ms stage-since-ns)
-     :timeout-ms       timeout-ms
-     :cause            (if (= :queued stage) :pool-queue-wait :stage-stalled)}))
+    (cond-> {:stage            stage
+             :elapsed-ms       (->ms started-ns)
+             :stage-elapsed-ms (->ms stage-since-ns)
+             :timeout-ms       timeout-ms
+             :cause            (if (= :queued stage) :pool-queue-wait :stage-stalled)}
+      reserved-id (assoc :reserved-id reserved-id))))
 
 (defn timeout-message
   "Human-readable text for a `timeout-diagnostic` map. Keeps the historical
    `memory add timed out after <N>ms` prefix and appends the stage, how long
    the stage ran, the cause, and the EDN of the full diagnostic."
-  [{:keys [stage stage-elapsed-ms timeout-ms cause] :as diag}]
+  [{:keys [stage stage-elapsed-ms timeout-ms cause reserved-id] :as diag}]
   (str "memory add timed out after " timeout-ms "ms in stage " stage
        " (stage elapsed " stage-elapsed-ms "ms, cause " cause "). "
-       "The write may still land later. " (pr-str diag)))
+       "The write may still land later." (reserved-id-note reserved-id)
+       " " (pr-str diag)))
 
 (def default-stage-budgets-ms
   "Per-stage wall-clock budget, in ms, for one memory add. A stage that
@@ -155,10 +177,11 @@
 (defn stage-budget-message
   "Human-readable text for a stage that outran its budget. Names the stage,
    its budget and how long it had run, then the EDN of the diagnostic."
-  [{:keys [stage budget-ms elapsed-ms] :as diag}]
+  [{:keys [stage budget-ms elapsed-ms reserved-id] :as diag}]
   (str "memory add stage " stage " exceeded its " budget-ms "ms budget"
-       " (stage elapsed " elapsed-ms "ms). The write may still land later. "
-       (pr-str diag)))
+       " (stage elapsed " elapsed-ms "ms). The write may still land later."
+       (reserved-id-note reserved-id)
+       " " (pr-str diag)))
 
 (defn- run-stage!
   "Run `f` as write stage `stage`: record the stage on `progress`, then, when
@@ -178,8 +201,10 @@
                          (catch java.util.concurrent.ExecutionException e
                            (throw (or (.getCause e) e))))]
           (if (= r ::over-budget)
-            (let [diag {:stage stage :budget-ms budget-ms
-                        :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}]
+            (let [diag (cond-> {:stage stage :budget-ms budget-ms
+                                :elapsed-ms (quot (- (System/nanoTime) start) 1000000)}
+                         (:reserved-id (some-> progress deref))
+                         (assoc :reserved-id (:reserved-id @progress)))]
               (future-cancel fut)
               (log/warn "memory add stage over budget:" (pr-str diag))
               (throw (ex-info (stage-budget-message diag)
@@ -234,13 +259,21 @@
    so KG back-edge bookkeeping survives a transient transport drop."
   [target-id edge-id]
   (when-let [[_slot store target-entry] (find-target-store target-id)]
-    (let [existing-incoming (or (:kg-incoming target-entry) [])
-          updated-incoming  (conj existing-incoming edge-id)
-          updates           {:kg-incoming updated-incoming}]
-      (with-resilience
-        (if (mem-proto/metadata-write-store? store)
-          (mem-proto/update-metadata! store target-id updates)
-          (mem-proto/update-entry!    store target-id updates))))))
+    (let [existing-incoming (or (:kg-incoming target-entry) [])]
+      ;; Idempotent: the queued-edge drain replays this for an edge whose
+      ;; back-edge may already be recorded.
+      (when-not (some #{edge-id} existing-incoming)
+        (let [updates {:kg-incoming (conj (vec existing-incoming) edge-id)}]
+          (with-resilience
+            (if (mem-proto/metadata-write-store? store)
+              (mem-proto/update-metadata! store target-id updates)
+              (mem-proto/update-entry!    store target-id updates))))))))
+
+(defn- edge-created-by
+  "The :created-by an edge written for `agent-id` carries."
+  [agent-id]
+  (ctx/attribution-created-by (ctx/current-attribution agent-id)
+                              (when agent-id (str "agent:" agent-id))))
 
 (defn- create-kg-edges!
   "Create KG edges for the given relationships and update target entries.
@@ -261,8 +294,7 @@
        that outruns it is logged naming the stage and the target, and the
        edge ids are still returned (phase 1 already committed them)."
   [entry-id {:keys [kg_implements kg_supersedes kg_depends_on kg_refines]} project-id agent-id]
-  (let [created-by   (ctx/attribution-created-by (ctx/current-attribution agent-id)
-                                           (when agent-id (str "agent:" agent-id)))
+  (let [created-by   (edge-created-by agent-id)
         edge-records
         (kg-conn/with-tx-batch
           (let [add-edges (fn [targets relation]
@@ -301,6 +333,60 @@
           (log/warn "memory add stage :kg-edges: back-edge bookkeeping did not finish within"
                     budget-ms "ms for targets" (vec missed)))))
     (mapv :edge-id edge-records)))
+
+(defn- park-edges!
+  "Park the edges a stage-budget overrun left unconfirmed in the durable edge
+   queue and answer the `queued` status for the response, or nil when the park
+   itself failed (the caller then reports the edges as errors, never as queued
+   without a record on disk)."
+  [entry-id requests {:keys [store-key project-id agent-id]}]
+  (try
+    (edge-queue/park! {:entry-id   entry-id
+                       :edges      requests
+                       :store-key  (or store-key :default)
+                       :project-id project-id
+                       :created-by (edge-created-by agent-id)})
+    (edge-outcome/queued-status entry-id requests)
+    (catch Exception e
+      (log/error e "Could not park KG edges of" entry-id "in the durable queue")
+      nil)))
+
+(defn- apply-queued-edges!
+  "Drain one queue record: write each owed edge unless it exists, record the
+   back-edges (idempotent) and merge the edge ids into the entry's
+   :kg-outgoing. {:done? true} when the entry is visible and every write ran;
+   {:done? false :reason ..} leaves the record queued."
+  [{:keys [entry-id edges store-key project-id created-by]}]
+  (let [store (mem-proto/get-store (or store-key :default))
+        entry (with-resilience (mem-proto/get-entry store entry-id))]
+    (if-not entry
+      {:done? false :reason :entry-not-visible}
+      (let [ids (mapv (fn [{:keys [relation to]}]
+                        (let [rel (keyword relation)]
+                          (or (:kg-edge/id (kg-edges/find-edge entry-id to rel))
+                              (let [edge-id (kg-edges/add-edge!
+                                              {:from entry-id :to to :relation rel
+                                               :scope project-id :confidence 1.0
+                                               :created-by created-by}
+                                              ;; sync: the replay's find-edge must see it
+                                              kg-conn/transact-sync!)]
+                                edge-id))))
+                      edges)
+            _   (doseq [[{:keys [to]} edge-id] (map vector edges ids)]
+                  (update-target-incoming! to edge-id))
+            existing (vec (:kg-outgoing entry))
+            merged   (vec (distinct (concat existing ids)))]
+        (when (not= merged existing)
+          (with-stage-resilience
+            (mem-proto/update-entry! store entry-id {:kg-outgoing merged})))
+        {:done? true}))))
+
+(defn drain-queued-edges!
+  "Housekeeping entry point: write every queued KG edge intent once. A record
+   whose entry is not visible yet, or whose write failed, stays queued for the
+   next sweep. Returns {:total :applied} plus :stuck (ids) when any remain."
+  []
+  (edge-queue/drain! apply-queued-edges!))
 
 (defn- build-entry-tags
   "Build complete tags vector: base, agent, attribution, KG markers, and scope.
@@ -451,9 +537,9 @@
   "Index via the registered store; optional receipt support is negotiated on
    the outermost store. Embedding failures still park in the durable outbox."
   [{:keys [type content tags-with-scope content-hash duration-str
-           expires project-id abstraction-level knowledge-gaps store-key]
+           expires project-id abstraction-level knowledge-gaps store-key entry-id]
     :or {store-key :default}}]
-  (let [base-entry {:id (mem-proto/generate-id)
+  (let [base-entry {:id (or entry-id (mem-proto/generate-id))
                     :type type :content content :tags tags-with-scope
                     :content-hash content-hash :duration duration-str
                     :expires (or expires "") :project-id project-id
@@ -576,7 +662,7 @@
    when the entry was retrieved, else an err whose :message is the retrieval
    failure the caller reads. `requested`/`gate-reason` name a type the review
    gate parked the entry under (nil when none)."
-  [entry-id {:keys [created pending edge-ids edge-errors link-pending kg-check
+  [entry-id {:keys [created pending edge-ids edge-errors edges-queued link-pending kg-check
                     requested parked-as gate-reason]}]
   (if created
     (r/ok (cond-> (assoc (fmt/entry->receipt created) :id entry-id)
@@ -584,6 +670,7 @@
                            :embedding_error (some-> pending :deferred/last-error :error str))
             (seq edge-ids) (assoc :kg_edges_created edge-ids)
             (seq edge-errors) (assoc :kg_edge_errors edge-errors)
+            edges-queued (assoc :kg_edges_queued edges-queued)
             link-pending (assoc :kg_outgoing_pending link-pending)
             kg-check (assoc :kg_check kg-check)
             requested
@@ -633,7 +720,7 @@
   (let [store (mem-proto/get-store store-key)
         pending (deferred/lookup entry-id)
         requests (edge-outcome/edge-requests kg-params)
-        {:keys [edge-ids edge-errors]}
+        {:keys [edge-ids edge-errors over-budget?]}
         (if (seq requests)
           (edge-outcome/attempt-edges
            #(run-stage! progress :kg-edges
@@ -641,6 +728,14 @@
            requests
            entry-id)
           {:edge-ids [] :edge-errors []})
+        ;; A :kg-edges stage over its budget is not a failure: the edge write may
+        ;; still land. Park the intent durably and answer 'queued' with the entry
+        ;; id as idempotency key; only a failed park keeps the edges as errors.
+        edges-queued (when over-budget?
+                       (park-edges! entry-id requests
+                                    {:store-key store-key :project-id project-id
+                                     :agent-id agent-id}))
+        edge-errors (if edges-queued [] edge-errors)
         pending (if (and pending (seq edge-ids))
                   (do (deferred/amend! entry-id {:kg-outgoing edge-ids})
                       (deferred/lookup entry-id))
@@ -658,6 +753,7 @@
                                    :pending      pending
                                    :edge-ids     edge-ids
                                    :edge-errors  edge-errors
+                                   :edges-queued edges-queued
                                    :link-pending link-pending
                                    :kg-check     kg-check
                                    :requested    requested
@@ -668,6 +764,7 @@
     (log/info "Created memory entry:" entry-id
               (when (seq edge-ids) (str " with " (count edge-ids) " KG edges"))
               (when (seq edge-errors) (str " edge-errors:" (count edge-errors)))
+              (when edges-queued (str " edges-queued:" (count (:edges edges-queued))))
               (when link-pending (str " kg-outgoing pending:" (:reason link-pending)))
               (when (seq knowledge-gaps) (str " gaps:" (count knowledge-gaps))))
     (write-events/notify! :added {:id entry-id :memory-type type
@@ -761,7 +858,7 @@
    over budget answers an error naming that stage."
   [{:keys [type content tags duration directory agent_id
            kg_implements kg_supersedes kg_depends_on kg_refines abstraction_level
-           knowledge_gaps store-key progress]
+           knowledge_gaps store-key progress reserved_id entry-id]
     :or   {store-key :default}}]
   (let [tags-vec (coerce-vec! tags :tags [])
         kg-vecs {:kg-implements-vec (coerce-vec! kg_implements :kg_implements [])
@@ -792,9 +889,15 @@
             content-hash (mem-proto/content-hash content)
             duration-str (effective-duration type duration)
             expires (dur/calculate-expires duration-str)
+            ;; A retry carrying the reserved id of an earlier add that timed out:
+            ;; when that entry landed it is answered as the duplicate (tags
+            ;; merged, nothing new written), so a retry never duplicates.
             existing (run-stage! progress :dedup-lookup
                                  #(with-stage-resilience
-                                    (mem-proto/find-duplicate store type content-hash {:project-id project-id})))]
+                                    (or (when reserved_id
+                                          (mem-proto/get-entry store reserved_id))
+                                        (mem-proto/find-duplicate store type content-hash
+                                                                  {:project-id project-id}))))]
         (if existing
           (let [merged-tags (dedup-merged-tags (:tags existing) tags-with-scope)
                 updated (run-stage! progress :dedup-update
@@ -812,7 +915,8 @@
                            :expires expires :project-id project-id
                            :abstraction-level abstraction-level
                            :knowledge-gaps knowledge-gaps :agent-id agent-id
-                           :store-key store-key :progress progress}
+                           :store-key store-key :progress progress
+                           :entry-id entry-id}
                 add-result (run-stage! progress :index #(index-entry! entry-ctx))
                 indexed (index-receipt add-result)]
             (if (r/err? indexed)
@@ -869,7 +973,15 @@
             timeout-ms *write-timeout-ms*
             progress (new-progress)
             embed-ms (atom 0)
-            args (assoc args :progress progress)
+            ;; Reserve the entry id before any pooled work, so a timeout or a
+            ;; stage overrun can still tell the caller which id the write may
+            ;; land under (friction 20261117124402-5d7af346). A valid
+            ;; caller-supplied :reserved_id (a retry) is kept.
+            reserved-id (if (valid-reserved-id? (:reserved_id args))
+                          (:reserved_id args)
+                          (mem-proto/generate-id))
+            _ (swap! progress assoc :reserved-id reserved-id)
+            args (assoc args :progress progress :entry-id reserved-id)
             ;; Only this (the caller's) thread records, once, after await!
             ;; answered: the outcome is decided by what await! returned, so a
             ;; worker interrupted by the timeout can never record :error over
