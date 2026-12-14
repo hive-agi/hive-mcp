@@ -834,6 +834,13 @@
 
 (m/=> handle-mem-kanban-move [:=> [:cat [:maybe :map]] core/McpResponse])
 
+;; An 8-hex suffix test: any value in, a strict boolean out.
+(m/=> short-task-id? [:=> [:cat :any] :boolean])
+
+;; Resolves a bare id suffix against the ids `list-ids` answers: either the
+;; (possibly rewritten) params under :params, or the refusal under :error.
+(m/=> expand-short-task-id [:=> [:cat :map ifn?] [:map-of :keyword :any]])
+
 (m/=> handle-mem-kanban-retag [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (m/=> handle-mem-kanban-delete [:=> [:cat [:maybe :map]] core/McpResponse])

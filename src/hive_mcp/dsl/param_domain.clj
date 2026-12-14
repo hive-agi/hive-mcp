@@ -67,6 +67,8 @@
 
 (malli.core/=> op-label? [:=> [:cat :any] :boolean])
 
+(malli.core/=> entity-id-shaped? [:=> [:cat :any] :boolean])
+
 (malli.core/=> prose-param? [:=> [:cat :any] :boolean])
 
 (malli.core/=> ref-walkable-entries [:=> [:cat Op] [:sequential [:tuple :any :any]]])
