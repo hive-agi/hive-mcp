@@ -31,6 +31,17 @@
   [id]
   (and (string? id) (.startsWith ^String id "$")))
 
+(def ^:private entity-id-pattern
+  "Shape of a memory/kanban entry id: 14-digit timestamp, dash, 8 hex."
+  #"^\d{14}-[0-9a-f]{8}$")
+
+(defn entity-id-shaped?
+  "True when `id` looks like a memory/kanban entry id (timestamp-hash). Such an
+   id names an entity, never a batch op, so a sibling param holding the same
+   string is a literal node id and not a bare op-id reference."
+  [id]
+  (and (string? id) (boolean (re-matches entity-id-pattern id))))
+
 (def prose-param-keys
   "Params that carry prose. A `$ref:` inside is quotation, not a reference."
   #{:content :description :title :message :prompt :query :text :task

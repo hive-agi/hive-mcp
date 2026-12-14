@@ -323,3 +323,65 @@
       (is (= 1 (get-in result [:summary :failed]))
           "mcp-error :isError envelope must surface as failed")
       (is (false? (:success p1))))))
+
+(defn- compile-ops-stub
+  "Behavioural stand-in for the :dv/compile-ops provider (hive-knowledge is not
+   on the cold classpath): a node-id param equal to a declared op id becomes
+   `$ref:<id>.data.id`, and the refs found are wired into :depends_on."
+  [ops]
+  (let [ids (into #{} (keep :id) ops)]
+    (mapv (fn [op]
+            (let [hits (filterv #(contains? ids (get op %)) [:from :to])
+                  deps (mapv #(get op %) hits)
+                  op   (reduce (fn [o k] (assoc o k (str "$ref:" (get o k) ".data.id")))
+                               op hits)]
+              (cond-> op
+                (seq deps) (update :depends_on #(vec (distinct (concat % (sort deps))))))))
+          ops)))
+
+(defn- with-compile-ops-stub [f]
+  (let [prior (ext/get-extension :dv/compile-ops)]
+    (ext/register! :dv/compile-ops compile-ops-stub)
+    (try (f)
+         (finally
+           (if prior (ext/register! :dv/compile-ops prior) (ext/deregister! :dv/compile-ops))))))
+
+(deftest entity-shaped-op-id-does-not-capture-sibling-node-id
+  (testing "a sibling kg edge whose :to equals an entity-shaped op id keeps it as a literal node id"
+    (stub/with-batch-extensions
+      (fn []
+        (with-compile-ops-stub
+          (fn []
+            (let [entity   "20261121205124-5b9e47f6"
+                  seen     (atom [])
+                  handlers {"memory" (fn [_] {:type "text" :text "{\"success\": true}"})
+                            "kg"     (fn [args]
+                                       (swap! seen conj (select-keys args [:from :to]))
+                                       {:type "text" :text "{\"edge_id\": \"e1\"}"})}
+                  result   (batch/run-operations
+                            [{:id entity :tool "memory" :command "edit" :content "x"}
+                             {:id "e1" :tool "kg" :command "edge" :from "n" :to entity
+                              :relation "implements"}]
+                            {:resolve-handler (partial stub-handler handlers)})]
+              (is (true? (:success result)) (pr-str result))
+              (is (= [{:from "n" :to entity}] @seen)
+                  "the edge is created against the literal entity id, not skipped as broken-ref"))))))))
+
+(deftest symbolic-op-id-still-expands-in-sibling-node-id
+  (testing "short symbolic op ids keep the bare-op sugar"
+    (stub/with-batch-extensions
+      (fn []
+        (with-compile-ops-stub
+          (fn []
+            (let [seen     (atom [])
+                  handlers {"memory" (fn [_] {:type "text" :text "{\"id\": \"20260101000000-aaaaaaaa\"}"})
+                            "kg"     (fn [args]
+                                       (swap! seen conj (:to args))
+                                       {:type "text" :text "{\"edge_id\": \"e1\"}"})}
+                  result   (batch/run-operations
+                            [{:id "m1" :tool "memory" :command "add" :content "x"}
+                             {:id "e1" :tool "kg" :command "edge" :from "n" :to "m1"
+                              :relation "implements"}]
+                            {:resolve-handler (partial stub-handler handlers)})]
+              (is (true? (:success result)) (pr-str result))
+              (is (= ["20260101000000-aaaaaaaa"] @seen)))))))))
