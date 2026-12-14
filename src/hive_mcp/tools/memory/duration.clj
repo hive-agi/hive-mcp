@@ -2,7 +2,8 @@
   "Duration management for memory entries."
   (:import [java.time ZonedDateTime])
   (:require [malli.core :as m]
-            [hive-mcp.tools.memory.schema :as ms]))
+            [hive-mcp.tools.memory.schema :as ms]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -26,10 +27,18 @@
   (when-let [days (get duration-days (or duration "long"))]
     (str (.plusDays (ZonedDateTime/now) days))))
 
+(defn- normalize-duration
+  "The duration as a tier name. A store may hand back a keyword (:short) or
+   a padded string; a value outside the tiers reads as the default \"long\",
+   the same as a missing one, so it can never index -1 and land on ephemeral."
+  [duration]
+  (let [d (some-> duration name str/trim str/lower-case)]
+    (if (some #{d} duration-order) d "long")))
+
 (defn shift-duration
   "Shift duration by delta steps (+1 = promote, -1 = demote)."
   [current-duration delta]
-  (let [current (or current-duration "long")
+  (let [current (normalize-duration current-duration)
         idx (.indexOf duration-order current)
         new-idx (cond
                   (pos? delta) (min (+ idx delta) (dec (count duration-order)))

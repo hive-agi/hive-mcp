@@ -290,6 +290,21 @@
    :wrapped disposition count."
   (conj WrapStats [:wrapped [:int {:min 0}]]))
 
+(defn cards-moved-suffix
+  "The `[kanban moved: ...]` tail of a wrap shout: the ids of the cards the
+   wrap's `kanban->done` count counts, so the count can be checked against the
+   board. nil when the wrap moved none. Pure.
+   Kanban 20261214102140-0d437abb."
+  [cards-moved]
+  (when (seq cards-moved)
+    (str " [kanban moved: "
+         (str/join ", " (map (fn [{:keys [id from to]}]
+                               (str id " " (or from "new") "->" to))
+                             cards-moved))
+         "]")))
+
+(m/=> cards-moved-suffix [:=> [:cat [:maybe [:sequential [:maybe :map]]]] [:maybe :string]])
+
 (defn handle-crystal-wrap-notify
   "Handler for :crystal/wrap-notify events.
 
@@ -310,7 +325,7 @@
    - :wrap-notify - Record to DataScript wrap-queue (with project-id for scoping)
    - :shout       - Broadcast to HIVEMIND (makes it visible in piggyback)"
 
-  [_coeffects [_ {:keys [agent-id session-id project-id created-ids stats]}]]
+  [_coeffects [_ {:keys [agent-id session-id project-id created-ids stats cards-moved]}]]
   (let [note-count (count (or created-ids []))
         ;; Defensive: ensure stats is a map before accessing keys
         ;; This prevents "Key must be integer" error if stats is a vector/nil
@@ -320,7 +335,8 @@
         ;; session delta instead of a structural 0 decisions, 0 conventions.
         projected (assoc (project-wrap-stats safe-stats)
                          :wrapped (count (distinct (remove nil? created-ids))))
-        message (format-bucket-message projected)]
+        message (str (format-bucket-message projected)
+                     (cards-moved-suffix cards-moved))]
     {:log {:level :info
            :message (str "Wrap notify from " agent-id " (project: " project-id "): " note-count " entries")}
      :wrap-notify {:agent-id agent-id
@@ -330,10 +346,11 @@
                    :stats projected}
      :shout {:agent-id agent-id
              :event-type :wrap_notify
-             :data {:session-id session-id
-                    :project-id project-id
-                    :stats projected
-                    :message message}}}))
+             :data (cond-> {:session-id session-id
+                            :project-id project-id
+                            :stats projected
+                            :message message}
+                     (seq cards-moved) (assoc :cards-moved (vec cards-moved)))}}))
 
 (m/=> handle-crystal-wrap-notify
       [:=> hs/HandlerArgs

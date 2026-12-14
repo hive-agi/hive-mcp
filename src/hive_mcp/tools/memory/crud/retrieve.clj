@@ -10,6 +10,7 @@
             [taoensso.timbre :as log]
             [hive-mcp.vectordb.resilience :refer [with-resilience]]
             [hive-mcp.tools.memory.crud.deferred :as deferred]
+            [hive-mcp.tools.memory.crud.refusal :as refusal]
             [hive-mcp.context.request :as ctx]
             [hive-mcp.extensions.delegate :as ext]
             [hive-mcp.extensions.registry :as ext-registry]
@@ -119,7 +120,8 @@
                          (seq outgoing) (assoc :kg_outgoing outgoing)
                          (seq incoming) (assoc :kg_incoming incoming))]
             (mcp-json result))
-          (mcp-json {:error "Entry not found" :id id}))))))
+          (or (refusal/sealed-response id)
+              (mcp-json {:error "Entry not found" :id id})))))))
 
 (defn handle-get-metadata
   "Get a single entry by ID, projected to the metadata shape.
@@ -143,7 +145,8 @@
           (read-failed-response id cause)
           (if entry
             (mcp-json [(fmt/entry->metadata entry)])
-            (mcp-error (str "Entry not found: " id))))))))
+            (or (refusal/sealed-response id)
+                (mcp-error (str "Entry not found: " id)))))))))
 
 (defn- in-kanban-store?
   "True when ID resolves in the dedicated :kanban store slot. Best-effort:
@@ -200,10 +203,11 @@
                           ids)
             unreadable (filterv :unreadable results)
             found   (filterv #(not (or (:error %) (:unreadable %))) results)
-            missing (mapv :id (filterv :error results))]
+            {:keys [missing sealed]} (refusal/partition-missing (mapv :id (filterv :error results)))]
         (mcp-json (cond-> (merge {:entries found :count (count found)}
                                  (when (seq missing)
                                    (missing-payload missing (filterv in-kanban-store? missing))))
+                    (seq sealed) (assoc :sealed sealed)
                     (seq unreadable) (assoc :unreadable (mapv (fn [{:keys [id unreadable]}]
                                                                 {:id id :cause unreadable})
                                                               unreadable))))))))
@@ -233,24 +237,60 @@
                    :entry (when existing (fmt/entry->json-alist existing))
                    :content_hash hash})))))
 
+(defn tag-update-plan
+  "Pure: the tag vector a tags call writes, or an error string. `tags`
+   REPLACES the set; `add_tags` and `remove_tags` edit the existing set (adds
+   first, removes after, order kept, no duplicates). `tags` together with
+   either edit is ambiguous and refused, and a call naming none of the three
+   is refused: it used to write [] and read as a wipe."
+  [existing-tags {:keys [tags add_tags remove_tags]}]
+  (let [edit? (or (seq add_tags) (seq remove_tags))]
+    (cond
+      (and (some? tags) edit?)
+      {:error "pass either tags (replace the whole set) or add_tags/remove_tags (edit it), not both"}
+
+      (some? tags)
+      {:tags (vec tags)}
+
+      edit?
+      (let [drop? (set remove_tags)]
+        {:tags (->> (concat existing-tags add_tags)
+                    (remove drop?)
+                    distinct
+                    vec)})
+
+      :else
+      {:error "memory tags needs tags (replace the set), add_tags or remove_tags; none given, nothing written. Read tags with memory metadata."})))
+
+(m/=> tag-update-plan [:=> [:cat [:maybe [:sequential :any]] :map]
+                       [:map [:tags {:optional true} [:vector :any]]
+                        [:error {:optional true} :string]]])
+
 (defn handle-update-tags
-  "Replace tags on an existing memory entry.
-   Both the existence check and the tag-update write are wrapped in
-   `with-resilience` so a dropped transport between them kicks the
+  "Change the tags of an existing memory entry and answer {id, tags} only.
+
+   `tags` replaces the whole set; `add_tags` / `remove_tags` edit it. See
+   `tag-update-plan`. Both the existence check and the tag-update write are
+   wrapped in `with-resilience` so a dropped transport between them kicks the
    heal loop and retries once. A store that could not read writes nothing."
-  [{:keys [id tags]}]
-  (log/info "mcp-memory-update-tags:" id "tags:" tags)
+  [{:keys [id] :as params}]
+  (log/info "mcp-memory-update-tags:" id "tags:" (:tags params))
   (with-store
     (let [store    (mem-proto/get-store)
           existing (with-resilience (mem-proto/get-entry store id))]
       (if-let [cause (read-outcome/entry-read-failure existing)]
         (read-failed-response id cause)
         (if existing
-          (let [updated (with-resilience
-                          (mem-proto/update-entry! store id {:tags (or tags [])}))]
-            (log/info "Updated tags for entry:" id)
-            (mcp-json (fmt/entry->json-alist updated)))
-          (mcp-json {:error "Entry not found" :id id}))))))
+          (let [{:keys [tags error]} (tag-update-plan (:tags existing) params)]
+            (if error
+              (mcp-error error)
+              (let [updated (with-resilience
+                              (mem-proto/update-entry! store id {:tags tags}))]
+                (log/info "Updated tags for entry:" id)
+                (mcp-json {:id id
+                           :tags (vec (or (:tags updated) tags))}))))
+          (or (refusal/sealed-response id)
+              (mcp-json {:error "Entry not found" :id id})))))))
 
 ;;; =============================================================================
 ;;; Contracts

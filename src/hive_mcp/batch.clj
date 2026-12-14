@@ -486,6 +486,32 @@
                 cat)
           ops)))
 
+(defn- compile-node-refs
+  "Resolve node-id params that name a sibling op, leaving entity-shaped op ids
+   out of the bare-op vocabulary. An op whose :id is a timestamp-hash entry id
+   names an entity (see `normalize-op`), so a sibling param holding the same
+   string is a literal node id. The ids are shielded behind placeholders for
+   the extension call and restored after; a canonical `$ref:<id>...` to such an
+   op still resolves, since the real id is back before refs are resolved."
+  [normalized]
+  (let [shielded (into {}
+                       (keep-indexed (fn [i op]
+                                       (when (pd/entity-id-shaped? (:id op))
+                                         [i (:id op)])))
+                       normalized)
+        masked   (into []
+                       (map-indexed (fn [i op]
+                                      (cond-> op
+                                        (contains? shielded i)
+                                        (assoc :id (str "op-shielded-" i)))))
+                       normalized)
+        resolved (delegate-or-noop :dv/compile-ops masked [masked])]
+    (into []
+          (map-indexed (fn [i op]
+                         (cond-> op
+                           (contains? shielded i) (assoc :id (get shielded i)))))
+          resolved)))
+
 (defn- compile-batch
   "Normalize → resolve node refs → validate → per-op param check →
    assign-waves. Returns Result.
@@ -501,7 +527,7 @@
          ;; cross-op ref. Resolved HERE rather than in the DSL compiler so both
          ;; the `:dsl` and `:operations` surfaces get it. Idempotent: an already
          ;; canonical `$ref:` renders unchanged, so DSL-compiled ops pass through.
-         resolved   (delegate-or-noop :dv/compile-ops normalized [normalized])
+         resolved   (compile-node-refs normalized)
          dangling   (filterv :dangling resolved)]
      (if (seq dangling)
        ;; A `$`-prefixed value naming no declared op cannot resolve. Refuse the

@@ -1,6 +1,6 @@
 {:edge-walks
  {:nil-start {:final-duration "permanent", :tiers-promoted 1},
-  :blank-start {:final-duration "short", :tiers-promoted 2}},
+  :blank-start {:final-duration "permanent", :tiers-promoted 1}},
  :plans
  [{:id "e1",
    :type "decision",

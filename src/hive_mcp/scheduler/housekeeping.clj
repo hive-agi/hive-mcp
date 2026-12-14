@@ -117,7 +117,11 @@
    [:ledger-cold 'hive-mcp.swarm.datascript.coordination.cleanup/sweep-ledger-cold!
     {:tasks 0 :claim-history 0}]
    [:kg-gc 'hive-mcp.scheduler.kg-gc/run-lane!
-    {:skipped true :reason "kg-gc lane failed"}]])
+    {:skipped true :reason "kg-gc lane failed"}]
+   ;; KG edges a memory add queued after a :kg-edges budget overrun; each
+   ;; sweep writes them once (idempotent per entry id; a failure stays queued).
+   [:kg-edge-queue 'hive-mcp.tools.memory.crud.write/drain-queued-edges!
+    {:total 0 :applied 0}]])
 
 (def ^:private pending-reembed-task
   "Memory entries whose embed failed sit in the durable outbox; each sweep

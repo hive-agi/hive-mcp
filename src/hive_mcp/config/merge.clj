@@ -195,6 +195,20 @@
   (when (and key-str (not (str/blank? key-str)))
     (mapv keyword (str/split key-str #"\."))))
 
+(defn resolve-key-path
+  "Re-type each segment of keyword path KP against what CONFIG already holds.
+   A segment whose keyword is absent at its level but whose string form is
+   present (model-aliases is keyed by strings) resolves to that string key, so
+   a dotted set updates the entry in place instead of adding a keyword sibling.
+   Anything else stays a keyword. Pure."
+  [config kp]
+  (loop [node config, [k & more :as ks] (seq kp), out []]
+    (if (empty? ks)
+      out
+      (let [s (name k)
+            k' (if (and (map? node) (not (contains? node k)) (contains? node s)) s k)]
+        (recur (when (map? node) (get node k')) more (conj out k'))))))
+
 (def ConfigMap
   "A config map: keyword keys, nested maps allowed."
   [:map-of :any :any])
@@ -206,3 +220,8 @@
 (m/=> deep-merge [:=> [:cat ConfigMap [:maybe ConfigMap]] [:maybe ConfigMap]])
 
 (m/=> parse-key-path [:=> [:cat [:maybe :string]] [:maybe KeyPath]])
+
+;; Same length as the path in, one resolved segment (keyword or string) per
+;; input segment; any value as config, since a non-map node leaves the rest
+;; of the path as keywords.
+(m/=> resolve-key-path [:=> [:cat :any [:maybe [:sequential :keyword]]] [:vector [:or :keyword :string]]])

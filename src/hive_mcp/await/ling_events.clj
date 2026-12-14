@@ -31,6 +31,7 @@
    `install!` registers it; :hive/await-registry calls that after boot."
   (:require [clojure.string :as str]
             [hive-mcp.await.domain :as domain]
+            [hive-mcp.await.lineage :as lineage]
             [hive-mcp.await.registry :as registry]
             [hive-mcp.protocols.delivery-channel :as dc]
             [malli.core :as m]
@@ -109,25 +110,13 @@
         (text v)     (keyword (text v))
         :else        nil))
 
-(def ^:private successor-suffix
-  ;; What a resume appends to a ling's name: an await wake
-  ;; (-w-<awaiter 8>-<attempt>, resumers.hive-agent-run/successor-name) or a
-  ;; respawn (-r<n>), possibly chained.
-  #"(?:-w-[A-Za-z0-9]{1,8}-\d+|-r\d+)+")
-
 (defn same-ling?
   "True when ling id `current` is the ling that owns awaiters of ling id
-   `owner`: the same id, or a resume of it (`owner` followed by one or more
-   resume suffixes). A parked ling wakes as <id>-w-<awaiter>-<n>, so its
-   successor's :parked shout must arm what the ling created earlier. Pure."
+   `owner`: the same id, a resume of it, or the same root at the same or a
+   later generation (hive-mcp.await.lineage). A woken ling's :parked shout
+   must arm what the ling created earlier, under whatever name it had. Pure."
   [owner current]
-  (let [o (some-> owner str) c (some-> current str)]
-    (boolean
-     (and (not (str/blank? o)) (not (str/blank? c))
-          (or (= o c)
-              (and (> (count c) (count o))
-                   (str/starts-with? c o)
-                   (re-matches successor-suffix (subs c (count o)))))))))
+  (lineage/same-ling? owner current))
 
 (m/=> same-ling? [:=> [:cat [:maybe :any] [:maybe :any]] :boolean])
 

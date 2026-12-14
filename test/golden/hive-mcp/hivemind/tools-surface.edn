@@ -27,7 +27,7 @@
     "timeout_ms"]}
   {:name "hivemind_status",
    :required [],
-   :properties ["directory" "project_id"]}
+   :properties ["directory" "message_limit" "project_id" "summary"]}
   {:name "hivemind_respond",
    :required ["ask_id"],
    :properties ["answer" "ask_id" "decision"]}

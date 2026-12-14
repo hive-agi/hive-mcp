@@ -13,8 +13,7 @@
             [hive-mcp.agent.type-registry :as agent-type-registry]
             [hive-mcp.extensions.effort :as effort]
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
-            [hive-mcp.agent.openrouter :as llm-registry]
-            [hive-mcp.agent.provider.preflight :as provider-preflight]
+            [hive-spi.agent.spawn-route.registry :as spawn-route]
             [hive-mcp.config.tier-route :as tier-route]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.knowledge-graph.scope :as kg-scope]
@@ -329,11 +328,16 @@
    credential that cannot work (secret missing, key rejected, credit
    exhausted), else nil. Only a registered headless backend calls the provider
    through hive's configured key; a terminal mode runs its own CLI and is not
-   checked. The provider checks themselves live in
-   `hive-mcp.agent.provider.preflight` and read the open provider registry."
+   checked.
+
+   The check itself belongs to the agent backend: it is asked through the
+   hive-spi spawn-route slot (`hive-spi.agent.spawn-route.registry/preflight`),
+   which resolves the installed router on every call. Core names no vendor and
+   reads no provider registry; with no router installed the Noop refuses
+   nothing, so a host with no agent backend spawns as before."
   [mode provider]
   (when (and provider (contains? (headless-registry/registered-headless) mode))
-    (provider-preflight/refusal provider)))
+    (spawn-route/preflight (some-> provider str))))
 
 (def ^:dynamic *editor-reachable?*
   "0-arg port: true when an Emacs daemon answers. Read per spawn."
@@ -682,6 +686,21 @@
   [:=> [:cat [:maybe :keyword] [:maybe :string] ifn?]
    [:map [:model [:maybe :string]] [:tier-route [:maybe :map]]]])
 
+(defn- route-request
+  "The route the spawn-route slot answers for REQUEST, or a thrown ex-info
+   carrying the slot's refusal map under :spawn/refusal. REQUEST names
+   :provider and :model as the caller typed them, plus :agent-type and
+   :spawn-mode. Core interprets no vendor: it hands the raw strings to the
+   installed ISpawnRouter and forwards whatever it answers. With no router
+   installed the Noop passes the request through untouched, so a host with no
+   agent backend spawns exactly as before."
+  [request]
+  (let [res (spawn-route/route-spawn request)]
+    (if (:ok res)
+      (:ok res)
+      (throw (ex-info (or (:message res) "spawn route refused")
+                      {:spawn/refusal res})))))
+
 (defn- spawn-request-context
   "Collect the request-derived values of a spawn, in their original read order."
   [{:keys [type name cwd presets model provider tier token_budget project_id] :as params}]
@@ -700,18 +719,22 @@
               (throw (ex-info (:message card-refused) {:spawn/refusal card-refused})))
           {tier-model-id :model tier-choice :tier-route}
           (tier-model worker-tier model *tier-chooser*)
-          resolved (llm-registry/resolve-provider-model
-                    {:provider (if tier-choice nil provider)
-                     :model tier-model-id
-                     :agent-type agent-type})
-          seed-model (:model resolved)
-          seed-provider (:provider resolved)
-          requested-model (when-not (str/blank? tier-model-id) tier-model-id)
-          available-models (llm-registry/served-models seed-provider)
+          routed (route-request {:provider (if tier-choice nil provider)
+                                 :model tier-model-id
+                                 :agent-type agent-type
+                                 :spawn-mode (:spawn_mode params)})
+          seed-model (:model routed)
+          seed-provider (:provider routed)
+          substrate (:substrate routed)
+          requested-model (when (and (:requested-model? routed)
+                                     (not (str/blank? tier-model-id)))
+                            tier-model-id)
+          available-models (:available-models? routed)
           agent-id (or name (helpers/generate-agent-id agent-type))
           effective-project-id (resolve-project-scope project_id cwd parent)]
       {:params params :agent-type agent-type :parent parent
        :requested-model requested-model :available-models available-models
+       :substrate substrate
        :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
        :token-budget token-budget :loop-params loop-params :brief brief
        :effort (:effort loop-params)
@@ -768,7 +791,7 @@
       sliding_window_size (assoc :sliding-window-size sliding_window_size))))
 
 (defn- ling-construction-options
-  [{:keys [params seed-model seed-provider requested-model available-models] :as context}
+  [{:keys [params seed-model seed-provider substrate requested-model available-models] :as context}
    {:keys [mode presets agents]}]
   (let [{:keys [cwd project-id]} context
         base (cond-> {:cwd cwd
@@ -777,6 +800,7 @@
                       :spawn-mode mode
                       :model seed-model
                       :provider seed-provider}
+               substrate (assoc :substrate substrate)
                requested-model (assoc :requested-model requested-model)
                (seq available-models) (assoc :available-models available-models)
                agents (assoc :agents agents)
@@ -784,9 +808,24 @@
                (assoc :sandbox (normalize-sandbox (:sandbox params))))]
     (ling-runtime-options base context)))
 
+(defn resume-task-id
+  "The task id a resumed run serves, in the host's dispatch shape
+   task-<NOW>-<first 8 of AGENT-ID>, or nil when the spawn is no resume or has
+   no brief. A resume given no task still starts on the resume brief, but its
+   caller was never told an id to collect it by; the backend adopts a :task-id
+   given in the spawn opts as the run's task id, so the id minted here is the
+   one the spawn answer hands back to `agent collect`. Pure: the caller
+   supplies the clock."
+  [resume brief agent-id now]
+  (when (and (some? resume) (not (str/blank? (str brief))))
+    (let [id (str agent-id)]
+      (str "task-" now "-" (subs id 0 (min 8 (count id)))))))
+
+(m/=> resume-task-id [:=> [:cat :any :any :any :int] [:maybe :string]])
+
 (defn- prepare-ling!
   "Promote the collected request into a ling and its construction options."
-  [{:keys [params agent-id] :as context}]
+  [{:keys [params agent-id loop-params] :as context}]
   (let [{:keys [presets spawn_mode agents]} params
         presets-vec (normalize-preset-names presets)
         mode (choose-spawn-mode! spawn_mode)
@@ -797,10 +836,13 @@
                 (:kanban_task_id params) (:chat-run-id ling-agent)
                 (headless-registry/headless-capabilities (:spawn-mode ling-agent))
                 spawn-impl/new-chat-run-id)
-        ling-agent (cond-> ling-agent run-id (assoc :chat-run-id run-id))]
+        ling-agent (cond-> ling-agent run-id (assoc :chat-run-id run-id))
+        task-id (resume-task-id (:resume loop-params) (:brief context) agent-id
+                                (System/currentTimeMillis))]
     (cond-> (assoc context :ling-agent ling-agent :mode (:spawn-mode ling-agent)
                    :presets-vec presets-vec)
-      run-id (assoc :run-id run-id))))
+      run-id (assoc :run-id run-id)
+      task-id (assoc :task-id task-id))))
 
 (defn- ensure-ling-preflight!
   [{:keys [mode loop-params]}]
@@ -815,8 +857,8 @@
     (throw (ex-info refusal {:spawn-mode mode :fallback "headless"}))))
 
 (defn- seed-spawn-options
-  [{:keys [params parent child-depth child-grant brief mode
-           seed-model seed-provider requested-model available-models]}]
+  [{:keys [params parent child-depth child-grant brief mode task-id
+           seed-model seed-provider substrate requested-model available-models]}]
   (let [{:keys [kanban_task_id max_budget_usd]} params]
     (cond-> {:task brief
              :parent parent
@@ -827,9 +869,11 @@
              :model seed-model
              :provider seed-provider
              :spawn/request params}
+      substrate (assoc :substrate substrate)
       requested-model (assoc :requested-model requested-model)
       (seq available-models) (assoc :available-models available-models)
       max_budget_usd (assoc :max-budget-usd max_budget_usd)
+      task-id (assoc :task-id task-id)
       child-grant (assoc :grant child-grant))))
 
 (defn- route-spawn!
@@ -870,7 +914,7 @@
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
            seed-model seed-provider token-budget brief params presets-vec project-id
-           child-grant run-id brief-source tier-route effort]}]
+           child-grant run-id task-id brief-source tier-route effort]}]
   (mcp-json
    (cond-> {:success true :agent-id slave-id :type :ling :parent parent
             :spawn-mode mode :provider routed-provider :model routed-model
@@ -882,6 +926,7 @@
      effort (assoc :effort effort)
      child-grant (assoc :grant child-grant)
      run-id (assoc :run-id run-id)
+     task-id (assoc :task-id task-id)
      (:kanban_task_id params) (assoc :kanban-task-id (:kanban_task_id params))
      (= :card brief-source) (assoc :brief-source brief-source)
      tier-route (assoc :tier-route (select-keys tier-route [:route :chain :skipped :fell-through?]))
@@ -1013,7 +1058,7 @@
 
 (m/=> provider-preflight-refusal
       [:=> [:cat SpawnMode [:maybe :keyword]]
-       [:maybe [:map [:error :keyword] [:provider :keyword] [:fix :string]]]])
+       [:maybe [:map [:error :keyword] [:message :string] [:fix :string]]]])
 
 (m/=> editor-preflight-refusal [:=> [:cat SpawnMode helpers/Port] [:maybe :string]])
 

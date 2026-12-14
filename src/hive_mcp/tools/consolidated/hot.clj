@@ -260,6 +260,7 @@
    :hot/injected :hot/affected :hot/torn-down
    :hot/missing :hot/dirs-added :hot/registered
    :hot/remembered :hot/adopted
+   :hot/failed-init :hot/refresh
    :hot/deps :discovery-errors :ok? :errors :diagnostic :diagnostics
    :teardown/data-preserved?])
 
@@ -267,7 +268,7 @@
   "The EjectReport keys `eject` answers with: what was removed and what stays,
    and the wait for calls in flight that ran first. :hot/fallback and
    :retained come from the host-native fallback (hot-eject-fallback)."
-  [:hot/target :hot/ejected :hot/unknown :hot/refused? :hot/blocking
+  [:hot/target :hot/ejected :hot/unknown :hot/failed-cleared :hot/refused? :hot/blocking
    :hot/drain :hot/busy? :hot/forced?
    :hot/torn-down :hot/unregistered :hot/unsupported :hot/ungoverned
    :hot/unhot :hot/forgotten :hot/dirs-removed :hot/dirs-retained

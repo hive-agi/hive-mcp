@@ -883,7 +883,8 @@
     {:agent "agent id prefix, or a glob with * / ?",
      :project "project id (exact)",
      :parent "spawning coordinator/ling id (exact)",
-     :since "30m, 2h, 1d, or an ISO-8601 instant",
+     :since
+     "30m, 2h, 1d, or an ISO-8601 instant. On find it keeps the ENTRIES whose own timestamp is at or after it (entries with no timestamp are left out); on list|runs|digest it keeps the transcripts or runs last modified at or after it",
      :limit "max rows/hits (default 25; 100 entries with card)",
      :card
      "kanban card id: list/find select exactly the card's exchanges: the agents and runs its tags name (ling:<agent-id>, chat-run:<uuid>, agent-session:coordinator:<8hex>), its claim owner, and the chat-point runs spawned on it; entries recorded on another card are left out, and a coordinator's entries are clipped to claim.since .. the card's move to review or done"},
@@ -913,7 +914,7 @@
       :description
       "Cross-run search. query: substring (case-insensitive) or /regex/[i]; role assistant|tool|user; tool: tool name; runs: newest runs scanned (default 50). Hits: agent run turn role tool snippet. With card: query is optional; answers the card's entries in time order (agent role turn at, a preview, or content with full/max_chars, and snippets when a query is given), plus agents, runs, window, skipped (store not opened) and missing (no transcript)"}
      {:command "digest",
-      :params ["agent" "parent" "project" "since" "limit"],
+      :params ["agent" "parent" "project" "since" "limit" "full" "max_chars"],
       :description
       "What a ling did: tools, files written, shell commands by class, commits, test runs, errors, idle gap, final report. With parent or an agent glob: one compact row per ling"}
      {:command "query",

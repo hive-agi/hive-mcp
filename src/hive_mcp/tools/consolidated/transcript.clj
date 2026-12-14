@@ -199,7 +199,8 @@
    :filters  {"agent"   "agent id prefix, or a glob with * / ?"
               "project" "project id (exact)"
               "parent"  "spawning coordinator/ling id (exact)"
-              "since"   "30m, 2h, 1d, or an ISO-8601 instant"
+              "since"   (str "30m, 2h, 1d, or an ISO-8601 instant. On find it keeps the ENTRIES whose own timestamp is at or after it "
+                             "(entries with no timestamp are left out); on list|runs|digest it keeps the transcripts or runs last modified at or after it")
               "limit"   "max rows/hits (default 25; 100 entries with card)"
               "card"    (str "kanban card id: list/find select exactly the card's exchanges: the agents and runs its tags name "
                              "(ling:<agent-id>, chat-run:<uuid>, agent-session:coordinator:<8hex>), its claim owner, and the "
@@ -213,7 +214,7 @@
               {:command "find"   :params ["query" "role" "tool" "agent" "project" "parent" "since" "limit" "runs" "card" "full" "max_chars"]
                :description (str "Cross-run search. query: substring (case-insensitive) or /regex/[i]; role assistant|tool|user; tool: tool name; runs: newest runs scanned (default 50). Hits: agent run turn role tool snippet. "
                                  "With card: query is optional; answers the card's entries in time order (agent role turn at, a preview, or content with full/max_chars, and snippets when a query is given), plus agents, runs, window, skipped (store not opened) and missing (no transcript)")}
-              {:command "digest" :params ["agent" "parent" "project" "since" "limit"]
+              {:command "digest" :params (into ["agent" "parent" "project" "since" "limit"] content-params)
                :description "What a ling did: tools, files written, shell commands by class, commits, test runs, errors, idle gap, final report. With parent or an agent glob: one compact row per ling"}
               {:command "query"  :params (into ["agent_id"] content-params)        :description "Full conversation entries"}
               {:command "tail"   :params (into ["agent_id" "n"] content-params)    :description "Last N entries (default 10)"}
@@ -408,7 +409,7 @@
    :skipped}: reads `row` through `source` and adds its hits up to `limit`,
    or lists it under :skipped when its store was not opened. Reduced once
    `limit` hits are held, before reading the row."
-  [source needle {:keys [limit role tool]} {:keys [hits] :as acc} row]
+  [source needle {:keys [limit role tool since-ms]} {:keys [hits] :as acc} row]
   (if (>= (count hits) limit)
     (reduced acc)
     (let [res (src/read-entries source (:agent-id row))
@@ -416,7 +417,8 @@
       (if (src/unopened? res)
         (update acc :skipped conj [row res])
         (let [found (ti/find-hits {:agent (:agent-id row) :run (:project-id row)}
-                                  (if (r/ok? res) (:ok res) []) needle {:role role :tool tool})]
+                                  (if (r/ok? res) (:ok res) []) needle
+                                  {:role role :tool tool :since-ms since-ms})]
           (assoc acc :hits (into hits (take (- limit (count hits))) found)))))))
 
 (defn- run-find
@@ -436,8 +438,8 @@
 (defn- find-ctx
   "The run-find context of a find call: the selected listing rows, the hit
    limit, the role and tool filters and the newest-run lookup."
-  [runs-port params selection limit]
-  {:selection selection :limit limit
+  [runs-port params selection limit since-ms]
+  {:selection selection :limit limit :since-ms since-ms
    :latest-fn #(latest-runs runs-port)
    :role      (trimmed-param params :role)
    :tool      (trimmed-param params :tool)})
@@ -451,7 +453,7 @@
            (r/bind (select-runs source parents (assoc opts :limit runs))
                    #(execute-query source
                                    (tq/transcript-query :query/find {:query (str (:query params))})
-                                   (find-ctx runs-port params % limit)))))))))
+                                   (find-ctx runs-port params % limit (:since-ms opts))))))))))
 
 ;; =============================================================================
 ;; card: the exchanges of one kanban card (list|find card=<id>)
@@ -539,12 +541,13 @@
   "Pure: {:aid :e :hits} of every card entry the filters `f`
    ({:needle :role :tool}) select from the ok `reads`, in time order
    (entries without a timestamp last)."
-  [selection reads {:keys [needle role tool]}]
+  [selection reads {:keys [needle role tool since-ms]}]
   (sort-by (fn [{:keys [aid e]}]
              [(or (ti/entry-timestamp e) Long/MAX_VALUE) aid (or (ti/entry-turn e) 0)])
            (for [[aid read] reads
                  :when (r/ok? read)
                  e     (tcard/card-entries selection aid (:ok read))
+                 :when (ti/entry-in-window? e since-ms)
                  :let  [hits (card-entry-hits needle role tool aid e)]
                  :when hits]
              {:aid aid :e e :hits hits})))
@@ -567,8 +570,9 @@
 (defn- card-find-body
   "Pure: the wire body of `find card=<id>` from the card read and the
    compiled query `q` (nil when none)."
-  [{:keys [selection reads]} params q mode limit]
+  [{:keys [selection reads]} params q mode limit since-ms]
   (let [found   (card-hits selection reads {:needle (:needle q)
+                                            :since-ms since-ms
                                             :role   (trimmed-param params :role)
                                             :tool   (trimmed-param params :tool)})
         page    (mapv #(card-hit-wire mode %) (take limit found))
@@ -600,10 +604,10 @@
    role, turn, at, a preview or literal content (`mode`), and the snippets
    of `query` when one is given. Agents whose store was not opened are
    under :skipped; agents with no transcript under :missing."
-  [source cards runs params card-id mode limit]
+  [source cards runs params card-id mode limit since-ms]
   (let [res (r/bind (card-query params)
                     (fn [q] (r/map-ok (read-card source cards runs card-id)
-                                      #(card-find-body % params q mode limit))))]
+                                      #(card-find-body % params q mode limit since-ms))))]
     (if (r/ok? res)
       (tcore/mcp-json (:ok res))
       (tcore/mcp-error (err-message res)))))
@@ -649,15 +653,20 @@
   "Pure: the wire body of a many-ling digest from its `results`. A run whose
    store was not opened is listed under :skipped with its reason (run ids
    from `latest-fn`, called only then); it never fails the whole digest."
-  [results latest-fn]
+  [results latest-fn mode]
   (let [rows    (vec (keep (fn [[row res]]
                              (when (r/ok? res)
-                               (assoc (ti/digest-row (:ok res)) :project (:project-id row))))
+                               (assoc (ti/digest-row (:ok res) mode) :project (:project-id row))))
                            results))
         skipped (filterv (fn [[_ res]] (src/unopened? res)) results)
         latest  (if (seq skipped) (latest-fn) {})]
     (cond-> {:lings rows :count (count rows)}
       (seq skipped) (assoc :skipped (mapv (fn [[row res]] (skipped-row latest row res)) skipped)))))
+
+(defn- max-chars-param
+  "The max_chars a call names under either spelling."
+  [params]
+  (or (:max_chars params) (:max-chars params)))
 
 (defn- multi-digest
   "One compact digest row per ling the listing filters of `params` select."
@@ -666,11 +675,13 @@
     (fn [opts]
       (with-limit (:limit params) :limit default-list-limit
         (fn [limit]
-          (let [sel (r/map-ok (select-runs source parents (assoc opts :limit limit))
-                              #(digest-body (digest-results source %) (fn [] (latest-runs runs))))]
-            (if (r/ok? sel)
-              (tcore/mcp-json (:ok sel))
-              (tcore/mcp-error (err-message sel)))))))))
+          (with-content-mode (:full params) (max-chars-param params)
+            (fn [mode]
+              (let [sel (r/map-ok (select-runs source parents (assoc opts :limit limit))
+                                  #(digest-body (digest-results source %) (fn [] (latest-runs runs)) mode))]
+                (if (r/ok? sel)
+                  (tcore/mcp-json (:ok sel))
+                  (tcore/mcp-error (err-message sel)))))))))))
 
 (defn- digest-response [source parents runs params now-ms]
   (if (multi-digest? params)
@@ -685,11 +696,6 @@
   "The agent id a call names under any of its spellings."
   [params]
   (or (:agent-id params) (:agent_id params) (:id params)))
-
-(defn- max-chars-param
-  "The max_chars a call names under either spelling."
-  [params]
-  (or (:max_chars params) (:max-chars params)))
 
 (defn- with-entries-render
   "Coerce the content mode of `params`, then call `f` with the entries
@@ -722,7 +728,10 @@
     (with-content-mode (:full params) (max-chars-param params)
       (fn [mode]
         (with-limit (:limit params) :limit default-card-limit
-          (fn [limit] (card-find-response source cards runs params card mode limit)))))
+          (fn [limit]
+            (with-filters params (now-ms)
+              (fn [opts]
+                (card-find-response source cards runs params card mode limit (:since-ms opts))))))))
     (find-response source parents runs params (now-ms))))
 
 (defn- verb-digest [{:keys [source parents runs now-ms]} params]

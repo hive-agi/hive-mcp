@@ -9,8 +9,8 @@
      promote  `choose-route` is pure: a chain and the preflight answers in,
               {:route :skipped} out.
      port     the preflight is a 1-arg fn route -> nil (usable) or a reason
-              map. `default-preflight` composes the provider preflight
-              (secret configured, OpenRouter limit_remaining) with the
+              map. `default-preflight` composes the spawn-route slot's
+              preflight (secret configured, a credit limit) with the
               `credit-exhausted` marker a provider 402 records for a TTL.
      boundary `choose!` runs the port, keeps the per-tier route state and
               calls the notify port ONCE when a tier falls through to its
@@ -19,6 +19,7 @@
    A route is a model string as `agent spawn` takes it: a bare alias
    (\"opus\"), a full id, or \"<provider>:<model>\"."
   (:require [clojure.string :as str]
+            [hive-spi.agent.spawn-route.registry :as spawn-route]
             [hive-dsl.result :as r]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -30,13 +31,13 @@
 (def shipped-chains
   "Tier chains used when config.edn names none: cheap runs opus, frontier
    (review) runs claude-fable-5-2. Cheaper routes go IN FRONT in config, e.g.
-     [:ling :tiers :cheap] [\"venice:deepseek-v4-flash\"
-                            \"openrouter:deepseek/deepseek-v4-flash\" \"opus\"]
+     [:ling :tiers :cheap] [\"some-provider:cheap-model\"
+                            \"another-provider:cheap-model\" \"opus\"]
    Each is skipped by the preflight while its provider is unconfigured,
-   out of credit (OpenRouter limit_remaining) or under a recorded 402, and
-   taken again once funded with no further change. They are not shipped
-   here because Venice exposes no balance probe: an unfunded Venice key
-   would pass until something records its 402."
+   out of credit or under a recorded 402, and taken again once funded with
+   no further change. They are not shipped here because a key-only provider
+   exposes no balance probe: an unfunded key would pass until something
+   records its 402."
   {:cheap    ["opus"]
    :frontier ["claude-fable-5-2"]})
 
@@ -55,8 +56,9 @@
    [:fell-through? :boolean]])
 
 (defn route-provider
-  "The provider a route names by prefix (\"venice:x\" -> :venice), or nil for
-   a bare model (its provider is resolved later, by the spawn's routing)."
+  "The provider a route names by prefix (\"some-provider:x\" -> :some-provider),
+   or nil for a bare model (its provider is resolved later, by the spawn's
+   routing)."
   [route]
   (when (string? route)
     (when-let [[_ p] (re-matches #"([a-z][a-z0-9-]*):.+" route)]
@@ -150,12 +152,14 @@
   "The production preflight port: route -> nil or reason map. A route with no
    provider prefix passes (subscription routes authenticate in their own
    client). A prefixed route fails on a live 402 marker, then on the
-   provider preflight (secret missing, key rejected, limit_remaining <= 0)."
+   spawn-route slot's preflight (asked through
+   `hive-spi.agent.spawn-route.registry/preflight`, which resolves the
+   installed router on every call: secret missing, key rejected, rate limit).
+   Core names no vendor; with no router installed the Noop refuses nothing."
   [route]
   (when-let [provider (route-provider route)]
     (or (marker-refusal @exhausted provider (System/currentTimeMillis))
-        (r/rescue nil
-          ((requiring-resolve 'hive-mcp.agent.provider.preflight/refusal) provider)))))
+        (spawn-route/preflight (name provider)))))
 
 (m/=> default-preflight [:=> [:cat :any] [:maybe :map]])
 

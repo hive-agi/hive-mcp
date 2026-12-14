@@ -46,8 +46,10 @@
     ;; 156 = 154 + memory-kanban compact-view, compact? (RS2-K1 kanban get
     ;; verbosity=compact)
     ;; 157 = 156 + memory-kanban create-triple-refusal (CBC-CARD-TRIPLE-IMPL)
-    (is (= 157 (count (:universe report))) "every public defn of the batch")
-    (is (= 157 (count (:covered report))))))
+    ;; 159 = 157 + memory-kanban short-task-id?, expand-short-task-id
+    ;; (8-hex id suffix on kanban update)
+    (is (= 159 (count (:universe report))) "every public defn of the batch")
+    (is (= 159 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss

@@ -31,7 +31,11 @@
   (let [report (coverage/coverage {:paths batch-paths})
         nss    (set (map (comp symbol namespace) (:universe report)))]
     ;; 36 = 35 + memory-kanban.transcript-card (RS2-I4b, transcript find card=)
-    (is (= 36 (count nss)) "every namespace of the batch with a public defn")
+    ;; 37 = 36 + memory.crud.edge-queue (durable queue of KG edge intents a
+    ;;           memory add parks when its :kg-edges stage outruns its budget)
+    ;; 39 = 37 + memory.crud.content-path + memory.crud.refusal (content_path
+    ;;           on memory add/edit; sealed-in-enclave read explanation)
+    (is (= 39 (count nss)) "every namespace of the batch with a public defn")
     (is (not-any? #(re-find #"tools\.swarm\.jvm\." (str %)) nss)
         "tools/swarm/jvm/ is m30's")
     ;; 182 = 183 - the 2 tools.swarm.jvm defns (shim deleted by HAD-1)
@@ -42,8 +46,24 @@
     ;;           entry->card-facts, default-card-port) (RS2-I4b)
     ;; 193 = 192 + the public :memory.entry/accessed seam fn of
     ;;           memory.crud.retrieve
-    (is (= 193 (count (:universe report))) "every public defn of the batch")
-    (is (= 193 (count (:covered report))))))
+    ;; 203 = 193 + the 6 public fns of memory.crud.edge-queue (lookup,
+    ;;           merge-edges, park!, remove!, pending-ids, drain!)
+    ;;           + edge-outcome/queued-status
+    ;;           + write/valid-reserved-id?, write/reserved-id-note,
+    ;;             write/drain-queued-edges!
+    ;;           (friction fix: memory add stage-budget overrun parks its KG
+    ;;           edges in a durable queue). Each carries an m/=> contract, so
+    ;;           covered == universe; the check stays exactly as strict.
+    ;; 204 = 203 + memory.crud.retrieve/tag-update-plan (m/=> contract; the
+    ;;           plan of a memory edit's tag update), so covered == universe.
+    ;; 212 = 204 + the 3 public fns of memory.crud.content-path
+    ;;           (read-plain-file, resolve-params, guard) + the 5 public fns of
+    ;;           memory.crud.refusal (sealed-explanation, explain, message,
+    ;;           sealed-response, partition-missing). Each carries an m/=>
+    ;;           contract (read-plain-file and explain were the two gaps), so
+    ;;           covered == universe.
+    (is (= 212 (count (:universe report))) "every public defn of the batch")
+    (is (= 212 (count (:covered report))))))
 
 (deftest every-m29-contract-generates-both-sides
   (let [nss (set (map (comp symbol namespace)
