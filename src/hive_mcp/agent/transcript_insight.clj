@@ -416,12 +416,26 @@
                         (not (str/blank? r)) (conj {:role "tool" :tool n :text r})))))
           (entry-tool-calls e))))
 
+(defn entry-in-window?
+  "True when `e` happened at or after `since-ms` by its own timestamp. A nil
+   `since-ms` admits every entry. An entry carrying no timestamp cannot be
+   shown to be newer, so a window excludes it."
+  [e since-ms]
+  (or (nil? since-ms)
+      (let [t (entry-timestamp e)]
+        (boolean (and t (>= t (long since-ms)))))))
+
 (defn find-hits
   "Hits of `needle` in one ling's entries, in turn order, at most one per
-   segment. opts {:role r :tool name}. Pure.
+   segment. opts {:role r :tool name :since-ms epoch-ms}. Pure.
+
+   :since-ms selects ENTRIES by their own timestamp (entry-in-window?), not
+   the run they belong to: a long-running run that was active inside the
+   window still holds old entries, and those are not hits.
    -> [{:agent :run :turn :role :tool :snippet}]"
-  [{:keys [agent run]} entries needle {:keys [role tool]}]
+  [{:keys [agent run]} entries needle {:keys [role tool since-ms]}]
   (for [e entries
+        :when (entry-in-window? e since-ms)
         seg (entry-segments e)
         :when (and (or (str/blank? role) (= role (:role seg)))
                    (or (str/blank? tool) (= tool (:tool seg))))
@@ -555,22 +569,27 @@
       (idle-gap entries) (assoc :idle-gap (idle-gap entries)))))
 
 (defn digest-row
-  "One compact row of a digest, for multi-agent views."
-  [d]
-  (let [last-test (peek (:tests d))]
-    (cond-> {:agent   (:agent-id d)
-             :turns   (:turns d)
-             :ending  (:ending d)
-             :tools   (->> (:tools d) (sort-by val >) (take 4)
-                           (map (fn [[k v]] (str k ":" v))) (str/join " "))
-             :files   (count (:files d))
-             :commits (count (:commits d))
-             :errors  (get-in d [:errors :count])}
-      (:wall-ms d) (assoc :wall_s (quot (:wall-ms d) 1000))
-      last-test    (assoc :tests (format "%d tests, %d fail, %d err"
-                                         (:tests last-test) (:failures last-test) (:errors last-test)))
-      (get-in d [:report :final-text])
-      (assoc :final (clip (get-in d [:report :final-text]) preview-chars)))))
+  "One compact row of a digest, for multi-agent views. `final` is the ling's
+   last assistant text, clipped to `preview-chars` unless `opts` asks for
+   more: {:full? true} keeps all of it, {:max-chars n} keeps up to n chars."
+  ([d] (digest-row d {}))
+  ([d {:keys [full? max-chars]}]
+   (let [last-test (peek (:tests d))
+         final     (get-in d [:report :final-text])]
+     (cond-> {:agent   (:agent-id d)
+              :turns   (:turns d)
+              :ending  (:ending d)
+              :tools   (->> (:tools d) (sort-by val >) (take 4)
+                            (map (fn [[k v]] (str k ":" v))) (str/join " "))
+              :files   (count (:files d))
+              :commits (count (:commits d))
+              :errors  (get-in d [:errors :count])}
+       (:wall-ms d) (assoc :wall_s (quot (:wall-ms d) 1000))
+       last-test    (assoc :tests (format "%d tests, %d fail, %d err"
+                                          (:tests last-test) (:failures last-test) (:errors last-test)))
+       final        (assoc :final (cond full?     final
+                                        max-chars (clip final max-chars)
+                                        :else     (clip final preview-chars)))))))
 
 (m/=> entry-role [:=> [:cat Entry] [:maybe :string]])
 
@@ -719,4 +738,7 @@
         [:wall-ms {:optional true} :int]
         [:idle-gap {:optional true} [:map-of :any :any]]]])
 
-(m/=> digest-row [:=> [:cat [:map-of :any :any]] DigestRow])
+(m/=> digest-row
+      [:function
+       [:=> [:cat [:map-of :any :any]] DigestRow]
+       [:=> [:cat [:map-of :any :any] [:maybe [:map-of :any :any]]] DigestRow]])
