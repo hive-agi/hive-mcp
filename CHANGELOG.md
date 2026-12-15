@@ -37,6 +37,8 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Changed
 
+- Release 1.20.5: VERSION bump so the release-inputs version gate passes for
+  the staging to main promotion that carries main's sync merge.
 - The catchup drain's floor-lane compaction left core. `drain-projection`
   now consults `hive-spi.projection.ports` (hive-spi 1.4.17) and sends a floor
   entry WHOLE when no projection is installed; the prompting addon installs
