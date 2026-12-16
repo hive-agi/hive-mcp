@@ -36,10 +36,10 @@
     (try (f) (finally (when (seq prior) (svc/register-services! :vessel prior))))))
 
 (deftest editor-absent-reads-only-never-ran-failures
-  (is (true? (projectile/editor-absent? (svc/unavailable :vessel :dispatch))))
-  (is (true? (projectile/editor-absent? {:success false :error "can't find socket; start a server"})))
-  (is (false? (projectile/editor-absent? {:success true :result "[]"})))
-  (is (false? (projectile/editor-absent? {:success false :error "projectile not loaded"}))))
+  (is (true? (local/editor-absent? (svc/unavailable :vessel :dispatch))))
+  (is (true? (local/editor-absent? {:success false :error "can't find socket; start a server"})))
+  (is (false? (local/editor-absent? {:success true :result "[]"})))
+  (is (false? (local/editor-absent? {:success false :error "projectile not loaded"}))))
 
 (deftest pure-helpers
   (is (local/matches-pattern? "core" "src/a/core.clj"))
