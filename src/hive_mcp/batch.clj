@@ -30,8 +30,7 @@
             [hive-mcp.tools.op-outcome :as op-outcome]
             [malli.core :as m]
             [hive-mcp.batch.ref-contract :as ref-contract]
-            [hive-weave.parallel :as wp]
-            [hive-mcp.swarm.datascript.queries :as queries]))
+            [hive-weave.parallel :as wp]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -311,6 +310,8 @@
   []
   (or *spawn-worker-timeout-ms* spawn-worker-timeout-ms))
 
+(m/=> spawn-worker-timeout [:=> [:cat] pos-int?])
+
 (defn spawn-op?
   "True when OP is an agent spawn operation (`agent spawn`, `agent batch-spawn`
    or the DSL `agent` + `spawn`). Those need the longer worker timeout."
@@ -321,6 +322,10 @@
     (or (= t "agent spawn")
         (and (= t "agent") (contains? #{"spawn" "batch-spawn"} c))
         (and (str/includes? t "agent") (= c "spawn")))))
+
+(m/=> spawn-op? [:=> [:cat [:maybe [:map [:tool {:optional true} [:maybe :string]]
+                                    [:command {:optional true} [:maybe :string]]]]]
+                 :boolean])
 
 (defn- execute-wave
   "Execute all operations in a single wave. Delegates to extension :bx/j
@@ -449,13 +454,24 @@
    nil means use the swarm registry."
   nil)
 
+(defn- swarm-slave-row
+  "The registry row for AGENT-NAME, or nil. The swarm registry is an
+   extraction target the kernel may not require, so the query is resolved by
+   symbol at call time, as channel.lineage and tools.kanban.claim do; an
+   absent addon answers nil."
+  [agent-name]
+  (when-let [get-slave (try (requiring-resolve
+                             'hive-mcp.swarm.datascript.queries/get-slave-by-name-or-id)
+                            (catch Throwable _ nil))]
+    (get-slave agent-name)))
+
 (defn- lookup-spawned-agent
   "Boundary: the registry state of the agent a spawn op named, or nil when it
    is not registered (or the swarm addon is absent)."
   [agent-name]
   (let [lookup (or *spawn-agent-lookup*
                    (fn [nm]
-                     (let [row (queries/get-slave-by-name-or-id nm)]
+                     (let [row (swarm-slave-row nm)]
                        (when row
                          {:id     (:slave/id row)
                           :name   (:slave/name row)
