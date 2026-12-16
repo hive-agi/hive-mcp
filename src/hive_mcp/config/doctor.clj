@@ -502,4 +502,9 @@
 (m/=> credential-source [:=> [:cat [:maybe :map] :keyword [:maybe :string] [:maybe :string] ifn? ifn?]
                          CredSource])
 (m/=> collect-facts [:=> [:cat] :map])
+(m/=> seed-report [:=> [:cat [:maybe [:map [:state :keyword]]]] [:map [:state :keyword]]])
+(m/=> seed-problems [:=> [:cat [:maybe :map]] [:vector [:map [:id :keyword] [:what :string]]]])
+(m/=> collect-seed [:function
+                    [:=> [:cat] [:maybe [:map [:state :keyword]]]]
+                    [:=> [:cat ifn? ifn? ifn? ifn?] [:maybe [:map [:state :keyword]]]]])
 (m/=> doctor [:=> [:cat] Report])

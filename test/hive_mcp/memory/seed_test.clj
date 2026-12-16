@@ -247,7 +247,7 @@
 ;;; ---------------------------------------------- review leftover: outage
 
 (deftest a-store-outage-during-seed-names-the-store
-  (let [down (mem-stub/->observing (mem-stub/->stub) {:get-entry "milvus: connection refused (localhost:19530)"})]
+  (let [down (mem-stub/->observing (mem-stub/->stub) {:get-entry "milvus: connection refused"})]
     (testing "seed! raises a store failure carrying the store's message"
       (let [e (try (seed/seed! down (shipped) nil {}) nil
                    (catch clojure.lang.ExceptionInfo e e))]
