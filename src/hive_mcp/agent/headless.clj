@@ -602,7 +602,8 @@
                                   (ring-buffer-contents (:stdout-buffer entry))
                                   (last-non-blank (ring-buffer-contents (:stderr-buffer entry)))))]
       (when verdict
-        (.replace process-registry ling-id entry (assoc entry :exit-classified? true))
+        (.replace process-registry ling-id entry (assoc entry :exit-classified? true
+                                                          :exit-verdict verdict))
         (record-exit-journal! ling-id (:task-id entry) verdict)
         (mark-exit-slave! ling-id verdict)
         (log/info "Headless ling exited"
@@ -819,22 +820,29 @@
    (unwrap! (kill-headless!* ling-id opts))))
 
 (defn headless-status
-  "Get the status of a headless ling."
+  "Get the status of a headless ling. A process that has exited carries the
+   classified :exit-status (:completed | :dead) and :exit-cause when its exit
+   was settled, so a backend reading the status reports the truth about a
+   finished run instead of a blanket :dead."
   [ling-id]
   (when-let [entry (.get process-registry ling-id)]
     (let [^Process process (:process entry)
-          alive? (.isAlive process)]
-      {:ling-id ling-id
-       :pid (:pid entry)
-       :alive? alive?
-       :exit-code (when-not alive?
-                    (result/guard Exception nil (.exitValue process)))
-       :cwd (:cwd entry)
-       :model (:model entry)
-       :started-at (:started-at entry)
-       :uptime-ms (- (System/currentTimeMillis) (:started-at entry))
-       :stdout (ring-buffer-stats (:stdout-buffer entry))
-       :stderr (ring-buffer-stats (:stderr-buffer entry))})))
+          alive? (.isAlive process)
+          verdict (:exit-verdict entry)]
+      (cond-> {:ling-id ling-id
+               :pid (:pid entry)
+               :alive? alive?
+               :exit-code (when-not alive?
+                            (result/guard Exception nil (.exitValue process)))
+               :cwd (:cwd entry)
+               :model (:model entry)
+               :started-at (:started-at entry)
+               :uptime-ms (- (System/currentTimeMillis) (:started-at entry))
+               :stdout (ring-buffer-stats (:stdout-buffer entry))
+               :stderr (ring-buffer-stats (:stderr-buffer entry))}
+        verdict (assoc :exit-status (:status verdict)
+                       :exit-result (:result verdict)
+                       :exit-cause (:cause verdict))))))
 
 (defn get-stdout
   "Get stdout contents of a headless ling."
@@ -945,12 +953,16 @@
 ;; ---------------------------------------------------------------------------
 
 (def HeadlessStatus
-  "What `headless-status` reports for a registered ling process."
+  "What `headless-status` reports for a registered ling process. The exit
+   keys are present once the process's exit was classified."
   [:map
    [:ling-id :any]
    [:pid :int]
    [:alive? :boolean]
    [:exit-code [:maybe :int]]
+   [:exit-status {:optional true} [:maybe [:enum :completed :dead]]]
+   [:exit-result {:optional true} [:maybe :string]]
+   [:exit-cause {:optional true} [:maybe :string]]
    [:cwd :any]
    [:model :any]
    [:started-at :int]
