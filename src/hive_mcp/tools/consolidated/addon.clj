@@ -3,6 +3,7 @@
   (:require [clojure.data.json :as json]
             [hive-mcp.addons.boot-health :as boot-health]
             [hive-mcp.addons.doctor :as doctor]
+            [hive-mcp.server.warmup :as warmup]
             [hive-mcp.tools.cli :refer [make-cli-handler]]
             [hive-mcp.tools.result-bridge :as rb]
             [malli.core :as m]
@@ -26,11 +27,17 @@
 
 (defn handle-readiness
   "Boot readiness probe: expected vs discovered vs mounted addons, the memory
-   store's promise, and every issue. Answers \"expected N addons, mounted M\"."
+   store's promise, and every issue. Answers \"expected N addons, mounted M\".
+
+   `:warmup` is the OTHER readiness fact — whether this process is still
+   booting and how long a call arriving now would wait
+   (`hive-mcp.server.warmup/snapshot`). A new user asking \"is it up?\" gets
+   one answer covering both: the roster it should have and whether its handlers
+   are serving yet. Read-only; it waits for nothing."
   [_params]
   (let [report (boot-health/readiness-report)]
     {:type "text"
-     :text (json/write-str report)
+     :text (json/write-str (assoc report :warmup (warmup/snapshot)))
      :isError (not (:ready? report))}))
 
 (m/=> handle-readiness [:=> [:cat [:maybe :map]] tc/McpResponse])
