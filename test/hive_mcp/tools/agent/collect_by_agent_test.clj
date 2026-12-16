@@ -34,3 +34,32 @@
     (testing "an agent with no task, and no ids at all, are MCP errors"
       (is (:isError (lifecycle/handle-collect tasks-for {:agent_id "ghost"})))
       (is (:isError (lifecycle/handle-collect tasks-for {}))))))
+
+(deftest run-answer-reads-a-native-run-backend-status
+  (testing "run-answer projects the backend status to {:status :result}"
+    (is (= {:status "succeeded" :result "PONG from Gemini"}
+           (lifecycle/run-answer "agy-1" (constantly {:run/state :succeeded
+                                                      :result {:result "PONG from Gemini"}}))))
+    (is (= {:status "working"}
+           (lifecycle/run-answer "agy-2" (constantly {:slave/status :working})))
+        "a run in progress has a state but no text yet")
+    (is (nil? (lifecycle/run-answer "gone" (constantly nil)))
+        "no backend status at all is nil, so collect still errors")
+    (is (nil? (lifecycle/run-answer "boom" (fn [_] (throw (ex-info "x" {})))))
+        "a throwing status port is nil, never an escaping throw")))
+
+(deftest collect-falls-back-to-the-run-status-when-no-task-row-exists
+  (let [tasks-for (constantly nil)
+        answer (body (lifecycle/handle-collect
+                      tasks-for
+                      (constantly {:run/state :succeeded
+                                   :result {:result "final agy answer"}})
+                      {:agent_id "agy-run-1"}))]
+    (testing "a native subscription run with no dispatched task still collects"
+      (is (= "succeeded" (:status answer)))
+      (is (= "final agy answer" (:result answer)))
+      (is (= "agy-run-1" (:agent_id answer)))
+      (is (= "run-status" (:source answer))))
+    (testing "with neither a task row nor a backend status it is still an MCP error"
+      (is (:isError (lifecycle/handle-collect tasks-for (constantly nil)
+                                              {:agent_id "agy-ghost"}))))))

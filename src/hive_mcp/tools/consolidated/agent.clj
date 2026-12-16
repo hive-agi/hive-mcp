@@ -187,9 +187,44 @@
     {:model    (or (:model docs) neutral-model-description)
      :provider (or (:provider docs) neutral-provider-description)}))
 
+(defn docs-tool-def
+  "TOOL-DEF with its `model` and `provider` descriptions read through
+   `param-docs` NOW. Pure apart from the slot read `param-docs` makes."
+  [tool-def]
+  (let [docs (param-docs)]
+    (-> tool-def
+        (assoc-in [:inputSchema :properties "model" :description] (:model docs))
+        (assoc-in [:inputSchema :properties "provider" :description] (:provider docs)))))
+
+(defn refreshable-tool-def
+  "TOOL-DEF whose model and provider descriptions are re-read through
+   `param-docs` on every read through `dispatch/current`, instead of being
+   frozen to whatever the spawn-route slot answered when this namespace
+   loaded.
+
+   The slot is filled by an addon, which installs its router during its own
+   initialize! — after this tool definition was built. Without the port the
+   advertised `model` and `provider` descriptions stayed the neutral
+   sentences for the life of the process, so the spawn tool never described
+   the real routes to a new user. With it every surface refresh (tools/list,
+   the server spec, the delegation registry) reads the current descriptions;
+   an unchanged answer returns the same map, so `dispatch/current`'s walk
+   stops at it."
+  [tool-def]
+  (let [last* (volatile! (docs-tool-def tool-def))]
+    (with-meta @last*
+      {:hive-mcp.dispatch.handler/refresh
+       (fn []
+         (let [td (docs-tool-def tool-def)]
+           (if (= td @last*) @last* (do (vreset! last* td) td))))})))
+
+(m/=> docs-tool-def [:=> [:cat :map] :map])
+
+(m/=> refreshable-tool-def [:=> [:cat :map] :map])
+
 (m/=> param-docs [:=> [:cat] [:map [:model :string] [:provider :string]]])
 
-(def tool-def
+(def base-tool-def
   {:name "agent"
    :consolidated true
    :description "Unified agent operations: spawn (create ling), status (query agents), digest (compact per-agent progress roster — turn, last event, idle time — the PULL view now that shouts reach only the spawner; pass agent_id for just your own children, verbose for rendered text), kill (terminate), kill-batch (terminate multiple agents in one call; an id lands in :killed only once its run loop has exited, an id whose loop is still finishing its turn lands in :aborting and stays registered, so kill it again), batch-spawn (spawn multiple agents at once via operations array), dispatch (send task — also the way to STEER a running agent), interrupt (ends the ling's whole run, like kill but without unregistering it: it does NOT cancel one query or tool call and leave the ling alive to steer. A loop still inside a tool call reads :aborting; once the run has ended the ling no longer takes a dispatch. To steer a live ling use dispatch; to cancel one stuck call there is no verb, so interrupt then respawn), claims (file ownership), list (deprecated alias for status), collect (get task result; task_id, or agent_id alone for its latest task), broadcast (prompt only caller's children by default; scope=project or all explicitly expands recipients, response lists recipient-ids), cleanup (remove orphan agents after Emacs restart). Type: 'ling' (agentic worker). Nested: dag (start/stop/status DAGWave scheduler). Use command='help' to list all."
@@ -318,5 +353,13 @@
                                             :description "[dag start] Take every todo on the board as a candidate instead of only the plan's cards (default false). Human-only cards (PEDRO DECISION titles, human-only/needs-human/decision tags) are never dispatched either way."}}
                  :required ["command"]}
    :handler #'handle-agent})
+
+(def tool-def
+  "The `agent` tool def the surface advertises. The model and provider
+   descriptions are re-read through `param-docs` on every read through
+   `dispatch/current` (`refreshable-tool-def`), so a spawn router an addon
+   installs AFTER this namespace loaded still reaches the advertised
+   descriptions."
+  (refreshable-tool-def base-tool-def))
 
 (def tools [tool-def])

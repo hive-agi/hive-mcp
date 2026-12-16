@@ -15,7 +15,9 @@
             [clojure.string :as str]
             [hive-mcp.swarm.sync :as sync]
             [malli.core :as m]
-            [hive-mcp.tools.result-bridge :as rb]))
+            [hive-mcp.tools.result-bridge :as rb]
+            [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-spi.addon.headless :as headless]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -126,14 +128,67 @@
   [agent-id]
   (queries/get-tasks-for-slave agent-id))
 
+(defn run-answer
+  "The answer a running or finished ling's own backend reports for AGENT-ID,
+   as the collect response body: {:status .. :result ..}, or nil when the
+   ling has no backend, no status, or no result text.
+
+   A native subscription run never records a dispatched task, so
+   `collect agent_id=<id>` has no task row to read. Its backend
+   (`headless-status`) answers the run's state and, for a succeeded run whose
+   transcript the backend can read, `:result {:result <final assistant
+   text>}`. This is the fallback that answers for such a run instead of a
+   bare 'no task'.
+
+   `status-of` is the port (fn [agent-id] -> the backend status map, or nil);
+   the default reads the ling's registered headless backend by its
+   `:ling/spawn-mode`."
+  [agent-id status-of]
+  (let [st (try (status-of agent-id) (catch Exception e
+                                       (log/debug "collect run-answer status failed:"
+                                                  (ex-message e))
+                                       nil))]
+    (when (map? st)
+      (let [text (get-in st [:result :result])
+            state (or (:run/state st) (:slave/status st))]
+        (when (or (string? text) (some? state))
+          (cond-> {}
+            state (assoc :status (if (keyword? state) (name state) (str state)))
+            (string? text) (assoc :result text)))))))
+
+(m/=> run-answer [:=> [:cat :string [:=> [:cat :string] [:maybe :map]]] [:maybe :map]])
+
+(defn- registry-status-for
+  "Boundary: the headless status of AGENT-ID's backend, or nil when the ling
+   has no row, names no registered backend, or the backend is unreachable."
+  [agent-id]
+  (try
+    (when-let [row (queries/get-slave-by-name-or-id agent-id)]
+      (when-let [backend (some-> (:ling/spawn-mode row)
+                                 headless-registry/get-headless-backend)]
+        (headless/headless-status backend {:id agent-id} nil)))
+    (catch Exception e
+      (log/debug "collect registry-status-for failed:" (ex-message e))
+      nil)))
+
 (defn handle-collect
   "Collect response from a dispatched task.
 
    task_id names the task; with agent_id alone, the agent's most recently
    started task is collected. `tasks-for` is the task-lookup port
-   (fn [agent-id] -> task rows), the swarm registry by default."
-  ([params] (handle-collect registry-tasks-for params))
-  ([tasks-for {:keys [task_id agent_id] :as params}]
+   (fn [agent-id] -> task rows), the swarm registry by default.
+
+   When the ling has NO task row — a native subscription run never records
+   one — the answer comes from the ling's own headless backend
+   (`run-answer`): the run's state and its final assistant text when the run
+   succeeded and its transcript is readable, so a finished native run's
+   answer is collectable instead of a bare 'no task'. `status-of` is that
+   port (fn [agent-id] -> the backend status map); the default reads the
+   registered backend by the ling's :ling/spawn-mode. An agent with no task
+   AND no backend status is still an MCP error."
+  ([params] (handle-collect registry-tasks-for registry-status-for params))
+  ([tasks-for params] (handle-collect tasks-for registry-status-for params))
+  ([tasks-for status-of {:keys [task_id agent_id] :as params}]
    (cond
      (not (str/blank? (str task_id)))
      (swarm-collect/handle-swarm-collect params)
@@ -144,8 +199,11 @@
      :else
      (if-let [tid (latest-task-id (tasks-for agent_id))]
        (swarm-collect/handle-swarm-collect (assoc params :task_id tid))
-       (mcp-error (str "No dispatched task recorded for agent " agent_id
-                       "; pass task_id, or read the run with transcript report"))))))
+       (if-let [answer (run-answer agent_id status-of)]
+         (mcp-json (assoc answer :task_id nil :agent_id agent_id
+                          :source "run-status"))
+         (mcp-error (str "No dispatched task recorded for agent " agent_id
+                         "; pass task_id, or read the run with transcript report")))))))
 
 (defn handle-broadcast
   "Broadcast a prompt to all active lings."

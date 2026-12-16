@@ -53,7 +53,9 @@
     ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
     ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56;
     ;; + resume-task-id (spawn, with its m/=> contract): 57.
-    (is (= 57 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; + run-answer (lifecycle: collect's run-status fallback for a native
+    ;; subscription run, with its m/=> contract): 58.
+    (is (= 58 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)
