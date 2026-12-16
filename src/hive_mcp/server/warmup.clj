@@ -10,8 +10,8 @@
 
      - `await-or-answer`  wait for readiness within the call's own budget, and
      - `warming-up-payload`  a typed `warming-up` payload naming `retry-in-s`
-                          when the budget is spent, which hive-agent's loop
-                          retries instead of dying on a timeout.
+                          when the budget is spent, which the agent backend's
+                          loop retries instead of dying on a timeout.
 
    State is ONE atom, deliberately dependency-light (no config, no registry,
    no telemetry): `hive-mcp.server.core` writes it on the boot thread and
@@ -29,9 +29,9 @@
                      :text \"{\\\"error\\\":\\\"warming-up\\\",...}\"}]
      delegation    {:success false :error \"...\" :warming-up {...}}
 
-   The delegation map carries the typed sub-map as data so hive-agent's
-   bridge needs no parsing; the MCP text is JSON so a client reads the same
-   fields."
+   The delegation map carries the typed sub-map as data so the agent
+   backend's bridge needs no parsing; the MCP text is JSON so a client reads
+   the same fields."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [malli.core :as m]
@@ -302,7 +302,7 @@
 (defn warming-up-result
   "The DELEGATION answer for a call refused while the server warms up:
    `{:success false :error <message> :warming-up <payload>}`. The typed
-   sub-map is what hive-agent's bridge keys its retry on."
+   sub-map is what the agent backend's bridge keys its retry on."
   ([] (warming-up-result {}))
   ([opts]
    (let [p (warming-up-payload opts)]
