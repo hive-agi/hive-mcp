@@ -421,7 +421,15 @@ See [Agents and Skills](https://github.com/hive-agi/hive-mcp/wiki/Agents-and-Ski
 
 ## For LLMs
 
-See [`CLAUDE.md`](CLAUDE.md) for project conventions, tool patterns, and memory usage guidelines.
+See [`AGENTS.md`](AGENTS.md) for project conventions, build and test commands,
+the port 7910 rule, and where skills live. (`CLAUDE.md` is a one-line pointer to
+it, so Claude Code and every other agent read the same file.)
+
+The docs site publishes an [llms.txt](https://docs.hive-mcp.com/llms.txt) in the
+[llmstxt.org](https://llmstxt.org) format: an index of every wiki page next to
+its canonical markdown. It is generated from the wiki by the docs site renderer
+(`build/build.clj` and `regen.sh` in the `hive-docs` k8s overlay), never
+hand-edited, so it cannot drift from the pages it lists.
 
 ## Documentation
 
