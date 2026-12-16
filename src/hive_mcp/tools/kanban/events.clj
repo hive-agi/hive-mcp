@@ -19,7 +19,8 @@
             [clojure.string :as str]
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
             [hive-mcp.tools.kanban.schema :as ks]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.phase-agents :as pa]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -51,12 +52,15 @@
        coeffect; off unless switched on): a move into doing with unmet
        requires, or into done without evidence for every check the card
        establishes, answers ONLY `:kanban/triple-refused` and nothing is
-       written. A guarded move into done pins the evidence sha as :closed-sha."
+       written. A guarded move into done pins the evidence sha as :closed-sha.
+     * `:reset-context` (kanban update reset_context) is recorded on the card
+       content by `kt/transition` — card DATA, consumed by a spawner another
+       card owns."
   [{:keys [:kanban/entry :kanban/project-id :kanban/claim-ctx :kanban/triple-ctx]}
-   [_ {:keys [task-id new-status owner steal-claim?]}]]
+   [_ {:keys [task-id new-status owner steal-claim? reset-context]}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [{:keys [old-status new-status new-content new-tags title]}
-          (kt/transition entry new-status project-id)
+          (kt/transition entry new-status project-id reset-context)
           verdict   (when (claim/claims-on? new-status)
                       (claim/decide (merge claim-ctx
                                            {:claim  (claim/claim-of (:content entry))
@@ -188,8 +192,9 @@
 
 (defn edit-fx
   "Pure handler. Given coeffects (entry) and an event, return the effect map
-   describing a content edit — title, description, priority. Status, scope
-   and KG edges are untouched. Returns nil for missing/non-kanban entries.
+   describing a content edit — title, description, priority, phase-agents.
+   Status, scope and KG edges are untouched. Returns nil for missing/non-kanban
+   entries.
 
    Effect map invariants:
      * `:kanban/facade-update` is ALWAYS present (the soft commit), and
@@ -200,9 +205,11 @@
      * `:add-tags` / `:remove-tags` apply to the (priority-moved) tags in the
        SAME commit, so a verdict tag rides the update that sets it
        (RUN-LEDGER-3). Scope is untouched: a scope move stays `retag`.
+     * `:phase-agents` is carried only when it is a valid value; the boundary
+       (`dispatch-edit!` / `dispatch-update!`) refuses an invalid one.
      * No completion hooks, no movement tracking, no delete effect"
   [{:keys [:kanban/entry]} [_ {:keys [task-id title description append-description priority agent-id
-                                      add-tags remove-tags]}]]
+                                      add-tags remove-tags phase-agents]}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [{:keys [new-content new-tags audit]}
           (kt/edit-plan entry
@@ -210,7 +217,8 @@
                          :description        description
                          :append-description append-description
                          :priority           priority
-                         :agent-id           agent-id}
+                         :agent-id           agent-id
+                         :phase-agents       phase-agents}
                         {:add-tags add-tags :remove-tags remove-tags})]
       (-> {}
           (fxb/with-facade-update task-id (fxb/edit-payload new-content new-tags))
@@ -371,21 +379,31 @@
   (reset! initialized? true)
   true)
 
+(declare invalid-phase-agents-error invalid-reset-context-error)
+
 (defn dispatch-move!
   "Public boundary entry point. Synchronously dispatch a move event and
    return a Result wrapping the effect map (post-commit it can be used
    for status reporting). Side effects are executed before this returns.
 
-   `event-payload` shape: {:task-id .. :new-status .. :directory ..}"
+   `event-payload` shape: {:task-id .. :new-status .. :directory ..
+   :reset-context ..} — :reset-context is the optional boolean flag the move
+   records on the card (nil leaves any earlier stamp standing)."
   [event-payload]
   (init!)
-  (let [normalized (update event-payload :new-status pred/normalize-status)]
+  (let [normalized (-> event-payload
+                       (update :new-status pred/normalize-status)
+                       (update :reset-context pred/coerce-flag))
+        rc (:reset-context normalized)]
     (cond
       (not (pred/valid-status? (:new-status normalized)))
       (r/err :kanban/invalid-status
              {:message (str "Invalid status: " (:new-status normalized)
                             ". Valid: todo, doing, review, done")
               :given   (:new-status normalized)})
+
+      (some #{:invalid} [rc])
+      (invalid-reset-context-error (:reset-context event-payload))
 
       :else
       ;; Router runs the interceptor chain and `fx/do-fx` on the resulting
@@ -475,6 +493,26 @@
          {:message "add_tags/remove_tags take a tag string or an array of tag strings"
           :given   given}))
 
+(defn invalid-phase-agents-error
+  "The Result error refusing a `:phase-agents` value that is not a valid
+   phase-agents map (hive-mcp.tools.kanban.phase-agents/PhaseAgents), with
+   malli's explain under :explain."
+  [given]
+  (r/err :kanban/invalid-phase-agents
+        {:message (str ":phase-agents must be a map of phase keyword -> inline profile "
+                       "{:provider :model :effort :presets :role} or {:profile/ref x}; given "
+                       (pr-str given))
+         :given   given
+         :explain (pa/explain given)}))
+
+(defn invalid-reset-context-error
+  "The Result error refusing a `:reset-context` value that is not a boolean
+   (or its \"true\"/\"false\" string spelling)."
+  [given]
+  (r/err :kanban/invalid-reset-context
+        {:message (str "reset_context must be true or false; given " (pr-str given))
+         :given   given}))
+
 (defn dispatch-edit!
   "Public boundary entry point. Synchronously dispatch a `:kanban/edit` event
    and return a Result wrapping the effect map. Effects run before this returns.
@@ -485,6 +523,7 @@
       :description .. — optional, non-blank string to replace the description
       :append-description .. — optional, non-blank text to append to description
       :priority ..    — optional, one of high|medium|low
+      :phase-agents .. — optional, per-phase agent profiles (validated)
       :directory ..}  — optional, threaded for cofx context
 
    A field that is absent, nil, or blank leaves the current value standing;
@@ -495,6 +534,7 @@
      (r/err :kanban/invalid-task-id ...)    when task-id missing/blank
      (r/err :kanban/nothing-to-edit ...)    when no editable field was given
      (r/err :kanban/invalid-priority ...)   when priority is outside the enum
+     (r/err :kanban/invalid-phase-agents ..) when phase-agents is not a valid map
      (r/err :kanban/invalid-task ...)       when entry missing or non-kanban"
   [{:keys [task-id title description append-description priority] :as raw-payload}]
   (init!)
@@ -503,6 +543,8 @@
         event-payload (assoc raw-payload :add-tags add-tags :remove-tags remove-tags)
         reserved      (when-not (some #{:invalid} [add-tags remove-tags])
                         (pred/reserved-tags (concat add-tags remove-tags)))
+        pa-given?     (contains? raw-payload :phase-agents)
+        pa-value      (:phase-agents raw-payload)
         given?     (fn [v] (or (and (string? v) (not (clojure.string/blank? v)))
                                (and (sequential? v) (boolean (seq v)))))
         priorities #{"high" "medium" "low"}]
@@ -519,9 +561,12 @@
       (seq reserved)
       (reserved-tag-error reserved)
 
+      (and pa-given? (some? pa-value) (not (pa/valid? pa-value)))
+      (invalid-phase-agents-error pa-value)
+
       (not (some given? [title description append-description priority add-tags remove-tags]))
       (r/err :kanban/nothing-to-edit
-             {:message "Edit requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags"
+             {:message "Edit requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags, :phase-agents"
               :task-id task-id})
 
       (and (given? priority) (not (priorities priority)))
