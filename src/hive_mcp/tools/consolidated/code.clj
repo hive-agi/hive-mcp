@@ -87,7 +87,7 @@
 (def tool-def
   {:name "code"
    :consolidated true
-   :description "Code intelligence: clojure (check/repair/format/eval/wrap), analysis (lsp-mcp). CIDER/REPL operations come from the hive.emacs addon. Addons extend dynamically. Use command='help' to list all."
+   :description "Code intelligence: clojure (check/repair/format/eval/wrap), analysis (lsp-mcp). Editor-only extras (e.g. cider) appear only when an editor addon such as hive.emacs is loaded; nothing here needs one. Addons extend dynamically. Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command"   {:type "string"
                                            :description "Code operation. Core: 'clojure check'. Folded subdomain: 'analysis <cmd>'. Addon subdomains appear at runtime (live when the addon is loaded): 'cider eval' etc. Use command='help' to list all."}
