@@ -15,7 +15,7 @@
             [hive-dsl.adt                 :refer [defadt adt-case]]
             [clojure.data.json            :as json]
             [taoensso.timbre              :as log]
-            [hive-dsl.result              :refer [rescue]]
+            [hive-dsl.result              :as r :refer [rescue]]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -164,10 +164,129 @@
 ;; Poll strategies — each is a single-purpose loop (SRP, OCP via ADT dispatch)
 ;; =============================================================================
 
+(defn- late-var
+  "The var NS-STR/SYM, or nil when its namespace is not on the classpath.
+   Resolved late so the swarm tool namespace adds no load edge to the
+   transcript store it only reads when a headless result is collected."
+  [ns-str sym]
+  (rescue nil (requiring-resolve (symbol ns-str (name sym)))))
+
+(defn- task->ling-id
+  "Boundary: the ling id a task row names, or nil when the registry cannot be
+   read or holds no such task. A headless spawn registers its task under the
+   ling id it starts, so the task row is the bridge from a task id to the run
+   whose result is in the transcript store."
+  [task-id]
+  (rescue nil
+          (when-let [get-task (late-var "hive-mcp.swarm.datascript.queries" :get-task)]
+            (or (:task/slave (get-task task-id))
+                (:task/slave (get-task (str task-id)))))))
+
+(defn- transcript-ports
+  "The transcript reading ports, resolved late: {:read (fn [agent-id] ->
+   Result<[entry]>)} or nil when the transcript store is not on the
+   classpath. A host without it answers nil, so the journal poll is unchanged."
+  []
+  (when-let [default-source (late-var "hive-mcp.agent.transcript-source" :default-source)]
+    (when-let [read-entries (late-var "hive-mcp.agent.transcript-source" :read-entries)]
+      (when-let [final-report (late-var "hive-mcp.agent.transcript-insight" :final-report)]
+        {:read  #(read-entries (default-source) %)
+         :report final-report}))))
+
+(defn- ling-running?
+  "True when a registered headless backend reports LING-ID's loop :running.
+   Its transcript is then still being written, so its last assistant text is
+   not a finished result and the journal poll keeps waiting. A host with no
+   backend registry, or a ling that backend does not know, answers false."
+  [ling-id]
+  (boolean
+   (rescue false
+           (when-let [backend-for (late-var "hive-mcp.agent.ling.headless-registry" :get-headless-backend)]
+             (when-let [get-slave (late-var "hive-mcp.swarm.datascript.queries" :get-slave)]
+               (when-let [status-fn (late-var "hive-spi.addon.headless" :headless-status)]
+                 (let [mode (:ling/spawn-mode (get-slave ling-id))]
+                   (when-let [backend (and mode (backend-for mode))]
+                     (= :running (:slave/status (status-fn backend {:id ling-id} nil)))))))))))
+
+(defn- event-from-entries
+  "Pure: the journal-shaped event for a FINISHED run, read from its transcript
+   ENTRIES through REPORT (a `final-report` fn). nil when the transcript holds
+   no final assistant text. `:chat-point` is attached when the report names
+   the run, so a coordinator can resume it."
+  [agent-id entries report]
+  (let [rep (report agent-id entries)]
+    (when (:final-text rep)
+      (cond-> {:status   "completed"
+               :result   (:final-text rep)
+               :slave-id agent-id}
+        (:final-run-id rep)
+        (assoc :chat-point {:run-id (:final-run-id rep)
+                            :tip (:final-turn rep)
+                            :resumable? true})))))
+
+(defn headless-run-result
+  "Boundary: the finished-run result of a HEADLESS ling, read from its
+   transcript when the event journal holds nothing for TASK-ID.
+
+   A headless run that ended before its journal write landed (or whose journal
+   entry was evicted) used to leave `collect` polling to its timeout — the
+   operator's `agent collect task_id=<headless task>` answer was 'Collection
+   timed out ... (via: jvm-poll)' for a run that had completed. The transcript
+   store still holds the run: its final report IS the result.
+
+   TASK-ID is resolved to a ling id through the task row, else taken to BE the
+   ling id (a spawn registers its task under the ling id it starts). Answers a
+   journal-shaped event map {:status :result :slave-id :chat-point}, or nil
+   when no transcript answers or the ling is still running (its transcript is
+   mid-write, so its last text is not a finished result).
+
+   Ports (:task-ling :read :report :running?) are injected for a caller that
+   has them; by default the swarm registry task row, the transcript store and
+   the headless backend liveness, all resolved late so this namespace carries
+   no load edge to any of them."
+  ([task-id] (headless-run-result task-id {:default? true}))
+  ([task-id {:keys [task-ling read report running?] :as opts}]
+   (let [ports    (or (when (and read report) {:read read :report report})
+                      (transcript-ports))
+         running? (or running? (when (:default? opts) ling-running?))
+         ling-id  (or (when task-ling (task-ling task-id))
+                      (task->ling-id task-id)
+                      (some-> task-id str not-empty))]
+     (when (and ports (:read ports) (:report ports) ling-id)
+       (when-not (and running? (running? ling-id))
+         (rescue nil
+                 (let [entries-res ((:read ports) ling-id)]
+                   (when (r/ok? entries-res)
+                     (event-from-entries ling-id (:ok entries-res) (:report ports))))))))))
+
+(def HeadlessPorts
+  "headless-run-result ports: task-id -> ling-id, the transcript read and the
+   final report, plus the liveness probe that keeps a still-running ling's
+   mid-write transcript from reading as a finished result."
+  [:maybe [:map
+           [:task-ling {:optional true} [:maybe [:fn ifn?]]]
+           [:read {:optional true} [:maybe [:fn ifn?]]]
+           [:report {:optional true} [:maybe [:fn ifn?]]]
+           [:running? {:optional true} [:maybe [:fn ifn?]]]
+           [:default? {:optional true} [:maybe :boolean]]]])
+
+(m/=> headless-run-result
+      [:function
+       [:=> [:cat :any] [:maybe :map]]
+       [:=> [:cat :any HeadlessPorts] [:maybe :map]]])
+
+(m/=> event-from-entries
+      [:=> [:cat :any [:maybe [:sequential :map]] ifn?] [:maybe :map]])
+
 (defn- jvm-poll-loop
   "Poll event journal with exponential backoff. No Emacs dependency.
    Starts at 100ms, doubles up to 2000ms ceiling.
-   An id with no journal entry that was never dispatched fails at once."
+   An id with no journal entry that was never dispatched fails at once.
+
+   A HEADLESS run's result is also read from its transcript when the journal
+   has nothing for the id: a headless ling that finished before its journal
+   write landed (or whose entry was evicted) answers its final report instead
+   of polling out its timeout."
   [task_id timeout-ms start-time]
   (let [poll-interval (atom 100)
         max-interval  2000]
@@ -180,7 +299,9 @@
             (build-unknown-task-response task_id elapsed)
 
             (>= elapsed timeout-ms)
-            (build-timeout-response task_id elapsed "jvm-poll")
+            (if-let [ev (headless-run-result task_id)]
+              (build-journal-response task_id ev start-time "transcript-report")
+              (build-timeout-response task_id elapsed "jvm-poll"))
 
             :else
             (do (Thread/sleep @poll-interval)
@@ -229,7 +350,11 @@
       ;; Phase 2: closed dispatch over PollStrategy variants
       (adt-case PollStrategy (select-strategy strategy)
                 :strategy/emacs (emacs-poll-loop task_id timeout-ms start-time)
-                :strategy/jvm   (jvm-poll-loop   task_id timeout-ms start-time)))))
+                :strategy/jvm   (or (when (channel/dispatched-task? task_id)
+                                      (when-let [ev (headless-run-result task_id)]
+                                        (build-journal-response task_id ev start-time
+                                                                "transcript-immediate")))
+                                    (jvm-poll-loop task_id timeout-ms start-time))))))
 
 ;; =============================================================================
 ;; Contracts

@@ -7,10 +7,24 @@
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
-(defn swarm-addon-available?
-  "True when a :vessel :dispatch capability is registered and reports the swarm addon loaded."
+(defn vessel-registered?
+  "True when a :vessel capability is registered in this JVM. A vessel whose
+   editor daemon never answers is never asked: the capability is there, the
+   daemon is not, and every vessel op would wait out its timeout before
+   failing. The editor is an optional vessel (vterm/claude lings, elisp slave
+   tables), so a headless host answers without it."
   []
-  (= "t" (:result (svc/invoke :vessel :dispatch {:op :swarm/available?} 2000))))
+  (boolean (seq (get (svc/registered) :vessel))))
+
+(m/=> vessel-registered? [:=> [:cat] :boolean])
+
+(defn swarm-addon-available?
+  "True when a :vessel :dispatch capability is registered and reports the swarm addon loaded.
+   The vessel is asked only when one is registered, so a host with no editor
+   pays no timeout."
+  []
+  (and (vessel-registered?)
+       (= "t" (:result (svc/invoke :vessel :dispatch {:op :swarm/available?} 2000)))))
 
 ;; =============================================================================
 ;; Contracts
