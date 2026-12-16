@@ -1061,45 +1061,116 @@
   "Extension key of the post-call tool observer: (fn [observation]), result ignored."
   :tool/observe)
 
-(defn tool-observation
-  "The observation handed to the `:tool/observe` seam for one finished call:
-   `guard-raw-context` (tool, input, cwd, identity sources) plus :command (the
-   whole command string, nil when absent), :at (epoch ms) and `outcome`
-   ({:outcome :ok :result r} or {:outcome :error :error throwable})."
-  [tool-name args at outcome]
-  (merge (guard-raw-context tool-name args)
-         {:command (some-> (or (get args :command) (get args "command")) name)
-          :at at}
-         outcome))
+(def tool-observe-ext-ns
+  "Namespace of the observer family: every extension registered under a key in
+   this namespace (e.g. `:tool.observe/carto-flow`) is handed each observation,
+   next to the legacy single key `tool-observe-ext-key`. One key per observer,
+   so a later registration cannot evict an earlier one."
+  "tool.observe")
 
-(m/=> tool-observation [:=> [:cat ToolName [:maybe :map] :int
-                             [:map [:outcome [:enum :ok :error]]]]
-                        [:map [:tool ToolName] [:command [:maybe :string]] [:at :int]
-                         [:outcome [:enum :ok :error]]]])
+(def ToolOutcome
+  "How a call ended: {:outcome :ok :result r} or {:outcome :error :error t}."
+  [:map [:outcome [:enum :ok :error]]])
+
+(def ToolObservation
+  "The observation every tool observer receives for one finished call. Open:
+   `guard-raw-context` contributes :input, :agent-id, :cwd and the optional
+   :caller-id / :verified-caller-id; the outcome contributes :result or :error.
+   :started-at is taken before the handler runs, so :at - :started-at is the
+   call's duration in ms."
+  [:map
+   [:tool ToolName]
+   [:command [:maybe :string]]
+   [:started-at :int]
+   [:at :int]
+   [:outcome [:enum :ok :error]]
+   [:result {:optional true} :any]
+   [:error {:optional true} :any]
+   [:caller-id {:optional true} :string]
+   [:verified-caller-id {:optional true} :string]])
+
+(defn tool-observation
+  "The observation handed to every tool observer for one finished call:
+   `guard-raw-context` (tool, input, cwd, identity sources) plus :command (the
+   whole command string, nil when absent), :started-at (epoch ms, taken before
+   the handler ran), :at (epoch ms, when the call finished, so the duration is
+   `(- at started-at)`) and `outcome` ({:outcome :ok :result r} or
+   {:outcome :error :error throwable}).
+
+   The 4-arity has no start time and reports :started-at = :at (a zero
+   duration); callers that measure the call use the 5-arity.
+   Shape: `ToolObservation`."
+  ([tool-name args at outcome]
+   (tool-observation tool-name args at at outcome))
+  ([tool-name args started-at at outcome]
+   (merge (guard-raw-context tool-name args)
+          {:command (some-> (or (get args :command) (get args "command")) name)
+           :started-at started-at
+           :at at}
+          outcome)))
+
+(m/=> tool-observation
+      [:function
+       [:=> [:cat ToolName [:maybe :map] :int ToolOutcome] ToolObservation]
+       [:=> [:cat ToolName [:maybe :map] :int :int ToolOutcome] ToolObservation]])
+
+(defn- tool-observers
+  "Every registered tool observer as [key fn]: the legacy single key
+   `tool-observe-ext-key` first, then each extension under the
+   `tool-observe-ext-ns` namespace, in key order."
+  []
+  (let [legacy (ext/get-extension tool-observe-ext-key)]
+    (cond-> []
+      legacy (conj [tool-observe-ext-key legacy])
+      true   (into (ext/extensions-in-namespace tool-observe-ext-ns)))))
+
+(defn emit-observation!
+  "Hand `observation` (see `ToolObservation`) to every tool observer: the
+   legacy `:tool/observe` extension plus every extension registered under a
+   `tool.observe/...` key (e.g. `:tool.observe/carto-flow`). Each observer runs
+   in its own try/catch, so one that throws is logged and the rest still run;
+   nothing here can throw into the tool call. Returns the number of observers
+   called. Observers are looked up per call, so a registration made after boot
+   is picked up without a restart."
+  [observation]
+  (let [observers (try (tool-observers)
+                       (catch Throwable e
+                         (log/debug "tool observer lookup failed; none called"
+                                    {:error (.getMessage e)})
+                         []))]
+    (doseq [[k observe] observers]
+      (try
+        (observe observation)
+        (catch Throwable e
+          (log/debug "tool observer threw; ignored"
+                     {:observer k :tool (:tool observation) :error (.getMessage e)}))))
+    (count observers)))
+
+(m/=> emit-observation! [:=> [:cat :map] :int])
 
 (defn wrap-handler-observe
-  "Report each finished call to the `:tool/observe` seam, then return the result
-   or rethrow, unchanged. Soft seam: with no extension registered the handler
-   is called directly. An observer that throws is logged and ignored. Sits
-   inside retry, so a retried attempt is reported once per attempt."
+  "Report each finished call to every tool observer (`emit-observation!`), then
+   return the result or rethrow, unchanged. `:started-at` is taken before the
+   handler runs and `:at` after it finishes. Soft seam: with no observer
+   registered nothing is reported. An observer that throws is logged and
+   ignored, and never stops the others. Sits inside retry, so a retried attempt
+   is reported once per attempt."
   [handler tool-name]
   (fn [args]
-    (if-let [observe (ext/get-extension tool-observe-ext-key)]
-      (let [report (fn [outcome]
-                     (try
-                       (observe (tool-observation tool-name args
-                                                  (System/currentTimeMillis) outcome))
-                       (catch Throwable e
-                         (log/debug "tool observer threw; ignored"
-                                    {:tool tool-name :error (.getMessage e)}))))]
+    (if (empty? (try (tool-observers) (catch Throwable _ nil)))
+      (handler args)
+      (let [started-at (System/currentTimeMillis)
+            report (fn [outcome]
+                     (emit-observation!
+                      (tool-observation tool-name args started-at
+                                        (System/currentTimeMillis) outcome)))]
         (try
           (let [result (handler args)]
             (report {:outcome :ok :result result})
             result)
           (catch Throwable e
             (report {:outcome :error :error e})
-            (throw e))))
-      (handler args))))
+            (throw e)))))))
 
 (m/=> wrap-handler-observe [:=> [:cat Handler ToolName] Handler])
 

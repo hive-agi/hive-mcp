@@ -110,6 +110,21 @@
   []
   (set (keys (reg/reg-snapshot ext-slot))))
 
+(defn extensions-in-namespace
+  "Every extension registered under a keyword whose namespace is exactly
+   `ns-name` (a string), as a vector of [key fn] sorted by key. Keys without a
+   namespace never match. Reads one snapshot of the slot, so the answer is
+   consistent under concurrent registration. This is how a family of
+   observers shares one namespace (e.g. :tool.observe/carto-flow) while each
+   keeps its own key, so a later registration cannot evict an earlier one."
+  [ns-name]
+  (->> (reg/reg-snapshot ext-slot)
+       (filter (fn [[k _]] (and (keyword? k) (= ns-name (namespace k)))))
+       (sort-by (comp str key))
+       vec))
+
+(m/=> extensions-in-namespace [:=> [:cat :string] [:vector [:tuple :keyword :any]]])
+
 (m/=> registered-keys [:=> [:cat] [:set :any]])
 
 (defn deregister!

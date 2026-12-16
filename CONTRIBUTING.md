@@ -24,6 +24,25 @@ Personal or unpublished dependency overrides belong in an untracked
 `local.deps.edn`, never in `deps.edn`. The committed `deps.edn` must resolve
 from a fresh clone with nothing else on the machine.
 
+### Running one namespace instead of the whole suite
+
+Run one namespace when you are working on one, instead of the full unit tier:
+
+```bash
+bin/clj-test -M:test-unit -n hive-mcp.batch-test
+```
+
+`-n` names a namespace (repeat it to run several), `-v` names a single test
+(`hive-mcp.batch-test/run-operations-happy-path`), and `-r` takes a regex over
+namespace names. Any of them replaces the default set of namespaces, so the run
+is just what you named — not the whole suite. With none of them,
+`clojure -M:test-unit` runs the same suite CI runs.
+
+The runner loads every namespace it selects before it filters, so keep the
+selection narrow: `-n one-test` loads only `one-test`. `:test-focus` is an
+older spelling of the same focused run and still works
+(`-M:test-unit:test-focus -n ...`), but it is no longer needed.
+
 ### Running one-off scripts
 
 Use `clojure -M -e '(load-file "dev/your_script.clj")'`.
