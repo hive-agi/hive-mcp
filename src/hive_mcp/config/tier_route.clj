@@ -209,6 +209,10 @@
   (chain-of tier (config-value (conj config-path tier))
             (let [d (config-value ling-default-path)] (when (map? d) d))))
 
+(m/=> configured-chain-source [:=> [:cat :keyword]
+                               [:map [:chain [:maybe Chain]] [:source :keyword]
+                                [:path [:maybe vector?]]]])
+
 (defn configured-chain
   "The chain of TIER: config.edn [:ling :tiers <tier>], else for :cheap the
    ling default ([:agent-defaults :ling]), else the shipped one."

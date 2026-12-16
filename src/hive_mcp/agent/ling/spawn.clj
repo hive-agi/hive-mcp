@@ -25,7 +25,7 @@
             [hive-mcp.channel.audience :as audience]
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.presets.resolve :as preset-resolve]
-            [hive-mcp.agent.ling.admission :as admission]))
+            [hive-mcp.extensions.spawn-admission :as admission]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later

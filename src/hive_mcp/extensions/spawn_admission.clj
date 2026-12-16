@@ -1,8 +1,12 @@
-(ns hive-mcp.agent.ling.admission
+(ns hive-mcp.extensions.spawn-admission
   "Spawn admission: the provider and model a spawn will ACTUALLY run are
    judged here, after every routing layer (tier chain, spawn-route slot,
    :spawn/opts-overlay contributors) and before any process starts
    (card 20261215161830-1fb55723, GUARD-ROUTE-PIN).
+
+   Sits in the extensions segment beside `hive-mcp.extensions.effort`: it is
+   a port over one host extension key and holds no policy of its own, so the
+   kernel keeps it (the agent segment is a frozen extraction target).
 
    Core holds no model policy. A policy addon (hive-guard's model matrix)
    registers ONE fn under the host extension key `ext-key`:
@@ -20,8 +24,8 @@
 
    `admission-refusal` is the one function every spawn path calls at its last
    point before a process starts: `Ling.spawn!` (agent spawn, batch-spawn,
-   dag, create-ling!) and hive-agent's ling-wave members, which reach the
-   same key through the extension registry. A dry run calls it too."
+   dag, create-ling!) and the agent backend's ling-wave members, which reach
+   the same key through the extension registry. A dry run calls it too."
   (:require [clojure.string :as str]
             [hive-mcp.extensions.registry :as ext]
             [malli.core :as m]))
@@ -31,7 +35,8 @@
 
 (def ext-key
   "The host extension key the admission fn is registered under. hive-guard
-   publishes it through its addon hooks; hive-agent's ling-wave reads it."
+   publishes it through its addon hooks; the agent backend's ling-wave reads
+   it."
   :spawn/admission)
 
 (def Route

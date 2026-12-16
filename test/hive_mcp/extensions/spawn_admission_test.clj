@@ -1,4 +1,4 @@
-(ns hive-mcp.agent.ling.admission-test
+(ns hive-mcp.extensions.spawn-admission-test
   "GUARD-ROUTE-PIN (card 20261215161830-1fb55723): the provider and model a
    spawn actually runs are judged after every routing layer, at the last point
    before a process starts. Off-policy means no process and a refusal that
@@ -6,7 +6,7 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [hive-mcp.agent.ling.admission :as admission]
+            [hive-mcp.extensions.spawn-admission :as admission]
             [hive-mcp.agent.ling.spawn :as ling-spawn]
             [hive-mcp.agent.protocol :as proto]
             [hive-mcp.agent.ling.strategy :as strategy]

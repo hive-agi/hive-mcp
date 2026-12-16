@@ -29,7 +29,7 @@
             [hive-mcp.tools.result-bridge :as rb]
             [hive-mcp.context.request :as request-ctx]
             [hive-mcp.agent.ling.spawn :as spawn-impl]
-            [hive-mcp.agent.ling.admission :as admission]
+            [hive-mcp.extensions.spawn-admission :as admission]
             [hive-mcp.system.heap-admission :as heap-admission]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.tools.kanban.card-brief :as card-brief]
