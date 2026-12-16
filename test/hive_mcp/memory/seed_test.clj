@@ -332,7 +332,8 @@
         (seed/seed! store p nil {})
         (let [s (seed/seed-state store (newer-guards p "99"))]
           (is (= :diverged (:state s)))
-          (is (= ["seed-hive-guards"] (:outdated s)))
+          (is (= ["seed-hive-memory-map" "seed-hive-guards"] (:outdated s))
+              "the changed skill, and the hub, which names the pack version")
           (is (= [(:pack/version p)] (:stored-versions s)) "names the version memory holds")
           (is (= "memory seed" (:fix s))))
         (ports/delete-entry! store "seed-hive-tools-tour")
