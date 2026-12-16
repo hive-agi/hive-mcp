@@ -351,8 +351,9 @@
 
 (defn credential-message
   "One sentence for a credential refusal ERR of PROVIDER: the router's own
-   message (hive-agent says 'provider X has no key (secret :x-api-key); set it
-   or pick another model'), then its fix when the message does not carry it."
+   message (the agent backend answers 'provider X has no key (secret
+   :x-api-key); set it or pick another model'), then its fix when the message
+   does not carry it."
   [provider err]
   (let [msg (or (:message err) (str "provider " (clojure.core/name provider) " cannot serve this spawn"))
         fix (:fix err)]
@@ -850,6 +851,9 @@
                                               :message (str rule "; pick another model")}})))
       {:backend backend :rule rule})
     {:backend mode :rule nil}))
+
+(m/=> provider-backend [:=> [:cat :any :any]
+                       [:map [:backend :any] [:rule [:maybe :string]]]])
 
 (defn- ling-runtime-options
   [opts {:keys [params loop-params token-budget]}]
