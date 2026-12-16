@@ -126,7 +126,10 @@
                                                     :description (str "[dormant " addon-id "] mounts on first use")}]))
                                     cmds)))
   (doseq [t (:tools s)]
-    (ext/register-tool! (tool-stub addon-id t activate!)))
+    ;; A stub is held by the ADDON's own name: the real addon mounting later
+    ;; is the same owner, so its tool replaces its own stub rather than
+    ;; clashing with it.
+    (ext/register-tool! addon-id (tool-stub addon-id t activate!)))
   (when (seq (:tools s)) (reactive/refresh-server-tools!))
   nil)
 
@@ -141,7 +144,7 @@
             :when (some #(= owner (:addon %)) (vals (acmds/get-commands tool-name)))]
       (ext/retract-commands! tool-name owner))
     (let [stubs (filter #(= addon-id (get % stub-marker)) (ext/get-registered-tools))]
-      (doseq [t stubs] (ext/deregister-tool! (:name t)))
+      (doseq [t stubs] (ext/deregister-tool! addon-id (:name t)))
       (when (seq stubs) (reactive/refresh-server-tools!))))
   nil)
 
