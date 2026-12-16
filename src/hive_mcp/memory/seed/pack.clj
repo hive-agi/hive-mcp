@@ -5,7 +5,7 @@
    index) and one `hive-mcp/skills/<name>/SKILL.md` per skill, in the Claude
    Code skill format (YAML front matter + markdown body), the same format as
    the generated `hive` skill (hive-mcp.config.skill). The resources are the
-   whole contract: hive-agent's skill-pack primer source reads them without
+   whole contract: the ling primer's skill-pack source reads them without
    depending on this namespace, and requiring-resolves `load-pack` when it is
    on the classpath, so the :skill/* keys below are a published shape.
 
