@@ -90,10 +90,17 @@
    ["pom.xml" "maven"] ["build.gradle" "gradle"] ["Makefile" "make"]
    ["Dockerfile" "docker"] [".git" "git"]])
 
+(def ExtendedTypes
+  "Marker types a project can show, as projectile names them."
+  [:vector [:enum "npm" "cargo" "go-mod" "clojure-deps" "leiningen" "shadow-cljs"
+            "python-pyproject" "maven" "gradle" "make" "docker" "git"]])
+
 (defn extended-types
   "The marker types present in ROOT, as hive-mcp-projectile--detect-extended-type."
   [root]
   (into [] (keep (fn [[f t]] (when (.exists (io/file root f)) t))) type-markers))
+
+(m/=> extended-types [:=> [:cat :string] ExtendedTypes])
 
 (defn- project-type [types]
   (or (some #{"clojure-deps" "leiningen" "npm" "cargo" "go-mod" "maven" "gradle"} types)
@@ -122,6 +129,8 @@
     (if (zero? exit)
       (vec (distinct (remove str/blank? (str/split-lines out))))
       (vec (walk-files root)))))
+
+(m/=> list-files [:=> [:cat :string] [:vector :string]])
 
 (defn- glob->regex [pattern]
   (re-pattern (str "^" (-> (java.util.regex.Pattern/quote pattern)
@@ -152,6 +161,15 @@
      :file-count (count (list-files root))
      :in-project true
      :backend "local"}))
+
+(m/=> info-map
+      [:=> [:cat [:maybe [:map [:directory {:optional true} [:maybe :string]]
+                         [:pattern {:optional true} [:maybe :string]]
+                         [:filename {:optional true} [:maybe :string]]]]]
+       [:map {:closed true}
+        [:name :string] [:root :string] [:type :string]
+        [:extended-types ExtendedTypes] [:file-count nat-int?]
+        [:in-project :boolean] [:backend [:= "local"]]]])
 
 (defn- files* [{:keys [pattern] :as op}]
   (let [fs (list-files (project-root (start-dir op)))]
