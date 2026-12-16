@@ -979,14 +979,16 @@
 
 (defn admission-verdict
   "The model-matrix admission verdict for a planned spawn, through the
-   :agent/spawn-admission extension slot: (fn [{:provider :model :tier :effort
-   :backend}]) -> nil (admitted) or a refusal map {:error :message ...}.
-   SEAM: the admission check itself is owned by card 20261215161830-1fb55723
-   (guard-route-pin); it contributes the fn under this key. With none
-   contributed the verdict is {:admitted? true :checked? false}, never a
+   :spawn/admission extension key: (fn [{:provider :model :tier ...}]) -> nil
+   (admitted) or a refusal map {:reason :message ...}.
+   SEAM: the admission check is owned by card 20261215161830-1fb55723
+   (guard-route-pin: hive-mcp.agent.ling.admission/ext-key, which hive-guard
+   registers its model matrix under). This reads the same key, so dry_run
+   judges exactly what a real spawn is judged by, once that branch lands. With
+   none registered the verdict is {:admitted? true :checked? false}, never a
    silent pass reported as checked."
   [plan]
-  (if-let [admit (ext/get-extension :agent/spawn-admission)]
+  (if-let [admit (ext/get-extension :spawn/admission)]
     (let [refusal (try (admit plan)
                        (catch Exception e {:error :spawn/admission-failed
                                            :message (ex-message e)}))]
@@ -994,7 +996,7 @@
         {:admitted? false :checked? true :refusal refusal}
         {:admitted? true :checked? true}))
     {:admitted? true :checked? false
-     :note "no :agent/spawn-admission check is contributed (card 20261215161830-1fb55723)"}))
+     :note "no :spawn/admission check is registered (card 20261215161830-1fb55723)"}))
 
 (m/=> admission-verdict [:=> [:cat :map] :map])
 

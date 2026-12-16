@@ -11,7 +11,7 @@
      backend name a spawn reports is accepted back as spawn_mode;
    - dry_run starts nothing and answers backend/provider/model/effort, the
      rule behind each, the preflight verdict, the vessel need and the
-     admission verdict (seam :agent/spawn-admission).
+     admission verdict (the :spawn/admission key of guard-route-pin).
 
    No network, no config: the spawn boundary is stubbed, the slot is the
    hive-spi stub, backends are registered stubs."
@@ -125,12 +125,12 @@
       (is (false? (:would-spawn body)))
       (is (false? (get-in body [:preflight :ok?])))))
   (testing "the admission seam's refusal is reported"
-    (ext/register! :agent/spawn-admission (fn [_] {:error :model/not-admitted :message "not in the matrix"}))
+    (ext/register! :spawn/admission (fn [_] {:reason "spawn-model-off-policy" :message "not in the matrix"}))
     (try
       (let [{:keys [body]} (spawn-with {:model "gpt-6-sol" :dry_run true})]
         (is (false? (:would-spawn body)))
         (is (= "not in the matrix" (get-in body [:admission :refusal :message]))))
-      (finally (ext/deregister! :agent/spawn-admission)))))
+      (finally (ext/deregister! :spawn/admission)))))
 
 (deftest a-vessel-mode-says-so-and-names-headless
   (let [{:keys [ling body]} (spawn-with {:model "claude-sonnet" :spawn_mode "vterm" :dry_run true})]
