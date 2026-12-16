@@ -1,12 +1,8 @@
 ---
 name: repl-and-ports
 description: One REPL per worktree, always passing its port, and never touching the operator's shared nREPL on 7910. Use before any evaluation, test run or JVM start.
-primer: Run code cider spawn in your worktree, then always pass port= to clojure_eval; no port means 7910, the shared runtime, which is forbidden
-memory:
-  id: seed-hive-repl-and-ports
-  type: convention
-  tags: [repl, nrepl, port-7910, shared-runtime, testing]
-  maps-to: ["20261001125121-30d59e56", "20260930194828-6f6694be"]
+metadata:
+  hive-primer: "Run code cider spawn in your worktree, then always pass port= to clojure_eval; no port means 7910, the shared runtime, which is forbidden"
 ---
 
 # REPL and ports

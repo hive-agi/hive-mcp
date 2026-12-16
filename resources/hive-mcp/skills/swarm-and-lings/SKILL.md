@@ -1,12 +1,8 @@
 ---
 name: swarm-and-lings
 description: How a coordinator spawns, steers, collects and reviews lings, and what a ling must do. Use before spawning, when a spawn behaves unexpectedly, or when you are a ling starting a card.
-primer: As a ling, work only your card in your worktree, ask request_turns early, report in one memory; coordinators spawn with kanban_task_id and review before land
-memory:
-  id: seed-hive-swarm-and-lings
-  type: convention
-  tags: [swarm, lings, spawn, collect, review, coordination]
-  maps-to: ["20261206144111-43326db0", "20261003173240-0fd798e6", "20261001125121-30d59e56", "20261206233737-45846153"]
+metadata:
+  hive-primer: "As a ling, work only your card in your worktree, ask request_turns early, report in one memory; coordinators spawn with kanban_task_id and review before land"
 ---
 
 # Swarm and lings

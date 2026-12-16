@@ -22,7 +22,7 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (def ^:private skill-names
-  #{"tools-tour" "carto-editing" "repl-and-ports" "git-and-shipping"
+  #{"hive-getting-started" "tools-tour" "carto-editing" "repl-and-ports" "git-and-shipping"
     "kanban-and-memory" "swarm-and-lings" "guards"})
 
 (defn- mem-kg
@@ -41,7 +41,7 @@
 (deftest the-shipped-pack-is-well-formed
   (let [p (pack/load-pack)]
     (is (m/validate pack/Pack p) (pr-str (m/explain pack/Pack p)))
-    (is (= skill-names (set (map :skill/name (:pack/skills p)))) "the seven core areas")
+    (is (= skill-names (set (map :skill/name (:pack/skills p)))) "getting started plus the seven core areas")
     (doseq [{:skill/keys [name primer body memory]} (:pack/skills p)]
       (testing name
         (is (and primer (<= (count primer) pack/max-primer-chars)) "a primer line within the budget")
@@ -56,13 +56,22 @@
     (is (str/includes? body "Turn a team's memory back into a skill"))))
 
 (deftest a-malformed-skill-is-refused
-  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"primer is .* chars"
-        (pack/parse-skill {:skill/name "x" :skill/path "p"}
-                          (str "---\nname: x\ndescription: d\nprimer: " (apply str (repeat 200 "a"))
-                               "\nmemory:\n  id: seed-hive-x\n---\nbody"))))
-  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"name"
-        (pack/parse-skill {:skill/name "x" :skill/path "p"}
-                          "---\nname: y\ndescription: d\nmemory:\n  id: i\n---\nbody"))))
+  (let [entry {:skill/name "x" :skill/path "p/x/SKILL.md"
+               :skill/memory {:id "seed-hive-x" :type "convention" :tags [] :maps-to []}}]
+    (is (some? (pack/parse-skill entry "---\nname: x\ndescription: d\nmetadata:\n  hive-primer: \"go\"\n---\nbody"))
+        "a spec-only front matter with a metadata primer parses")
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"primer is .* chars"
+          (pack/parse-skill entry
+                            (str "---\nname: x\ndescription: d\nmetadata:\n  hive-primer: \""
+                                 (apply str (repeat 200 "a")) "\"\n---\nbody"))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"name"
+          (pack/parse-skill entry "---\nname: y\ndescription: d\n---\nbody")))
+    (testing "the old non-standard keys are refused: the front matter is spec-only"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unexpected fields in frontmatter: memory, primer"
+            (pack/parse-skill entry "---\nname: x\ndescription: d\nprimer: go\nmemory:\n  id: seed-hive-x\n---\nbody"))))
+    (testing "the memory id comes from the pack index"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no :skill/memory :id"
+            (pack/parse-skill (dissoc entry :skill/memory) "---\nname: x\ndescription: d\n---\nbody"))))))
 
 ;;; ------------------------------------------------- card test 1: idempotent
 
@@ -110,7 +119,7 @@
         [kg edges] (mem-kg)
         r          (seed/seed! store (pack/load-pack) kg {:dry-run? true})]
     (is (:dry-run? r))
-    (is (= 8 (count (:created r))) "it reports what it would create")
+    (is (= 9 (count (:created r))) "it reports what it would create: the hub and eight skills")
     (is (nil? (ports/get-entry store "seed-hive-tools-tour")))
     (is (empty? @edges))))
 

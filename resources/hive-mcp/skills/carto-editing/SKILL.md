@@ -1,12 +1,8 @@
 ---
 name: carto-editing
 description: How to read, search and edit Clojure (and other indexed source) through carto instead of text tools, and the edit gotchas that cost time. Use before touching any .clj, .cljc, .cljs or .edn source.
-primer: Clojure source - read_form/write_form/insert_form/delete_form/ns_edit/carto_search; never edit, sed or file_write a .clj
-memory:
-  id: seed-hive-carto-editing
-  type: convention
-  tags: [carto, clojure, editing, carto-first]
-  maps-to: ["20260215204031-61712908", "20261001143231-0dda039a"]
+metadata:
+  hive-primer: "Clojure source - read_form/write_form/insert_form/delete_form/ns_edit/carto_search; never edit, sed or file_write a .clj"
 ---
 
 # Carto editing

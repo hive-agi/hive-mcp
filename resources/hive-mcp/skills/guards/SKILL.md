@@ -1,12 +1,8 @@
 ---
 name: guards
 description: What a hive guard refusal or warning means, how to read its rule id, where the rule lives and what to do instead. Use when a tool call is refused or warned by the hive guard.
-primer: A guard refusal is an instruction - run the call it names instead; never switch to another tool to get around it
-memory:
-  id: seed-hive-guards
-  type: convention
-  tags: [guard, hive-guard, rules]
-  maps-to: ["20261003154328-5d7ef39e", "20261206233737-45846153"]
+metadata:
+  hive-primer: "A guard refusal is an instruction - run the call it names instead; never switch to another tool to get around it"
 ---
 
 # Guards
