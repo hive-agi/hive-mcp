@@ -19,7 +19,16 @@
 (defn format-agent
   "Format agent data for response, exposing unverified restore liveness and,
    for a ling on a registered headless backend, how long ago its loop last
-   made progress (`:liveness-age-ms`)."
+   made progress (`:liveness-age-ms`).
+
+   OBSERVABILITY (feedback 2026-12-15, item 7): a row also carries WHAT the
+   ling runs on and HOW MUCH it has spent, when the registry/telemetry knows
+   it. `:backend`, `:provider` and `:model` are stamped at spawn
+   (`hive-mcp.agent.ling.spawn/stamp-spawn-metadata!`), `:effort` likewise,
+   and `:turns`/`:cost-usd` come from the run's telemetry where the backend
+   reports them (`annotate-liveness`). An unknown value is ABSENT, never a
+   fabricated zero: a terminal-mode ling reports no turns and no cost, and
+   `0` spent is not the same fact as `not reported`."
   [agent-data]
   (when agent-data
     (let [base {:id (:slave/id agent-data)
@@ -36,6 +45,13 @@
         (:slave/orphan-reason agent-data) (assoc :reason (:slave/orphan-reason agent-data))
         (:slave/last-event-at agent-data) (assoc :last-event-at (:slave/last-event-at agent-data))
         (:ling/effort agent-data) (assoc :effort (:ling/effort agent-data))
+        (:ling/backend agent-data) (assoc :backend (:ling/backend agent-data))
+        (and (:ling/spawn-mode agent-data) (not (:ling/backend agent-data)))
+        (assoc :backend (:ling/spawn-mode agent-data))
+        (:ling/provider agent-data) (assoc :provider (:ling/provider agent-data))
+        (:ling/model agent-data) (assoc :model (:ling/model agent-data))
+        (some? (:slave/turns agent-data)) (assoc :turns (:slave/turns agent-data))
+        (some? (:slave/cost-usd agent-data)) (assoc :cost-usd (:slave/cost-usd agent-data))
         (some? (:slave/liveness-age-ms agent-data)) (assoc :liveness-age-ms (:slave/liveness-age-ms agent-data))))))
 
 (defn format-agents
@@ -121,7 +137,12 @@
    [:liveness {:optional true} [:or :keyword :string]]
    [:reason {:optional true} :string]
    [:last-event-at {:optional true} :string]
-   [:effort {:optional true} [:maybe :keyword]]
+   [:effort {:optional true} [:maybe [:or :keyword :string]]]
+   [:backend {:optional true} [:maybe [:or :keyword :string]]]
+   [:provider {:optional true} [:maybe :string]]
+   [:model {:optional true} [:maybe :string]]
+   [:turns {:optional true} [:maybe number?]]
+   [:cost-usd {:optional true} [:maybe number?]]
    [:liveness-age-ms {:optional true} number?]])
 
 (def AgentRows
