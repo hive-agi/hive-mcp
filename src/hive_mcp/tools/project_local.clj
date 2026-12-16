@@ -176,8 +176,6 @@
      :file-count (count (list-files root))
      :in-project true
      :backend "local"}))
-
-<<<<<<< HEAD
 (m/=> info-map
       [:=> [:cat [:maybe [:map [:directory {:optional true} [:maybe :string]]
                          [:pattern {:optional true} [:maybe :string]]
@@ -186,9 +184,6 @@
         [:name :string] [:root :string] [:type :string]
         [:extended-types ExtendedTypes] [:file-count nat-int?]
         [:in-project :boolean] [:backend [:= "local"]]]])
-=======
-(m/=> info-map [:=> [:cat [:maybe :map]] :map])
->>>>>>> b2a62593 (feat(editor-free): wrap context and .hive-project.edn generation with no editor)
 
 (defn- files* [{:keys [pattern] :as op}]
   (let [fs (list-files (project-root (start-dir op)))]
