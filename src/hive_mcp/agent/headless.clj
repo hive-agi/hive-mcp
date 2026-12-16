@@ -11,13 +11,14 @@
             [hive-mcp.system.child-scope :as child-scope]
             [malli.core :as m]
             [hive-mcp.context.request :as request-ctx]
-            [hive-ttracking.tracecontext :as tc])
+            [hive-ttracking.tracecontext :as tc]
+            [clojure.data.json :as json])
   (:import [java.lang ProcessBuilder]
            [java.io BufferedReader InputStreamReader BufferedWriter OutputStreamWriter]
            [java.util.concurrent ConcurrentHashMap]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 
-(declare dispatch-via-stdin!)
+(declare dispatch-via-stdin! settle-exit! await-output-settle)
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -84,12 +85,25 @@
                  :message "Headless ling not found in registry"})))
 
 (defn- require-not-registered
-  "Ensure ling-id is NOT already in registry, returning Result."
+  "Ensure ling-id is NOT already in registry with a LIVE process, returning
+   Result. A row whose process is already dead is not a name in use: its exit
+   is classified (its result still lands under its task id), the entry is
+   removed, and the name is reused instead of refused. Only a live process
+   refuses the spawn."
   [ling-id]
-  (if-let [_ (.get process-registry ling-id)]
-    (result/err :headless/duplicate-id
-                {:ling-id ling-id
-                 :message "Headless ling already exists with this ID"})
+  (if-let [entry (.get process-registry ling-id)]
+    (let [^Process process (:process entry)]
+      (if (and process (.isAlive process))
+        (result/err :headless/duplicate-id
+                    {:ling-id ling-id
+                     :message "Headless ling already exists with this ID"})
+        (do
+          (when process
+            (result/guard Exception nil (settle-exit! ling-id process entry)))
+          (.remove process-registry ling-id)
+          (log/info "Replaced a dead headless entry so the name can be reused"
+                    {:ling-id ling-id})
+          (result/ok ling-id))))
     (result/ok ling-id)))
 
 (defn- require-alive
@@ -368,13 +382,16 @@
      :stderr-reader-thread (start-stream-reader! (.getErrorStream process) stderr-buf "stderr" ling-id process)}))
 
 (defn- build-registry-entry
-  "Build the registry entry map for a spawned process."
-  [^Process process streams {:keys [cwd model]}]
+  "Build the registry entry map for a spawned process. TASK-ID, when the
+   spawn carries one, is kept so the process's exit is journaled as that
+   task's result."
+  [^Process process streams {:keys [cwd model task-id]}]
   (merge streams
          {:process process
           :pid (.pid process)
           :cwd cwd
           :model model
+          :task-id task-id
           :started-at (System/currentTimeMillis)}))
 
 (defn- build-spawn-result
@@ -412,15 +429,225 @@
                 (.exitValue process)))
 
 ;; ===========================================================================
+;; Exit classification — a finished process keeps its result
+;; ===========================================================================
+
+(def ExitVerdict
+  "What `exit-verdict` answers for one headless process exit."
+  [:map
+   [:exit-code :int]
+   [:status [:enum :completed :dead]]
+   [:result [:maybe :string]]
+   [:cause [:maybe :string]]])
+
+(defn- json-event
+  "One stdout line read as a stream-json event map, or nil when it is not a
+   JSON object line."
+  [line]
+  (when (and (string? line) (str/starts-with? (str/trim line) "{"))
+    (result/guard Exception nil
+                  (let [v (json/read-str line :key-fn keyword)]
+                    (when (map? v) v)))))
+
+(defn- assistant-text
+  "The text content of an `assistant` stream-json event, or nil."
+  [ev]
+  (let [content (get-in ev [:message :content])]
+    (when (sequential? content)
+      (not-empty (str/join "" (keep #(when (and (= "text" (:type %))
+                                                (string? (:text %)))
+                                       (:text %))
+                                     content))))))
+
+(defn result-event
+  "The last stream-json `result` event among STDOUT-LINES (each a line
+   string), or nil when the process emitted none. Pure."
+  [lines]
+  (->> lines
+       (keep json-event)
+       (filter #(= "result" (some-> (:type %) name)))
+       last))
+
+(m/=> result-event [:=> [:cat [:sequential :any]] [:maybe :map]])
+
+(defn final-message
+  "The final assistant text of STDOUT-LINES: the result event's `:result` when
+   it carries one, else the last assistant event's text. nil when the run left
+   no message. Pure."
+  [lines]
+  (let [events (->> lines (keep json-event) (reverse))]
+    (or (some (fn [ev]
+                (when (and (= "result" (some-> (:type ev) name))
+                           (string? (:result ev))
+                           (not (str/blank? (:result ev))))
+                  (:result ev)))
+              events)
+        (some (fn [ev]
+                (when (= "assistant" (some-> (:type ev) name))
+                  (assistant-text ev)))
+              events))))
+
+(m/=> final-message [:=> [:cat [:sequential :any]] [:maybe :string]])
+
+(defn exit-verdict
+  "Pure: what a headless process EXIT-CODE means for its ling, given its
+   stdout LINES and its STDERR-TAIL (the last non-blank stderr line, or nil).
+   A clean exit (0) whose result event does not report an error is
+   :completed, carrying the final message. Any other exit is :dead, carrying
+   the cause: the result event's error text, else the stderr tail, else the
+   exit code. Returns {:exit-code :status :result :cause}."
+  [exit-code lines stderr-tail]
+  (let [ev (result-event lines)
+        reported-error? (true? (:is_error ev))
+        result-text (when (and (string? (:result ev)) (not (str/blank? (:result ev))))
+                      (:result ev))
+        code (long (or exit-code -1))
+        clean? (and (zero? code) (not reported-error?))
+        tail (not-empty (str/trim (str stderr-tail)))]
+    {:exit-code code
+     :status (if clean? :completed :dead)
+     :result (when clean? (or result-text (final-message lines)))
+     :cause (when-not clean?
+              (or (when reported-error? result-text)
+                  tail
+                  (when (some? exit-code) (str "process exited with code " exit-code))
+                  "process exited"))}))
+
+(m/=> exit-verdict [:=> [:cat [:maybe :int] [:sequential :any] [:maybe :string]] ExitVerdict])
+
+(defn- last-non-blank
+  "The last non-blank line of LINES, or nil."
+  [lines]
+  (last (filter #(and (string? %) (not (str/blank? %))) lines)))
+
+(defn- mint-task-id
+  "The task id a headless spawn that carries TASK serves when it named none:
+   the host's dispatch shape `task-<NOW>-<first 8 of LING-ID>`. nil without a
+   task. Pure: the caller supplies the clock."
+  [ling-id task now]
+  (when (and task (not (str/blank? (str task))))
+    (str "task-" now "-" (subs (str ling-id) 0 (min 8 (count (str ling-id)))))))
+
+(defn- register-spawn-task!
+  "Record LING-ID's headless task as a dispatched task in the host, so
+   `agent collect` finds its result by task_id (the journal entry the exit
+   monitor writes) and by agent_id (its latest task row). Fail-soft: a host
+   without the swarm layer leaves the spawn unchanged. Answers TASK-ID."
+  [ling-id task-id prompt]
+  (when task-id
+    (result/guard Throwable nil
+      (when-let [f (requiring-resolve 'hive-mcp.tools.swarm.channel/record-dispatched-task!)]
+        (f task-id)))
+    (result/guard Throwable nil
+      (when-let [f (requiring-resolve 'hive-mcp.swarm.datascript.lings/add-task!)]
+        (f task-id ling-id {:status :dispatched :prompt prompt}))))
+  task-id)
+
+(defn- record-exit-journal!
+  "Journal LING-ID's exit as the result of TASK-ID, so `agent collect` returns
+   it. Fail-soft: a missing journal layer never breaks the exit."
+  [ling-id task-id verdict]
+  (when task-id
+    (result/guard Throwable nil
+      (when-let [f (requiring-resolve 'hive-mcp.tools.swarm.channel/record-task-result!)]
+        (f task-id
+           (cond-> {:status (if (= :completed (:status verdict)) "completed" "error")
+                    :result (or (:result verdict) (:cause verdict) "")
+                    :slave-id ling-id
+                    :timestamp (System/currentTimeMillis)}
+             (:cause verdict) (assoc :error (:cause verdict))))))))
+
+(defn- mark-exit-slave!
+  "Write LING-ID's exit onto its registry row: :completed for a clean exit,
+   :dead with the cause for a failed one. A completed run keeps its row
+   visible (alive? is left as it was); a dead process is marked not alive.
+   Fail-soft."
+  [ling-id verdict]
+  (result/guard Throwable nil
+    (when-let [f (requiring-resolve 'hive-mcp.swarm.datascript.lings/update-slave!)]
+      (f ling-id
+         (cond-> {:slave/status (:status verdict)
+                  :slave/status-changed-at (System/currentTimeMillis)}
+           (= :dead (:status verdict)) (assoc :slave/alive? false)
+           (:cause verdict) (assoc :ling/error-message (:cause verdict)))))))
+
+(defn- await-output-settle
+  "Boundary: wait until ENTRY's stdout buffer has stopped growing for
+   SETTLE-MS, or MAX-WAIT-MS passes, so the reader thread has drained the
+   final lines a dead process left in the pipe."
+  [entry settle-ms max-wait-ms]
+  (let [buf (:stdout-buffer entry)
+        deadline (+ (System/currentTimeMillis) (long max-wait-ms))
+        seen (fn [] (:total-lines-seen (ring-buffer-stats buf)))]
+    (loop [last-seen (seen) quiet-since (System/currentTimeMillis)]
+      (let [n (seen)
+            now (System/currentTimeMillis)]
+        (cond
+          (>= (- now quiet-since) (long settle-ms)) (ring-buffer-contents buf)
+          (>= now deadline) (ring-buffer-contents buf)
+          (not= n last-seen) (do (Thread/sleep 25) (recur n now))
+          :else (do (Thread/sleep 25) (recur n quiet-since)))))))
+
+(defn- settle-exit!
+  "Boundary: classify the exit of LING-ID's dead PROCESS against its registry
+   ENTRY, journal the result under the entry's :task-id and write the row's
+   status. A process the kill path already owns (:killed? on the entry) is
+   not classified: the killer owns the row. Marks the entry
+   :exit-classified? so the watchdog does not overwrite the row with :zombie.
+   Returns the verdict, or nil when nothing was classified. Never throws."
+  [ling-id ^Process process entry]
+  (when (and process entry (not (:killed? entry)) (not (.isAlive process)))
+    (let [verdict (result/guard Throwable nil
+                    (exit-verdict (result/guard Exception -1 (.exitValue process))
+                                  (ring-buffer-contents (:stdout-buffer entry))
+                                  (last-non-blank (ring-buffer-contents (:stderr-buffer entry)))))]
+      (when verdict
+        (.replace process-registry ling-id entry (assoc entry :exit-classified? true))
+        (record-exit-journal! ling-id (:task-id entry) verdict)
+        (mark-exit-slave! ling-id verdict)
+        (log/info "Headless ling exited"
+                  {:ling-id ling-id
+                   :exit-code (:exit-code verdict)
+                   :status (:status verdict)
+                   :task-id (:task-id entry)
+                   :cause (:cause verdict)})
+        verdict))))
+
+(defn- start-exit-monitor!
+  "Start the daemon thread that classifies LING-ID's process exit: it waits
+   for PROCESS to end, lets its output settle, then settles the exit against
+   the registry entry current at that moment."
+  [ling-id ^Process process entry]
+  (let [thread (Thread.
+                ^Runnable
+                (fn []
+                  (result/guard Throwable nil
+                    (.waitFor process)
+                    (await-output-settle entry 250 5000)
+                    (settle-exit! ling-id process (.get process-registry ling-id))))
+                (str "hive-headless-exit-" ling-id))]
+    (.setDaemon thread true)
+    (.start thread)
+    thread))
+
+;; ===========================================================================
 ;; Internal Logic (returns Result)
 ;; ===========================================================================
 
 (defn- spawn-headless!*
-  "Internal spawn logic returning Result."
-  [ling-id {:keys [cwd task model env-extra credential claude-cmd buffer-capacity system-prompt], :or {claude-cmd "claude", buffer-capacity default-buffer-capacity}}]
+  "Internal spawn logic returning Result.
+
+   The spawned process gets an exit monitor (start-exit-monitor!) so its
+   exit is classified: a clean exit stores the final message as the result
+   of TASK-ID and marks the row :completed, a failed one marks it :dead with
+   the cause. A spawn carrying a task but no :task-id mints one and registers
+   it as a dispatched task, so `agent collect` finds the result by task_id
+   or by agent_id."
+  [ling-id {:keys [cwd task task-id model env-extra credential claude-cmd buffer-capacity system-prompt], :or {claude-cmd "claude", buffer-capacity default-buffer-capacity}}]
   (result/let-ok [_ (require-not-registered ling-id)]
                  (register-shutdown-hook!)
-                 (let [cmd-parts (build-command-parts claude-cmd model task system-prompt)
+                 (let [task-id (or task-id (mint-task-id ling-id task (System/currentTimeMillis)))
+                       cmd-parts (build-command-parts claude-cmd model task system-prompt)
                        pb (create-process-builder cmd-parts cwd)]
                    (configure-process-env! pb ling-id {:cwd cwd, :env-extra env-extra, :model model, :credential credential})
                    (log/info "Spawning headless ling" {:ling-id ling-id
@@ -429,8 +656,11 @@
                                                        :cmd (str/join " " cmd-parts)})
                    (result/let-ok [^Process process (start-process! pb ling-id cwd model cmd-parts)]
                                   (let [streams (wire-streams! process ling-id buffer-capacity)
-                                        entry (build-registry-entry process streams {:cwd cwd :model model})]
+                                        entry (build-registry-entry process streams {:cwd cwd :model model
+                                                                                     :task-id task-id})]
                                     (.put process-registry ling-id entry)
+                                    (register-spawn-task! ling-id task-id task)
+                                    (start-exit-monitor! ling-id process entry)
                                     (log/info "Headless ling spawned" {:ling-id ling-id :pid (.pid process) :cwd cwd
                                                                        :model (or model "claude")})
                                     (result/ok (build-spawn-result ling-id process streams model)))))))
@@ -455,13 +685,16 @@
                                     :cause e}))))))
 
 (defn- kill-headless!*
-  "Internal kill logic returning Result."
+  "Internal kill logic returning Result. The entry is marked :killed? before
+   the process dies, so the exit monitor knows the killer owns this row and
+   does not journal a result or write a :dead status over it."
   [ling-id {:keys [force? timeout-ms] :or {timeout-ms 5000}}]
   (result/let-ok [entry (require-entry ling-id)]
                  (let [^Process process (:process entry)
                        pid (:pid entry)
                        ^BufferedWriter writer (:stdin-writer entry)]
                    (log/info "Killing headless ling" {:ling-id ling-id :pid pid :force? force?})
+                   (.replace process-registry ling-id entry (assoc entry :killed? true))
                    (result/rescue nil (.close writer)) ; best effort: the process is being killed anyway
                    (terminate-process! process {:force? force? :timeout-ms timeout-ms
                                                 :ling-id ling-id :pid pid})
@@ -493,10 +726,12 @@
   "Scan process-registry for dead processes and clean them up.
    Invoked by sweep-coordinator via the HeadlessWatchdog ISweepable impl.
 
-   Also transacts :slave/alive? false on the DataScript registry so the
-   default `agent_status` view hides ghosts. Without this stamp, dead
-   headless lings linger as alive in the registry forever — only the
-   process-registry side was being cleaned previously."
+   First settles any exit the exit monitor has not yet classified (a process
+   that died while its monitor thread was prevented from running), so its row
+   keeps the classified status. An entry already classified keeps its row: the
+   watchdog removes it and never overwrites a :completed or :dead row with
+   :zombie. Any other dead entry transacts :slave/alive? false and :zombie,
+   so the default `agent_status` view hides ghosts."
   []
   (try
     (let [dead-ids (reduce-kv
@@ -508,12 +743,21 @@
                     []
                     process-registry)]
       (doseq [ling-id dead-ids]
-        (log/warn "Watchdog: dead headless process detected, cleaning up"
-                  {:ling-id ling-id
-                   :pid (:pid (.get process-registry ling-id))})
-        (result/guard Exception nil
-                      (kill-headless!* ling-id {:force? true}))
-        (mark-slave-zombie! ling-id))
+        (let [entry (.get process-registry ling-id)]
+          (if (or (:exit-classified? entry) (:killed? entry))
+            (do
+              (log/debug "Watchdog: removing an already settled headless entry"
+                         {:ling-id ling-id :pid (:pid entry)})
+              (.remove process-registry ling-id))
+            (do
+              (log/warn "Watchdog: dead headless process detected, cleaning up"
+                        {:ling-id ling-id :pid (:pid entry)})
+              (result/guard Exception nil
+                            (settle-exit! ling-id (:process entry) entry))
+              (when-not (:exit-classified? (.get process-registry ling-id))
+                (result/guard Exception nil
+                              (kill-headless!* ling-id {:force? true}))
+                (mark-slave-zombie! ling-id))))))
       (swap! watchdog-state
              (fn [s]
                (-> s
@@ -686,6 +930,7 @@
   [:map
    [:cwd {:optional true} :any]
    [:task {:optional true} [:maybe :string]]
+   [:task-id {:optional true} [:maybe :string]]
    [:model {:optional true} [:maybe :string]]
    [:env-extra {:optional true} [:maybe :map]]
    [:credential {:optional true} [:maybe :string]]
