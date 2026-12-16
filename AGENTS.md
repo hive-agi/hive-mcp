@@ -15,8 +15,10 @@ short version an agent needs before it touches anything.
 
 1. `CONTRIBUTING.md`: checkout, test tiers, addon rules, commits, releases.
 2. `resources/hive-mcp/skills/`: hive's own operating knowledge as Agent
-   Skills (`tools-tour`, `carto-editing`, `repl-and-ports`, `git-and-shipping`,
-   `kanban-and-memory`, `swarm-and-lings`, `guards`, and the generated `hive`).
+   Skills. Start with `hive-getting-started`, then `tools-tour`,
+   `carto-editing`, `repl-and-ports`, `git-and-shipping`, `kanban-and-memory`,
+   `swarm-and-lings`, `guards`, and the generated `hive`.
+   (`hive-getting-started` lands with hive-mcp#875, feat/seed-pack-spec.)
    A fresh clone has these files; a running hive also has them as memory once
    `memory seed` has imported the pack.
 3. `docs.hive-mcp.com/llms.txt`: an index of every doc page next to its
@@ -53,8 +55,13 @@ bin/clj-test -M:test-unit -n hive-mcp.batch-test   # ONE namespace (focused)
   `-r` a regex). The runner loads every namespace it selects, so keep the
   selection narrow.
 - `test/` is the addon-free tree CI runs from the committed `deps.edn` alone.
-  Suites that need the swarm addon live in `test-swarm/` and run only with
-  `local.deps.edn` on the classpath (`clj -Sdeps "$(cat local.deps.edn)" -M:test:test-swarm`).
+  Suites that need the swarm addon live in `test-swarm/` and run only where
+  the addon is on the classpath, through `local.deps.edn`:
+  `clj -Sdeps "$(cat local.deps.edn)" -M:test:test-swarm`.
+  `local.deps.edn` is **untracked and optional** (gitignored): your personal
+  overlay of `:local/root` siblings and unpublished overrides. A fresh clone
+  has none, and nothing else needs one; never commit one, and never move its
+  contents into `deps.edn`.
 - Gates before a PR:
 
   ```bash
@@ -63,9 +70,12 @@ bin/clj-test -M:test-unit -n hive-mcp.batch-test   # ONE namespace (focused)
   bb dev/foss_compliance.clj hive-mcp
   ```
 
-- One-off script: `clojure -M -e '(load-file "dev/your_script.clj")'`. Never
-  `-M:dev` for a one-shot: `dev/user.clj` auto-starts the Integrant system and
-  binds ports a running server already holds.
+- One-off script: `clojure -M -e '(load-file "dev/your_script.clj")'`. Not
+  `-M:dev` for a one-shot: Clojure loads `dev/user.clj` automatically, and it
+  requires `hive-mcp.server.core`, so the whole server closure compiles before
+  your script runs. Its `(go)` starts the Integrant system, which binds the
+  ports a running server already holds; in a REPL, call it only with an
+  isolated profile on free ports, never next to the shared runtime.
 - `bb skill:gen` regenerates `resources/hive-mcp/skills/hive/SKILL.md`; a test
   fails when the committed copy is stale.
 
@@ -95,12 +105,15 @@ at agentskills.io: a directory with a `SKILL.md` carrying `name` and
 |---|---|
 | Authored in this repo (the seed pack) | `resources/hive-mcp/skills/<name>/SKILL.md`, indexed by `resources/hive-mcp/seed-pack.edn` |
 | Imported into hive memory | `memory seed` (idempotent; never overwrites an operator-edited entry) |
-| Installed for a person's agents | `~/.claude/skills/<name>/SKILL.md` (Claude Code) and `~/.agents/skills/<name>/SKILL.md` (the cross-client path Codex, Gemini CLI, Cursor and others read) |
+| Installed for a person's agents | `~/.claude/skills/<name>/SKILL.md` (Claude Code), and, after hive-mcp-cli#5, also `~/.agents/skills/<name>/SKILL.md` (the cross-client path) |
 
 `~/.agents/skills` is the interoperable user-level location: Codex scans
 `$HOME/.agents/skills`, Gemini CLI reads it as an alias of `~/.gemini/skills`,
-and Cursor/Grok Build loads it alongside `.cursor/skills`. The `hive` CLI
-(`hive guide --install`, `hive addon skill --install`) writes both roots.
+and Cursor loads it alongside `~/.cursor/skills`. Today the `hive` CLI
+(`hive guide --install`, `hive addon skill --install`) writes
+`~/.claude/skills` only; after hive-mcp-cli#5 it writes both roots, and never
+overwrites a skill it did not write (a per-root `.hive-skills.json` manifest;
+`--force` overrides).
 
 Editing a skill: change the `SKILL.md` under `resources/hive-mcp/skills/`, bump
 `:pack/version` in `resources/hive-mcp/seed-pack.edn` when a body changes, and

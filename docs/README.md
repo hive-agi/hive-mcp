@@ -1,7 +1,8 @@
 # docs/
 
 Design notes and decisions about the code in this repository: ADRs (`adr/`),
-perf investigations (`perf/`), plans (`plans/`), and one-off write-ups.
+perf investigations (`perf/`), and one-off write-ups (`launch-config.md`,
+`tag-query-perf.md`, `forge-execution-personas.md`).
 
 This is **not** the user documentation site. That lives elsewhere:
 
