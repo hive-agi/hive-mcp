@@ -17,8 +17,7 @@
    Pure apart from reading resources. `hive-mcp.memory.seed` imports the pack
    into memory + KG; `guidance` here answers memory first and falls back to
    the shipped files when memory is not live."
-  (:require [clj-yaml.core :as yaml]
-            [clojure.edn :as edn]
+  (:require [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [hive-spi.crypto.hash :as hash]
@@ -63,19 +62,8 @@
 
 ;;; ------------------------------------------------------------------ parse
 
-(def ^:private front-matter-re #"(?s)\A---\s*\n(.*?)\n---\s*\n?(.*)\z")
-
-(defn split-front-matter
-  "Pure: {:front-matter map :body string} of a SKILL.md TEXT. Text with no
-   front matter answers an empty map and the whole text as body. Malformed
-   YAML throws: a shipped skill that does not parse is a build error."
-  [text]
-  (if-let [[_ yml body] (re-matches front-matter-re text)]
-    {:front-matter (into {} (yaml/parse-string yml))
-     :body (str/trim body)}
-    {:front-matter {} :body (str/trim text)}))
-
-(m/=> split-front-matter [:=> [:cat :string] [:map [:front-matter :map] [:body :string]]])
+;; One parser: SKILL.md text is split by hive-mcp.memory.seed.spec/split-front-matter
+;; (string keys, problems reported), the same parse the spec validator judges.
 
 (defn content-hash
   "Pure: sha256 hex of S, the hash the seed compares entries by."
@@ -97,12 +85,12 @@
    spec, names another skill, carries a primer over `max-primer-chars`, or
    when the index entry has no :skill/memory :id."
   [{:skill/keys [name path memory]} text]
-  (let [{fm :front-matter body :body} (split-front-matter text)
-        primer   (some-> (get-in fm [:metadata :hive-primer]) str str/trim not-empty)
+  (let [{fm :front-matter body :body} (spec/split-front-matter text)
+        primer   (some-> (get-in fm ["metadata" "hive-primer"]) str str/trim not-empty)
         dir-name (some-> path (str/split #"/") butlast last)
         skill    {:skill/name         name
                   :skill/path         path
-                  :skill/description  (str (:description fm))
+                  :skill/description  (str (get fm "description"))
                   :skill/primer       primer
                   :skill/body         body
                   :skill/content-hash (content-hash body)
@@ -111,7 +99,7 @@
                                        :tags    (strings (:tags memory))
                                        :maps-to (strings (:maps-to memory))}}
         problems (cond-> (spec/text-problems text dir-name)
-                   (not= name (some-> (:name fm) str)) (conj (str "front matter name " (pr-str (:name fm)) " is not " name))
+                   (not= name (some-> (get fm "name") str)) (conj (str "front matter name " (pr-str (get fm "name")) " is not " name))
                    (str/blank? (:id memory))           (conj "no :skill/memory :id in the pack index")
                    (and primer (> (count primer) max-primer-chars))
                    (conj (str "primer is " (count primer) " chars, over " max-primer-chars)))]

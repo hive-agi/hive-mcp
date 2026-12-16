@@ -9,9 +9,11 @@
    skills-ref/tests/test_validator.py case by case, so the port is held to
    the reference's own examples.
 
-   Then the gate: every skill directory under resources/hive-mcp/skills, and
-   the hive-mcp-cli setup guides (../hive-mcp-cli/internal/skill/guides) when
-   that checkout sits beside this one, must validate clean. The pack index
+   Then the gate: every skill directory under resources/hive-mcp/skills
+   (found from the classpath, never the working directory), and the
+   hive-mcp-cli skills (internal/skill/guides and internal/skill/pack) when
+   that checkout is found at $HIVE_MCP_CLI_DIR or beside this repo, must
+   validate clean. The pack index
    must list every seed skill directory, and each description must say when
    to use the skill."
   (:require [clojure.java.io :as io]
@@ -24,18 +26,38 @@
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
-(def ^:private skills-root "resources/hive-mcp/skills")
+(def ^:private resources-root
+  "The resources directory this test reads, found from the classpath (the
+   pack index resource), never from the working directory. nil when the
+   resources come from a jar."
+  (some-> (io/resource pack/index-resource)
+          (#(when (= "file" (.getProtocol ^java.net.URL %)) (io/file (.toURI ^java.net.URL %))))
+          .getParentFile   ; resources/hive-mcp
+          .getParentFile)) ; resources
 
-(def ^:private cli-guides-root
-  "The hive-mcp-cli setup guides: $HIVE_MCP_CLI_DIR/internal/skill/guides,
-   else that repo checked out beside this one (the hive workspace layout),
-   from the main checkout or from a worktree under <workspace>/.worktrees/.
-   nil when none is found; the test is then skipped and says so."
-  (let [rel  "internal/skill/guides"
-        env  (System/getenv "HIVE_MCP_CLI_DIR")
-        cands (cond-> ["../hive-mcp-cli" "../../hive-mcp-cli"]
-                env (->> (cons env) vec))]
-    (some #(let [d (io/file % rel)] (when (.isDirectory d) (.getPath d))) cands)))
+(def ^:private skills-root
+  (some-> resources-root (io/file "hive-mcp" "skills") .getPath))
+
+(defn- cli-root
+  "The hive-mcp-cli checkout: $HIVE_MCP_CLI_DIR, else the repo beside this
+   checkout in the hive workspace layout, resolved from `resources-root`
+   (<repo>/../hive-mcp-cli for the main checkout,
+   <workspace>/.worktrees/<wt>/../../hive-mcp-cli for a worktree). Never the
+   working directory. nil when none is found."
+  []
+  (let [env  (System/getenv "HIVE_MCP_CLI_DIR")
+        repo (some-> resources-root .getParentFile)
+        cands (cond-> []
+                env  (conj (io/file env))
+                repo (conj (io/file repo ".." "hive-mcp-cli")
+                           (io/file repo ".." ".." "hive-mcp-cli")))]
+    (some #(when (.isDirectory (io/file % "internal" "skill")) (.getCanonicalFile ^java.io.File %)) cands)))
+
+(def ^:private cli-skill-dirs
+  "The hive-mcp-cli skill roots validated when present: the setup guides
+   (internal/skill/guides) and the seed pack copy it installs
+   (internal/skill/pack)."
+  ["guides" "pack"])
 
 (defn- tmp-skill
   "A throwaway skill directory DIR-NAME holding TEXT as SKILL.md (or no
@@ -121,10 +143,19 @@
   (let [dirs (assert-clean skills-root)]
     (is (<= 9 (count dirs)) "the hive skill, getting started and the seven pack skills")))
 
-(deftest the-cli-guides-pass-the-spec-when-reachable
-  (if cli-guides-root
-    (assert-clean cli-guides-root)
-    (println "skills spec: hive-mcp-cli is not checked out beside hive-mcp (or at $HIVE_MCP_CLI_DIR); its guides were not checked")))
+(deftest the-resource-root-comes-from-the-classpath
+  (is (some? skills-root) "resources/hive-mcp/skills resolved from the pack index resource")
+  (is (.isAbsolute (io/file skills-root)) "absolute, so the working directory plays no part"))
+
+(deftest the-cli-skills-pass-the-spec-when-reachable
+  (if-let [root (cli-root)]
+    (doseq [sub cli-skill-dirs
+            :let [d (io/file root "internal" "skill" sub)]]
+      (if (.isDirectory d)
+        (testing (str "hive-mcp-cli internal/skill/" sub)
+          (assert-clean (.getPath d)))
+        (println "skills spec: hive-mcp-cli has no internal/skill/" sub "on this checkout; skipped")))
+    (println "skills spec: hive-mcp-cli not found ($HIVE_MCP_CLI_DIR, or beside this checkout); its skills were not checked")))
 
 (deftest every-description-says-when-to-use-it
   (doseq [d (spec/skill-dirs skills-root)

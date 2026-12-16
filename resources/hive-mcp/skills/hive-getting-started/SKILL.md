@@ -29,7 +29,7 @@ project command="workflow catchup" directory="<your project dir>"
 
 It answers what happened recently, which cards are open, and the rules
 (axioms, conventions) that apply to this project. Read it before you act.
-At the end of a session, `workflow wrap` saves what you did.
+At the end of a session, `project command="workflow wrap"` saves what you did.
 
 ### 2. `memory search` before guessing, `memory add` what you learn
 
@@ -60,12 +60,12 @@ reports the result.
 
 ## A first session, end to end
 
-1. `workflow catchup`.
+1. `project command="workflow catchup"`.
 2. Pick or create a card; `kanban get` it and move it to `inprogress`.
 3. `memory search` the topic; read what is already known.
 4. Do the work.
 5. `memory add` what you learned; move the card to `inreview`.
-6. `workflow wrap`.
+6. `project command="workflow wrap"`.
 
 ## When a call is refused
 
@@ -78,7 +78,7 @@ Do not reach for another tool to get around it.
 | You want to | Read skill |
 |---|---|
 | Know which tool answers which question | `tools-tour` |
-| Set up or check this machine (`config doctor`) | `hive` |
+| Set up or check this machine | `tools-tour` (Bootstrap), then run `project command="config doctor"`; for more, `memory command="search" query="config doctor setup"` |
 | Work with cards and memory in depth | `kanban-and-memory` |
 | Read or edit Clojure code | `carto-editing` |
 | Run code or tests in a REPL | `repl-and-ports` |
