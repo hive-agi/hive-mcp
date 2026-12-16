@@ -339,9 +339,44 @@
   (when (and provider (contains? (headless-registry/registered-headless) mode))
     (spawn-route/preflight (some-> provider str))))
 
+(defn backend-provider-refusal
+  "A refusal map when the resolved MODE is a headless backend that declares
+   the providers it serves and PROVIDER is not one of them, else nil. A
+   terminal mode (claude, vterm) runs its own CLI and is not judged."
+  [mode provider]
+  (when (and provider (contains? (headless-registry/registered-headless) mode))
+    (headless-registry/provider-refusal mode (keyword (clojure.core/name provider)))))
+
+(m/=> backend-provider-refusal [:=> [:cat :any :any] [:maybe :map]])
+
+(defn credential-message
+  "One sentence for a credential refusal ERR of PROVIDER: the router's own
+   message (hive-agent says 'provider X has no key (secret :x-api-key); set it
+   or pick another model'), then its fix when the message does not carry it."
+  [provider err]
+  (let [msg (or (:message err) (str "provider " (clojure.core/name provider) " cannot serve this spawn"))
+        fix (:fix err)]
+    (if (and fix (not (str/includes? msg fix))) (str msg ". Fix: " fix) msg)))
+
+(m/=> credential-message [:=> [:cat :any :map] :string])
+
 (def ^:dynamic *editor-reachable?*
   "0-arg port: true when an Emacs daemon answers. Read per spawn."
   (fn [] (boolean (emacs-client/emacs-running?))))
+
+(defn vessel-need
+  "What MODE needs from an editor vessel, or nil when it needs none: the
+   vessel kind and the headless alternative that needs no editor. hive infra
+   works regardless of the editor; claude/vterm are vessel modes."
+  [mode]
+  (when (spawn-registry/requires-emacs? mode)
+    {:needs "emacs-daemon"
+     :mode (clojure.core/name mode)
+     :alternative "headless"
+     :note (str "spawn_mode " (clojure.core/name mode) " runs in an Emacs buffer and needs a "
+                "running Emacs daemon; spawn_mode=\"headless\" needs no editor")}))
+
+(m/=> vessel-need [:=> [:cat :any] [:maybe :map]])
 
 (defn editor-preflight-refusal
   "Message refusing MODE when it needs Emacs and REACHABLE? answers false, else nil.
@@ -766,18 +801,55 @@
   [verbose]
   (if (string? verbose) (= "true" verbose) (boolean verbose)))
 
-(defn- choose-spawn-mode!
-  "Resolve and validate the requested spawn mode, retaining chain logging."
+(defn accepted-modes
+  "Every spawn_mode a request may name: the MCP modes plus every backend name
+   a spawn reports (each registered headless backend), so a backend read off
+   a spawn answer can be passed back (feedback 2026-12-15 item 8)."
+  []
+  (vec (sort (into (set (spawn-registry/mcp-enum))
+                   (map clojure.core/name)
+                   (headless-registry/registered-headless)))))
+
+(m/=> accepted-modes [:=> [:cat] [:vector :string]])
+
+(defn accepted-mode?
+  "True when MODE (keyword) is a spawn mode or a registered backend name."
+  [mode]
+  (or (spawn-registry/valid-mode? mode)
+      (contains? (headless-registry/registered-headless) mode)))
+
+(m/=> accepted-mode? [:=> [:cat :keyword] :boolean])
+
+(defn- choose-spawn-mode
+  "Resolve and validate the requested spawn mode, retaining chain logging.
+   Answers the resolve-spawn-mode map {:mode :resolved-by :skipped}."
   [requested]
   (let [chosen-mode (resolve-spawn-mode requested *editor-reachable?*)
         effective-spawn-mode (:mode chosen-mode)]
     (when (seq (:skipped chosen-mode))
       (log/info "Spawn mode chosen through the :spawn chain"
                 (select-keys chosen-mode [:mode :resolved-by :skipped])))
-    (when-not (spawn-registry/valid-mode? effective-spawn-mode)
-      (throw (ex-info (str "spawn_mode must be one of: " (pr-str spawn-registry/mcp-modes))
+    (when-not (accepted-mode? effective-spawn-mode)
+      (throw (ex-info (str "spawn_mode must be one of: " (pr-str (accepted-modes)))
                       {:spawn-mode requested})))
-    effective-spawn-mode))
+    chosen-mode))
+
+(defn provider-backend
+  "The concrete headless backend MODE runs on for a spawn whose route names
+   PROVIDER, and the rule that decided it: {:backend kw :rule str}. Only an
+   ABSTRACT :headless mode is resolved here, by the providers each backend
+   declares (headless-registry/backend-for-provider); any other mode is
+   returned as named. Throws a :spawn/refusal when no registered backend
+   declares the provider."
+  [mode provider]
+  (if (and (= :headless mode) provider)
+    (let [{:keys [backend rule]} (headless-registry/backend-for-provider (keyword provider))]
+      (when-not backend
+        (throw (ex-info rule {:spawn/refusal {:error :spawn/provider-not-served
+                                              :provider provider
+                                              :message (str rule "; pick another model")}})))
+      {:backend backend :rule rule})
+    {:backend mode :rule nil}))
 
 (defn- ling-runtime-options
   [opts {:keys [params loop-params token-budget]}]
@@ -828,7 +900,9 @@
   [{:keys [params agent-id loop-params] :as context}]
   (let [{:keys [presets spawn_mode agents]} params
         presets-vec (normalize-preset-names presets)
-        mode (choose-spawn-mode! spawn_mode)
+        chosen (choose-spawn-mode spawn_mode)
+        {mode :backend backend-rule :rule} (provider-backend (:mode chosen)
+                                                             (:seed-provider context))
         normalized-agents (normalize-agent-definitions agents)
         construction {:mode mode :presets presets-vec :agents normalized-agents}
         ling-agent (ling/->ling agent-id (ling-construction-options context construction))
@@ -840,7 +914,10 @@
         task-id (resume-task-id (:resume loop-params) (:brief context) agent-id
                                 (System/currentTimeMillis))]
     (cond-> (assoc context :ling-agent ling-agent :mode (:spawn-mode ling-agent)
-                   :presets-vec presets-vec)
+                   :presets-vec presets-vec
+                   :requested-mode (some-> spawn_mode clojure.core/name)
+                   :mode-choice (assoc (select-keys chosen [:resolved-by :skipped])
+                                       :backend-rule backend-rule))
       run-id (assoc :run-id run-id)
       task-id (assoc :task-id task-id))))
 
@@ -881,9 +958,13 @@
   [{:keys [params ling-agent] :as context}]
   (let [routed-opts (spawn-impl/route-spawn-opts (seed-spawn-options context) ling-agent)
         routed-provider (:provider routed-opts)]
+    (when-let [err (backend-provider-refusal (:spawn-mode ling-agent) routed-provider)]
+      (throw (ex-info (:message err) {:spawn/refusal err})))
     (when-let [err (provider-preflight-refusal (:spawn-mode ling-agent) routed-provider)]
-      (throw (ex-info (str "Provider " (clojure.core/name routed-provider)
-                           " cannot serve this spawn: " (:fix err)) err)))
+      ;; an MCP error (isError), as before; the message is the router's own
+      ;; sentence ('provider X has no key (secret :x-api-key); ...') plus its fix
+      (throw (ex-info (credential-message routed-provider err)
+                      (assoc err :provider (clojure.core/name routed-provider)))))
     (when-let [refusal (kanban-claim-refusal params)]
       (throw (ex-info refusal {:kanban/claim-refused (:kanban_task_id params)})))
     (assoc context :routed-opts routed-opts :choice (:router/choice routed-opts)
@@ -895,6 +976,101 @@
     :ling (let [prepared (prepare-ling! context)]
             (ensure-ling-preflight! prepared)
             (route-spawn! prepared))))
+
+(defn admission-verdict
+  "The model-matrix admission verdict for a planned spawn, through the
+   :agent/spawn-admission extension slot: (fn [{:provider :model :tier :effort
+   :backend}]) -> nil (admitted) or a refusal map {:error :message ...}.
+   SEAM: the admission check itself is owned by card 20261215161830-1fb55723
+   (guard-route-pin); it contributes the fn under this key. With none
+   contributed the verdict is {:admitted? true :checked? false}, never a
+   silent pass reported as checked."
+  [plan]
+  (if-let [admit (ext/get-extension :agent/spawn-admission)]
+    (let [refusal (try (admit plan)
+                       (catch Exception e {:error :spawn/admission-failed
+                                           :message (ex-message e)}))]
+      (if refusal
+        {:admitted? false :checked? true :refusal refusal}
+        {:admitted? true :checked? true}))
+    {:admitted? true :checked? false
+     :note "no :agent/spawn-admission check is contributed (card 20261215161830-1fb55723)"}))
+
+(m/=> admission-verdict [:=> [:cat :map] :map])
+
+(defn- model-rule
+  "Which rule decided the model of a planned spawn."
+  [{:keys [params tier-route worker-tier]}]
+  (cond
+    tier-route (str "tier " (clojure.core/name worker-tier) " route chain (config tier-route) chose "
+                    (:route tier-route))
+    (not (str/blank? (str (:model params)))) "the request's model, resolved by the spawn-route slot"
+    :else (str "no model named: the spawn-route slot's default request "
+               "(config.edn [:agent-defaults :ling], else the backend's default vendor)")))
+
+(defn- provider-rule
+  [{:keys [params choice]}]
+  (cond
+    choice (str "router pool " (:pool choice) " (" (some-> (:strategy choice) clojure.core/name) ")")
+    (:provider params) "the request's provider, resolved by the spawn-route slot"
+    :else "the vendor the model names, resolved by the spawn-route slot"))
+
+(defn- preflight-verdicts
+  "Every preflight a real spawn of the prepared CONTEXT would run, as data,
+   without throwing and without side effects (no card claim, no process)."
+  [{:keys [mode loop-params routed-provider]}]
+  (let [caps (headless-registry/headless-capabilities mode)
+        msgs (keep identity
+                   [(chat-point-refusal mode loop-params caps)
+                    (effort-refusal mode loop-params caps)
+                    (editor-preflight-refusal mode *editor-reachable?*)])
+        backend-err (backend-provider-refusal mode routed-provider)
+        cred-err (provider-preflight-refusal mode routed-provider)
+        refusals (cond-> (mapv (fn [m] {:message m}) msgs)
+                   backend-err (conj backend-err)
+                   cred-err (conj (assoc cred-err :message (credential-message routed-provider cred-err))))]
+    {:ok? (empty? refusals) :refusals refusals}))
+
+(defn- dry-run-plan
+  "The answer of a dry_run spawn: what a real spawn would run and why, plus
+   the preflight and admission verdicts. Nothing is spawned or claimed."
+  [{:keys [ling-agent] :as context}]
+  (let [routed-opts (spawn-impl/route-spawn-opts (seed-spawn-options context) ling-agent)
+        ctx (assoc context :routed-opts routed-opts :choice (:router/choice routed-opts)
+                   :routed-model (:model routed-opts) :routed-provider (:provider routed-opts))
+        {:keys [mode routed-provider routed-model effort worker-tier requested-mode mode-choice]} ctx
+        preflight (preflight-verdicts ctx)
+        admission (admission-verdict {:provider (some-> routed-provider clojure.core/name)
+                                      :model routed-model :tier worker-tier
+                                      :effort effort :backend mode})]
+    (mcp-json
+     (cond-> {:dry_run true :spawned false
+              :would-spawn (and (:ok? preflight) (:admitted? admission))
+              :requested-mode (or requested-mode "default")
+              :backend mode
+              :provider routed-provider :model routed-model
+              :effort (or effort "backend default")
+              :tier worker-tier
+              :because {:backend (or (:backend-rule mode-choice)
+                                     (case (:resolved-by mode-choice)
+                                       :explicit "the request's spawn_mode"
+                                       :primary "config.edn [:transports :spawn :chain], first mode"
+                                       :fallback "config.edn [:transports :spawn :chain], first mode that can serve"
+                                       "config.edn [:ling :default-spawn-mode]"))
+                        :provider (provider-rule ctx)
+                        :model (model-rule ctx)
+                        :effort (if effort "the request's effort" "none requested: the backend's default")}
+              :preflight preflight
+              :admission admission}
+       (seq (:skipped mode-choice)) (assoc :mode-skipped (:skipped mode-choice))
+       (vessel-need mode) (assoc :vessel (vessel-need mode))))))
+
+(defn dry-run?
+  "True when spawn PARAMS ask for a plan only."
+  [params]
+  (contains? #{true "true"} (or (:dry_run params) (get params :dry-run))))
+
+(m/=> dry-run? [:=> [:cat [:maybe :map]] :boolean])
 
 (defn- spawn-at-boundary!
   [{:keys [ling-agent routed-opts] :as context}]
@@ -914,15 +1090,23 @@
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
            seed-model seed-provider token-budget brief params presets-vec project-id
-           child-grant run-id task-id brief-source tier-route effort]}]
+           child-grant run-id task-id brief-source tier-route effort
+           requested-mode mode-choice]}]
   (mcp-json
    (cond-> {:success true :agent-id slave-id :type :ling :parent parent
-            :spawn-mode mode :provider routed-provider :model routed-model
+            :spawn-mode mode
+            :requested-mode (or requested-mode "default")
+            :backend mode
+            :mode-resolved-by (:resolved-by mode-choice)
+            :provider routed-provider :model routed-model
             :tier worker-tier :routed? (some? choice) :requested-model seed-model
             :requested-provider seed-provider :token-budget token-budget
             :task-attached (some? brief) :cwd (:cwd params) :presets presets-vec
             :project-id project-id}
      choice (assoc :router-choice (select-keys choice [:pool :strategy :work-class]))
+     (seq (:skipped mode-choice)) (assoc :mode-skipped (:skipped mode-choice))
+     (:backend-rule mode-choice) (assoc :backend-rule (:backend-rule mode-choice))
+     (spawn-registry/requires-emacs? mode) (assoc :vessel (vessel-need mode))
      effort (assoc :effort effort)
      child-grant (assoc :grant child-grant)
      run-id (assoc :run-id run-id)
@@ -937,8 +1121,10 @@
   [params]
   (let [agent-type (keyword (:type params))]
     (try
-      (-> params spawn-request-context prepare-spawn! spawn-at-boundary!
-          (doto log-spawned-ling!) spawn-response)
+      (if (dry-run? params)
+        (-> params spawn-request-context prepare-ling! dry-run-plan)
+        (-> params spawn-request-context prepare-spawn! spawn-at-boundary!
+            (doto log-spawned-ling!) spawn-response))
       (catch Exception e
         (if-let [refusal (:spawn/refusal (ex-data e))]
           (do (log/warn "Spawn refused" (dissoc refusal :message))
