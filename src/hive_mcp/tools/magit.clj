@@ -331,15 +331,122 @@
                          :magit/pull-failed))
    :magit/fetch (fn [m timeout-ms] (cli-fetch m timeout-ms))})
 
+(declare guard-op)
+
 (defn- cli-op
   "Plain-git twin of every closed :magit/* op: the backend for the remote ops,
    and the failover for the others when the editor vessel cannot run them (no
    Emacs, as for a coordinator in tmux, or an Emacs whose bridge did not load).
-   nil for an op it does not know."
+   nil for an op it does not know.
+
+   The write verbs (`stage`, `commit`, `push`) go through hive-git's guard path
+   when hive-git is on the classpath and no fake repository is bound — see
+   `guard-op` — so hive-mcp and `git local` refuse for the same reasons."
   ([op] (cli-op op nil))
   ([{:keys [op] :as m} timeout-ms]
-   (when-let [run (get cli-op-table op)]
-     (run m timeout-ms))))
+   (or (guard-op m timeout-ms)
+       (when-let [run (get cli-op-table op)]
+         (run m timeout-ms)))))
+
+(def ^:private guard-verbs
+  "Write verbs that hive-git's guard path runs: `hive-git.commit-verbs` behind
+   one set of guards in `hive-git.commit`."
+  #{:magit/stage :magit/commit :magit/push})
+
+(defn- hive-git-guards
+  "The hive-git guard verbs when the addon is on the classpath, else nil.
+   Resolved softly: hive-mcp does not depend on hive-git, so the host still
+   starts and the verbs still work on the plain-git twins below when the addon
+   is absent."
+  []
+  (let [stage  (swallow/attempt-ex (requiring-resolve 'hive-git.commit-verbs/stage))
+        commit (swallow/attempt-ex (requiring-resolve 'hive-git.commit-verbs/commit!))
+        push   (swallow/attempt-ex (requiring-resolve 'hive-git.commit-verbs/push!))]
+    (when (and stage commit push)
+      {:stage @stage :commit @commit :push @push})))
+
+(def ^:private guard-categories
+  "hive-git's refusal category -> the :magit/* category hive-mcp has always
+   answered, so a caller sees the same name whichever backend refused it."
+  {:git/path-not-found       :magit/path-not-found
+   :git/path-outside-repo    :magit/path-outside-repo
+   :git/staged-outside-files :magit/unrelated-staged
+   :git/stage-scope          :magit/scope-violation
+   :git/nothing-staged       :magit/nothing-staged
+   :git/no-files             :magit/no-files
+   :git/ai-attribution       :magit/commit-failed
+   :git/no-message           :magit/commit-failed
+   :git/stage-failed         :magit/stage-failed
+   :git/commit-failed        :magit/commit-failed
+   :git/push-failed          :magit/push-failed
+   :git/push-rejected        :magit/push-failed
+   :git/detached-head        :magit/push-failed})
+
+(defn- guard-failure
+  "A hive-git Result's failure as the Result shape the magit handlers return:
+   the category renamed through `guard-categories` (an unmapped one keeps its
+   own name behind a :magit/ prefix, so it is still a typed error) and the
+   message kept verbatim. The reassuring sentence a caller may remember from
+   the CLI twin ('the index was put back') is hive-git's own wording."
+  [r]
+  (let [cat (get guard-categories (:error r)
+                 (keyword "magit" (name (or (:error r) :dispatch-failed))))]
+    (result/err cat {:message (str cat " - " (or (:message r) (pr-str (dissoc r :error/kind))))})))
+
+(defn- guard-op
+  "Run a guarded write op through hive-git's guard path
+   (`hive-git.commit-verbs`), or nil when that path does not apply: an op that
+   is not a guarded write, no hive-git on the classpath, or a test that bound a
+   fake repository (`*repo-port*`), whose git is not the CLI hive-git reads.
+
+   The guard path is what `git local stage|commit|push` uses too, so the two
+   surfaces refuse for exactly the same reasons (literal paths, staged scope,
+   :local/root, AI attribution, index restored on refusal).
+
+   `backend` is pinned to git-cli: the editor is a separate provider in the
+   :git-editor chain and is asked only when it answers (`editor-available?`);
+   hive-git's own :auto probe would spawn emacsclient to find that out."
+  [{:keys [op] :as m} timeout-ms]
+  (when (and (contains? guard-verbs op) (nil? *repo-port*))
+    (when-let [{:keys [stage commit push]} (hive-git-guards)]
+      (let [base (cond-> {:directory (:directory m) :timeout_ms timeout-ms :backend "git-cli"})]
+        (case op
+          :magit/stage
+          (if-let [r (swallow/attempt-ex (stage (assoc base :files (:files m))))]
+            (if (find r :ok)
+              (let [staged (:staged (:ok r))]
+                (result/ok (if (sequential? staged)
+                             (str "Staged " (count staged) " path(s): " (str/join " " staged))
+                             "")))
+              (guard-failure r)))
+
+          :magit/commit
+          (if-let [r (swallow/attempt-ex (commit (cond-> base
+                                                   (some? (:message m)) (assoc :message (:message m))
+                                                   (:all m) (assoc :all true))))]
+            (if (find r :ok)
+              (result/ok (str "Committed " (:sha (:ok r))))
+              (guard-failure r)))
+
+          :magit/push
+          (let [branch (git-out (:directory m) ["symbolic-ref" "--quiet" "--short" "HEAD"])
+                before (when branch (git-out (:directory m) ["rev-parse" "--abbrev-ref" "@{upstream}"]))
+                r (swallow/attempt-ex
+                    (push (cond-> base
+                            (some? (:remote m)) (assoc :remote (:remote m))
+                            (:set-upstream m) (assoc :set_upstream true))))
+                target (when (find r :ok)
+                         (str (:remote (:ok r)) "/" (:pushed (:ok r))))]
+            (if (and r (find r :ok))
+              (result/ok
+               (str/join "\n"
+                         (cond-> [(str "Pushed " (or (:pushed (:ok r)) branch) " to " target ".")]
+                           (and before (not= before target) (:set-upstream m))
+                           (conj (str "Upstream moved from " before " to " target "."))
+                           (and before (not= before target) (not (:set-upstream m)))
+                           (conj (str "Upstream left at " before "; set_upstream=true points it at "
+                                      target ".")))))
+              (guard-failure (or r {:error :git/push-failed :message "git push did not run"})))))))))
 
 (def ^:private cli-backed-ops
   "Every op `cli-op` can run."
@@ -397,6 +504,120 @@
   (str/trim (str/replace (str error) #"\s*Plain CLI git works meanwhile\.?" "")))
 
 (m/=> scrub [:=> [:cat :any] :string])
+
+;;; =============================================================================
+;;; An Emacs is a vessel, never a requirement (plan 20261116115559-0a44db02)
+;;; =============================================================================
+;;
+;; Every core git verb runs through the :git-editor chain, whose head is the
+;; :hive-git provider on plain git. The editor (:emacs) is an ENHANCEMENT: it is
+;; asked only while an Emacs daemon answers, and one that does not answer is
+;; never waited on — the check is a socket stat, not an emacsclient call.
+
+(def ^:dynamic *emacs-daemon-up?*
+  "Is an Emacs daemon listening right now? (fn [] boolean). A stat of the
+   daemon socket emacsclient would connect to, never an emacsclient call, so a
+   missing Emacs costs nothing. Tests bind it."
+  nil)
+
+(defn- emacs-socket-path
+  "The path emacsclient would connect to: $XDG_RUNTIME_DIR/emacs/<name>, else
+   ${TMPDIR:-/tmp}/emacs<uid>/<name>, where NAME is $EMACS_SOCKET_NAME or
+   \"server\". nil when it cannot be derived."
+  []
+  (let [name (or (some-> (System/getenv "EMACS_SOCKET_NAME") not-empty) "server")
+        xdg  (some-> (System/getenv "XDG_RUNTIME_DIR") not-empty)
+        dir  (cond
+               xdg (str xdg "/emacs")
+               :else (when-let [uid (swallow/attempt-ex
+                                     (str (java.nio.file.Files/getAttribute
+                                           (java.nio.file.Paths/get "/proc/self" (make-array String 0))
+                                           "unix:uid"
+                                           (make-array java.nio.file.LinkOption 0))))]
+                       (str (or (some-> (System/getenv "TMPDIR") not-empty) "/tmp")
+                            "/emacs" uid)))]
+    (when dir (str dir "/" name))))
+
+(defn- emacs-daemon-present?
+  "True when the Emacs daemon socket exists on this host. Pure stat: no
+   emacsclient is spawned, so an absent or dead Emacs cannot be waited on."
+  []
+  (boolean
+   (if *emacs-daemon-up?*
+     (*emacs-daemon-up?*)
+     (when-let [p (emacs-socket-path)]
+       (.exists (java.io.File. ^String p))))))
+
+(defn- hive-emacs-bridge?
+  "True when the registered :vessel :dispatch IS hive-emacs's bridge — the one
+   that spawns emacsclient. A test stub, or any other vessel, answers in
+   process and is never gated on a daemon socket."
+  []
+  (when-let [real (swallow/attempt-ex (requiring-resolve 'hive-emacs.vessel.dispatch/dispatch))]
+    (identical? (svc/capability :vessel :dispatch) @real)))
+
+(defn- editor-available?
+  "True when the editor vessel may be asked: a vessel is registered, and a
+   daemon is there. `*emacs-daemon-up?*`, when bound, decides for every vessel
+   (tests bind it true for an editor that answers and false for an Emacs that
+   is not there); otherwise hive-emacs's emacsclient bridge is gated on its
+   daemon socket and any other vessel answers in process."
+  []
+  (and (svc/available? :vessel :dispatch)
+       (if *emacs-daemon-up?*
+         (boolean (*emacs-daemon-up?*))
+         (if (hive-emacs-bridge?)
+           (emacs-daemon-present?)
+           true))))
+
+;;; =============================================================================
+;;; The closed :magit/* op vocabulary (addressing vs availability, law 7)
+;;; =============================================================================
+
+(def ^:private NonBlank
+  "A string with something in it."
+  [:and :string [:fn (complement str/blank?)]])
+
+(def ^:private op-vocabulary
+  "The closed :magit/* ops, in declaration order."
+  [:magit/status :magit/branches :magit/log :magit/diff :magit/stage :magit/stage-verify
+   :magit/commit :magit/push :magit/pull :magit/fetch :magit/feature-branches])
+
+(def ^:private MagitOp
+  "The shape of every closed :magit/* op — the fields its plain-git twin and
+   the hive-emacs translator both accept. An op outside this vocabulary, or one
+   whose fields the contract refuses, is malformed IN ITSELF: an addressing
+   error, which never falls back and never demotes an adapter (law 7)."
+  [:multi {:dispatch :op}
+   [:magit/status [:map [:op [:= :magit/status]] [:directory NonBlank]]]
+   [:magit/branches [:map [:op [:= :magit/branches]] [:directory NonBlank]]]
+   [:magit/pull [:map [:op [:= :magit/pull]] [:directory NonBlank]]]
+   [:magit/feature-branches [:map [:op [:= :magit/feature-branches]] [:directory NonBlank]]]
+   [:magit/log [:map [:op [:= :magit/log]] [:directory NonBlank]
+                     [:count [:int {:min 1 :max 10000}]]]]
+   [:magit/diff [:map [:op [:= :magit/diff]] [:directory NonBlank]
+                      [:target [:enum "staged" "unstaged" "all"]]]]
+   [:magit/stage [:map [:op [:= :magit/stage]] [:directory NonBlank]
+                       [:files [:or [:= :all] [:vector {:min 1} NonBlank]]]]]
+   [:magit/stage-verify [:map [:op [:= :magit/stage-verify]] [:directory NonBlank]
+                              [:paths [:vector {:min 1} NonBlank]]]]
+   [:magit/commit [:map [:op [:= :magit/commit]] [:directory NonBlank]
+                        [:message NonBlank] [:all :boolean]]]
+   [:magit/push [:map [:op [:= :magit/push]] [:directory NonBlank]
+                      [:set-upstream :boolean]
+                      [:remote {:optional true} [:maybe NonBlank]]]]
+   [:magit/fetch [:map [:op [:= :magit/fetch]] [:directory NonBlank]
+                       [:remote {:optional true} [:maybe NonBlank]]]]])
+
+(defn- op-shape-error
+  "nil when OP is a well-formed closed :magit/* op; else one sentence naming
+   what is malformed about it. Both providers gate on this before they run
+   anything, so a malformed op never reaches git or an editor."
+  [op]
+  (when-not (and (map? op) (m/validate MagitOp op))
+    (str "malformed :magit/* op " (pr-str (when (map? op) (:op op)))
+         ": expected one of " (str/join " " (map str op-vocabulary))
+         " with the fields its contract requires")))
 
 (defn- invoke-vessel
   "[envelope elapsed-ms] of one editor dispatch of OP."
@@ -548,7 +769,11 @@
    editor capability envelope {:success :result :error :timed-out}, the shape
    hive-emacs answers, plus :category (the Result's error category) on a
    failure. This is what makes the :hive-git provider interchangeable with the
-   :vessel one."
+   :vessel one.
+
+   An op with no plain-git twin is :magit/unsupported — valid in itself, only
+   unavailable HERE (law 7): :inapplicable for this op, so the chain moves on
+   to the editor and the plain-git adapter stays healthy."
   [r]
   (cond
     (nil? r)
@@ -569,23 +794,45 @@
   "The :dispatch capability of the :hive-git provider: one closed :magit/* op
    run on plain git in :directory, no editor. Same contract as the :vessel
    provider: (dispatch op timeout-ms) => {:success :result :error :timed-out}.
-   Throws only when git cannot be started at all."
+   Throws only when git cannot be started at all.
+
+   A malformed op is refused before git is asked, as :magit/invalid-op."
   [op timeout-ms]
-  (cli-envelope (cli-op op timeout-ms)))
+  (if-let [bad (op-shape-error op)]
+    {:success false :timed-out false :category :magit/invalid-op :error bad}
+    (cli-envelope (cli-op op timeout-ms))))
 
 (defn- envelope->result
   "A provider envelope {:success :result :error :timed-out :category} as the
-   Result the :git-editor chain judges. A capability that is not registered is
-   an availability failure, so the chain moves on. Any other failure means the
-   provider RAN the op and it failed: that is the op's own error, never a
-   health verdict, so it is marked :addressing (no retry, no fallback, adapter
-   not degraded) and a commit is never run twice."
+   Result the :git-editor chain judges.
+
+   Three outcomes, and the chain tells them apart by :error/kind:
+
+   - :magit/invalid-op — the op is malformed IN ITSELF (not in the closed
+     vocabulary, or missing/ill-typed fields). That is an :addressing error:
+     no retry, no fallback, adapter not degraded (law 7). Every provider would
+     refuse the same op, so asking another one cannot help.
+   - :magit/unsupported — the op is valid but THIS provider has no twin for
+     it (plain git for an editor-only op). :inapplicable: the chain moves on to
+     the next adapter and this one's health is untouched.
+   - any other failure — the provider RAN the op and it failed: the op's own
+     error, :addressing, so a commit is never run twice.
+
+   An unregistered capability is an :unavailable availability failure."
   [{:keys [success result error category] :as envelope}]
   (cond
     success
     (result/ok result)
 
-    (or (= :editor/capability-unavailable error) (= :magit/unsupported category))
+    (= :magit/invalid-op category)
+    (result/err :magit/invalid-op
+                {:error/kind :addressing :message (str error)})
+
+    (= :magit/unsupported category)
+    (result/err :magit/unsupported
+                {:error/kind :inapplicable :message (str error)})
+
+    (= :editor/capability-unavailable error)
     (result/err :transport/unavailable
                 {:error/kind :unavailable :message (str "capability unavailable: " (pr-str envelope))})
 
@@ -608,14 +855,36 @@
                   {:error/kind :unavailable :message (str "git --version failed: " (str/trim out))}))))
 
 (defn- emacs-adapter-call
-  "Chain call fn of the :emacs adapter. Its failures are the op's own (the
-   editor path already fails over to plain git inside), so they are marked
-   :addressing and never retried."
+  "Chain call fn of the :emacs adapter: the editor vessel, an optional
+   enhancement over the plain-git head of the chain.
+
+   - A malformed op is refused as :magit/invalid-op BEFORE anything runs, and
+     is :addressing (law 7): no fallback, no retry, no degradation — the same
+     answer the :hive-git provider gives, so the two providers agree.
+   - With no Emacs daemon listening the adapter does not spawn emacsclient at
+     all (see `editor-available?`): it answers :unavailable at once. Nothing
+     waits on an Emacs that is not there.
+   - Any other failure is the op's own (the editor path already fails over to
+     plain git inside), so it is marked :addressing and never retried."
   [{:keys [op timeout-ms]}]
-  (let [r (emacs-dispatch->result op timeout-ms)]
-    (if (find r :ok)
-      r
-      (assoc r :error/kind :addressing))))
+  (cond
+    (op-shape-error op)
+    (result/err :magit/invalid-op
+                {:error/kind :addressing :message (op-shape-error op)})
+
+    (not (editor-available?))
+    (result/err :transport/unavailable
+                {:error/kind :unavailable
+                 :message (str "no Emacs daemon is listening ("
+                               (or (emacs-socket-path) "no socket path")
+                               "); the editor vessel is an optional enhancement and the git "
+                               "verbs run on plain git without it")})
+
+    :else
+    (let [r (emacs-dispatch->result op timeout-ms)]
+      (if (find r :ok)
+        r
+        (assoc r :error/kind :addressing)))))
 
 (defn- skipped-note
   "One line naming the adapters the :git-editor chain skipped and why."
@@ -654,8 +923,21 @@
 (defmethod reg/open-adapter [:git-editor :hive-git] [_ _]
   {:call #'hive-git-adapter-call :probe #'hive-git-probe})
 
+(defn- emacs-probe
+  "Liveness probe of the :emacs adapter: does an Emacs daemon answer right now?
+   The same socket stat `editor-available?` uses — never an emacsclient call —
+   so a daemon that starts later is picked up at the probe interval and an
+   absent one costs nothing."
+  []
+  (if (editor-available?)
+    (result/ok "Emacs daemon socket present")
+    (result/err :transport/unavailable
+                {:error/kind :unavailable
+                 :message (str "no Emacs daemon is listening ("
+                               (or (emacs-socket-path) "no socket path") ")")})))
+
 (defmethod reg/open-adapter [:git-editor :emacs] [_ _]
-  {:call #'emacs-adapter-call})
+  {:call #'emacs-adapter-call :probe #'emacs-probe})
 
 (svc/register-services! :hive-git {:dispatch #'hive-git-dispatch})
 

@@ -38,7 +38,7 @@
 (def tool-def
   {:name "magit"
    :consolidated true
-   :description "Git operations via Magit: status (repo state), stage (add files), commit (create commit), push (to remote), branches (list all), log (recent commits), diff (view changes), pull/fetch (from remote), feature-branches (list feature/fix branches; to ship one use `git ship land|status|reconcile`). Use command='help' to list all."
+   :description "Git operations: status (repo state), stage (add files), commit (create commit), push (to remote), branches (list all), log (recent commits), diff (view changes), pull/fetch (from remote), feature-branches (list feature/fix branches; to ship one use `git ship land|status|reconcile`). Every verb works without an editor: git runs on the plain-git CLI backend and never waits on Emacs. When an Emacs daemon answers, Magit is an optional enhancement; `git local stage|commit|push` share the same guard path (literal paths, staged-set scope, :local/root, AI attribution, index restored on refusal). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties (merge
                               {"command" {:type "string"

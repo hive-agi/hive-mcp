@@ -73,7 +73,10 @@
   (let [dir (temp-repo)
         r (magit/handle-magit-commit {:directory dir :message "nothing"})]
     (is (true? (:isError r)))
-    (is (str/includes? (:text r) ":magit/commit-failed"))
+    ;; An empty index is refused before git starts: the guard path's own typed
+    ;; refusal, not a bare git failure. Both are the OP's error, never a health
+    ;; verdict on the provider.
+    (is (re-find #":magit/(nothing-staged|commit-failed)" (:text r)) (:text r))
     (is (not= :degraded (get-in (reg/status) [:ports :git-editor :adapters :hive-git :status])))
     (is (nil? (get-in (reg/status) [:ports :git-editor :adapters :emacs :last-ok-at]))
         "the editor was never asked to rerun it")))
@@ -99,13 +102,48 @@
       (is (= via-hive-git via-emacs))
       (is (= :emacs (active))))))
 
-(deftest an-op-plain-git-cannot-run-falls-back-to-the-editor
-  (svc/register-services! :vessel {:dispatch (fn [_ _] {:success true :timed-out false :result "from-editor"})})
-  (let [r (reg/call! :git-editor {:op {:op :magit/eval :directory "/x"} :timeout-ms nil})]
-    (is (= :emacs (get-in r [:ok :via])))
-    (is (= :fallback (get-in r [:ok :resolved-by])))
-    (is (= [:hive-git] (mapv :adapter (get-in r [:ok :skipped]))))
-    (is (= "from-editor" (get-in r [:ok :value])))))
+(deftest an-invalid-op-is-an-addressing-error-and-never-falls-back
+  (testing "law 7 (TC-F2): an op that is malformed IN ITSELF is refused by EVERY
+            provider the same way: :addressing, no fallback, no retry, and the
+            plain-git adapter is not degraded for refusing it"
+    (let [asked (atom 0)
+          _ (svc/register-services!
+             :vessel {:dispatch (fn [_ _]
+                                  (swap! asked inc)
+                                  {:success true :timed-out false :result "from-editor"})})
+          r (reg/call! :git-editor {:op {:op :magit/eval :directory "/x"} :timeout-ms nil})]
+      (is (= :magit/invalid-op (:error r)) (pr-str r))
+      (is (= :addressing (:error/kind r)))
+      (is (nil? (get r :ok)) "nothing was served")
+      (is (zero? @asked) "the editor was never asked to run a malformed op")
+      (is (= [] (mapv :adapter (:skipped r)))
+          "nothing was skipped: the walk stopped at the head, as an addressing error does")
+      (is (not= :degraded (get-in (reg/status) [:ports :git-editor :adapters :hive-git :status])))
+      (is (nil? (get-in (reg/status) [:ports :git-editor :adapters :emacs :last-attempt-at]))))))
+
+(deftest an-op-with-no-twin-is-inapplicable-for-that-op-only
+  (testing "the two cases are split: an op that is VALID but has no plain-git
+            twin is :inapplicable (the chain moves on, adapter health untouched),
+            never :unavailable and never :addressing"
+    (let [envelope->result #'magit/envelope->result
+          r (envelope->result
+             {:success false :timed-out false :category :magit/unsupported
+              :error ":magit/unsupported - no plain-git twin for this op"})
+          invalid (envelope->result
+                   {:success false :timed-out false :category :magit/invalid-op
+                    :error "malformed"})]
+      (is (= :inapplicable (:error/kind r)) "valid op, no twin: inapplicable, not unavailable")
+      (is (= :magit/unsupported (:error r)))
+      (is (= :addressing (:error/kind invalid)) "malformed op: addressing")
+      (is (= :magit/invalid-op (:error invalid))))))
+
+(deftest both-providers-refuse-a-malformed-op-identically
+  (let [bad {:op :magit/eval :directory "/x"}
+        via-hive-git (svc/invoke :hive-git :dispatch bad nil)
+        via-vessel   (#'magit/emacs-adapter-call {:op bad :timeout-ms nil})]
+    (is (= :magit/invalid-op (:category via-hive-git)))
+    (is (= :magit/invalid-op (:error via-vessel)))
+    (is (= :addressing (:error/kind via-vessel)))))
 
 (deftest the-chain-is-registered-for-transport-status
   (let [view (get-in (reg/status) [:ports :git-editor])]
