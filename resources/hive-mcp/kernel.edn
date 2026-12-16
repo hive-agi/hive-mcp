@@ -64,6 +64,7 @@
   hive-mcp.tools.multi
   hive-mcp.tools.multi-async
   hive-mcp.tools.hive-project
+  hive-mcp.tools.project-local
   hive-mcp.tools.diagnostics
   hive-mcp.tools.clojure-discover
   hive-mcp.tools.consolidated.multi
