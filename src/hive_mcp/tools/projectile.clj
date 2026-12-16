@@ -1,12 +1,13 @@
 (ns hive-mcp.tools.projectile
-  "Projectile integration handlers for MCP.
+  "Project verb handlers for MCP: info, files, find, search, recent, list.
 
-   Provides project management capabilities through Emacs projectile,
-   including project info, file listing, search, and navigation.
-
-   Requires the hive-mcp-projectile addon to be loaded in Emacs."
+   With an editor vessel (Emacs + the hive-mcp-projectile addon) they are
+   answered by projectile. With no editor they are answered by
+   `hive-mcp.tools.project-local` (git, ripgrep/grep, the filesystem), so no
+   editor is required."
   (:require [hive-mcp.context.request :as ctx]
             [hive-mcp.tools.core :refer [mcp-error]]
+            [hive-mcp.tools.project-local :as local]
             [taoensso.timbre :as log]
             [hive-spi.editor.services :as svc]
             [clojure.string :as str]
@@ -24,9 +25,17 @@
 ;; =============================================================================
 
 (defn- dispatch-projectile
-  "Dispatch a closed projectile op; keep the MCP text/error envelope."
+  "Dispatch a closed projectile op; keep the MCP text/error envelope.
+   The editor vessel answers first (projectile, when Emacs runs); when no
+   editor ran it, `hive-mcp.tools.project-local` answers from git and the
+   filesystem, so the verb works with no editor at all."
   [op]
-  (let [{:keys [success result error]} (svc/invoke :vessel :dispatch op nil)]
+  (let [vessel (svc/invoke :vessel :dispatch op nil)
+        {:keys [success result error]}
+        (if (local/editor-absent? vessel)
+          (do (log/info "project op: no editor answered, using the local backend" {:op (:op op)})
+              (local/dispatch op))
+          vessel)]
     (if success
       {:type "text" :text result}
       (mcp-error (str "Error: " error)))))
