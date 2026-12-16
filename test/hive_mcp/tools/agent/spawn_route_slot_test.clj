@@ -200,3 +200,26 @@
       (let [docs ((requiring-resolve 'hive-mcp.tools.consolidated.agent/param-docs))]
         (is (= "MODEL DOCS" (:model docs)))
         (is (= "PROVIDER DOCS" (:provider docs)))))))
+
+(deftest the-advertised-agent-tool-docs-refresh-after-a-router-is-installed
+  (testing "an installed router's docs reach the ADVERTISED schema, not just param-docs"
+    (let [dh  (requiring-resolve 'hive-mcp.dispatch.handler/current)
+          doc (fn [td k] (get-in (dh td) [:inputSchema :properties k :description]))
+          agent-td (resolve 'hive-mcp.tools.consolidated.agent/tool-def)
+          swarm-td (resolve 'hive-mcp.tools.consolidated.swarm/tool-def)]
+      (with-router nil
+        (fn []
+          (is (not= "MODEL DOCS" (doc @agent-td "model"))
+              "before install the neutral sentence stands")))
+      (with-router (stub/make-router {} {:docs {:model "MODEL DOCS" :provider "PROVIDER DOCS"}})
+        (fn []
+          (is (= "MODEL DOCS" (doc @agent-td "model")))
+          (is (= "PROVIDER DOCS" (doc @agent-td "provider")))
+          (is (= "MODEL DOCS" (doc @swarm-td "model"))
+              "the swarm root folds the agent tool's live docs too")
+          (is (= "PROVIDER DOCS" (doc @swarm-td "provider")))))
+      (with-router nil
+        (fn []
+          (is (not= "MODEL DOCS" (doc @agent-td "model"))
+              "clearing the slot returns the neutral sentence")
+          (is (not= "MODEL DOCS" (doc @swarm-td "model"))))))))
