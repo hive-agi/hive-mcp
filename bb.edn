@@ -24,6 +24,9 @@
   launch:import {:doc "Print the :launch fragment for a local.deps.edn path as EDN on stdout; writes nothing. Reads no other file."
                  :task (apply (requiring-resolve 'hive-mcp.launch.importer/-main) *command-line-args*)}
 
+  skill:gen {:doc "Regenerate resources/hive-mcp/skills/hive/SKILL.md from the tool schemas, spawn modes and config keys (JVM; hive-mcp.skill.hive-skill-test fails when the committed copy is stale)"
+             :task (shell "clojure -M -m hive-mcp.skill.hive-skill")}
+
   test {:doc "Run tests"
         :task (shell "bin/clj-test -M:test")}
 
