@@ -1,0 +1,144 @@
+(ns hive-mcp.config.doctor-test
+  "config doctor against stub configs: no keys, a backend with no providers,
+   a tier pointing at a keyless provider, an editor-bound default with no
+   Emacs, and the secret-never-printed guarantee."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [hive-mcp.config.doctor :as doctor]))
+
+(def providers
+  {:anthropic {:dispatch :anthropic-oauth :secret-key :anthropic-api-key}
+   :chatgpt   {:dispatch :chatgpt-oauth :secret-key nil}
+   :venice    {:api-url "https://x" :secret-key :venice-api-key}
+   :openrouter {:api-url "https://y" :secret-key :openrouter-api-key}})
+
+(def spawn-modes
+  {:claude   {:requires-emacs? true}
+   :vterm    {:requires-emacs? true}
+   :headless {:requires-emacs? false}})
+
+(def transports
+  {:spawn      {:chain [:headless :tmux :vterm]}
+   :git-editor {:chain [:hive-git :emacs]}
+   :repl       {:chain [:headless-nrepl :emacs-cider]}})
+
+(defn facts
+  "A healthy baseline, overridden per test."
+  [& {:as over}]
+  (merge {:config {}
+          :env {}
+          :backends {:hive-agent {:provides #{:anthropic :chatgpt :venice} :priority 50}}
+          :providers providers
+          :credentials {:anthropic-api-key :absent :venice-api-key :env
+                        :openrouter-api-key :absent}
+          :spawn-modes spawn-modes
+          :transports transports
+          :shipped-tiers {:cheap ["opus"] :frontier ["claude-fable-5-2"]}
+          :editor {:emacs-up? false :vessels [] :editor-services []}
+          :matrix {:available? true :version "v1" :stale? false}}
+         over))
+
+(defn ids [report] (set (map :id (:problems report))))
+
+(deftest healthy-baseline-has-no-problems
+  (let [r (doctor/diagnose (facts))]
+    (is (= #{} (ids r)))
+    (is (= :headless (get-in r [:spawn :ling-default :value])))
+    (is (= "shipped default" (get-in r [:spawn :ling-default :decided-by])))
+    (is (= :hive-agent (get-in r [:spawn :backend :value])))
+    (is (= "opus" (:resolves-to (first (filter #(= :cheap (:tier %)) (:tiers r))))))
+    (testing "a backend's providers are listed, and providers name who serves them"
+      (is (= [:anthropic :chatgpt :venice] (:provides (first (:backends r)))))
+      (is (= [:hive-agent] (:served-by (first (filter #(= :venice (:id %)) (:providers r))))))
+      (is (= :oauth (:credential (first (filter #(= :chatgpt (:id %)) (:providers r)))))))))
+
+(deftest no-keys
+  (let [r (doctor/diagnose (facts :credentials {:anthropic-api-key :absent
+                                                :venice-api-key :absent
+                                                :openrouter-api-key :absent}))]
+    (is (contains? (ids r) :no-credentials))
+    (is (every? :fix (:problems r)) "every problem carries a one-line fix")
+    (is (not-any? #(str/includes? (:fix %) "\n") (:problems r)))))
+
+(deftest backend-with-no-providers
+  (let [r (doctor/diagnose (facts :backends {:bare {:priority 1}}))]
+    (is (contains? (ids r) :backend-no-providers))
+    (is (= [] (:provides (first (:backends r)))))))
+
+(deftest no-backend-mounted
+  (is (contains? (ids (doctor/diagnose (facts :backends {}))) :no-backends)))
+
+(deftest tier-pointing-at-a-keyless-provider
+  (let [cfg {:ling {:tiers {:cheap ["openrouter:cheap-model" "opus"]}}}
+        r   (doctor/diagnose (facts :config cfg))
+        cheap (first (filter #(= :cheap (:tier %)) (:tiers r)))]
+    (is (contains? (ids r) :tier-keyless))
+    (is (= "config.edn [:ling :tiers :cheap]" (:decided-by cheap)))
+    (is (= "opus" (:resolves-to cheap)) "falls through to the next usable route")
+    (testing "a tier whose only route is keyless has no route at all"
+      (let [r2 (doctor/diagnose (facts :config {:ling {:tiers {:cheap ["openrouter:m"]}}}))]
+        (is (contains? (ids r2) :tier-no-route))))
+    (testing "an unknown provider prefix is named as such"
+      (is (contains? (ids (doctor/diagnose (facts :config {:ling {:tiers {:cheap ["nope:m" "opus"]}}})))
+                     :tier-unknown-provider)))))
+
+(deftest keyed-route-with-credential-is-taken
+  (let [r (doctor/diagnose (facts :config {:ling {:tiers {:cheap ["venice:m" "opus"]}}}))]
+    (is (= "venice:m" (:resolves-to (first (filter #(= :cheap (:tier %)) (:tiers r))))))))
+
+(deftest precedence-config-over-env-over-shipped
+  (testing "env decides when config is silent"
+    (let [r (doctor/diagnose (facts :env {"HIVE_LING_DEFAULT_SPAWN_MODE" "vterm"}
+                                    :editor {:emacs-up? true :vessels ["emacs"]}))]
+      (is (= :vterm (get-in r [:spawn :ling-default :value])))
+      (is (= "env HIVE_LING_DEFAULT_SPAWN_MODE" (get-in r [:spawn :ling-default :decided-by])))))
+  (testing "config wins over env"
+    (let [r (doctor/diagnose (facts :config {:ling {:default-spawn-mode :headless}}
+                                    :env {"HIVE_LING_DEFAULT_SPAWN_MODE" "vterm"}))]
+      (is (= "config.edn [:ling :default-spawn-mode]" (get-in r [:spawn :ling-default :decided-by]))))))
+
+(deftest editor-bound-default-without-emacs
+  (let [r (doctor/diagnose (facts :config {:ling {:default-spawn-mode :claude}}))]
+    (is (contains? (ids r) :default-spawn-needs-editor))
+    (is (= :not-running (get-in r [:editor :emacs-daemon]))))
+  (testing "the same default with a running daemon is fine"
+    (is (not (contains? (ids (doctor/diagnose (facts :config {:ling {:default-spawn-mode :claude}}
+                                                      :editor {:emacs-up? true :vessels ["emacs"]})))
+                        :default-spawn-needs-editor))))
+  (testing "a spawn chain with only editor modes is flagged"
+    (is (contains? (ids (doctor/diagnose (facts :config {:transports {:spawn {:chain [:vterm :claude]}}})))
+                   :spawn-chain-editor-only)))
+  (testing "a git chain routed only through Emacs is flagged, with the editor-free alternative"
+    (let [r (doctor/diagnose (facts :config {:transports {:git-editor {:chain [:emacs]}}}))
+          git (first (filter #(= :git-editor (:port %)) (get-in r [:editor :ports])))]
+      (is (contains? (ids r) :port-editor-only))
+      (is (:editor-only? git))
+      (is (str/includes? (:editor-free git) ":hive-git")))))
+
+(deftest configured-backend-not-mounted
+  (let [r (doctor/diagnose (facts :config {:headless {:default-backend :ghost}}))]
+    (is (contains? (ids r) :configured-backend-missing))
+    (is (= :hive-agent (get-in r [:spawn :backend :value])))))
+
+(deftest matrix-problems
+  (is (contains? (ids (doctor/diagnose (facts :matrix {:available? true :invalid true}))) :matrix-invalid))
+  (is (contains? (ids (doctor/diagnose (facts :matrix {:available? true :stale? true :age-days 30}))) :matrix-stale)))
+
+(deftest credential-source-never-reads-a-value
+  (let [secret "sk-live-SHOULD-NEVER-APPEAR"]
+    (is (= :config (doctor/credential-source {:k secret} :k "K" nil (constantly nil) (constantly false))))
+    (is (= :pass-ref (doctor/credential-source {:k "pass:a/b"} :k "K" nil (constantly nil) (constantly false))))
+    (is (= :env (doctor/credential-source {} :k "K" nil {"K" secret} (constantly false))))
+    (is (= :pass-store (doctor/credential-source {} :k "K" "a/b" (constantly nil) (constantly true))))
+    (is (= :absent (doctor/credential-source {} :k "K" "a/b" (constantly nil) (constantly false))))
+    (testing "a report over a config holding a raw secret never contains it"
+      (let [r (doctor/diagnose (facts :config {:secrets {:venice-api-key secret}}
+                                      :credentials {:venice-api-key :config}))]
+        (is (not (str/includes? (pr-str (dissoc r :config)) secret)))))))
+
+(deftest every-problem-id-is-in-the-catalog
+  (doseq [id [:no-backends :backend-no-providers :configured-backend-missing :no-credentials
+              :tier-keyless :tier-unknown-provider :tier-no-route :default-spawn-needs-editor
+              :spawn-chain-editor-only :port-editor-only :matrix-invalid :matrix-stale]]
+    (is (get-in doctor/problem-catalog [id :fix]) (str id " has a fix"))
+    (is (get-in doctor/problem-catalog [id :symptom]) (str id " has a symptom"))))

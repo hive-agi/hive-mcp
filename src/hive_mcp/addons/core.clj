@@ -119,7 +119,9 @@
       ((requiring-resolve sym) id))
     (when addon
       (doseq [t (r/rescue [] (proto/tools addon))]
-        (ext/deregister-tool! (:name t))))
+        ;; OWNER-scoped: withdraw only this addon's claim on the name, so a
+        ;; tool a merged partner or the host also holds survives the teardown.
+        (ext/deregister-tool! id (:name t))))
     (ext/retract-all-by-addon! id)
     (ext/retract-schemas-by-owner! id)
     nil))
@@ -272,7 +274,10 @@
   (register-schema-extensions! id addon)
   (register-metadata-extensions! id result)
   (doseq [t (proto/tools addon)]
-    (ext/register-tool! t))
+    ;; The ADDON is the owner of its root tools (hive-mcp.extensions.tool-clash):
+    ;; a name the host or the core already holds is refused and logged, and a
+    ;; reload of the SAME addon replaces its own claim.
+    (ext/register-tool! id t))
   (register-hooks! id addon)
   (when-let [names (seq (keep :name (r/rescue [] (proto/tools addon))))]
     (ext/notify-tools-registered! id names))

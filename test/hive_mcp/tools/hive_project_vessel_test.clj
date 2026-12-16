@@ -6,7 +6,8 @@
 
    Contract: {:success true :result \"<json>\"} => parsed map; {:success false}
    or no vessel registered (unavailable envelope) => nil."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
             [clojure.data.json :as json]
             [hive-spi.editor.services :as svc]
             [hive-mcp.tools.hive-project :as hive-project]
@@ -50,13 +51,20 @@
           "the op was dispatched exactly once"))))
 
 (deftest get-projectile-info-no-vessel-registered
-  (testing "with no :vessel capability registered, get-projectile-info is nil"
-    (let [prior (get (svc/registered) sh/registry-key)]
+  (testing "with no :vessel capability registered, get-projectile-info answers
+           from the editor-free local backend (card 20261215211633-44b5383b)"
+    (let [prior (get (svc/registered) sh/registry-key)
+          dir (.toFile (java.nio.file.Files/createTempDirectory
+                        "hp-vessel-novessel"
+                        (make-array java.nio.file.attribute.FileAttribute 0)))]
       (svc/unregister-services! sh/registry-key)
       (try
-        (is (nil? (#'hive-project/get-projectile-info "/tmp/hive"))
-            "unavailable envelope => nil")
+        (let [info (#'hive-project/get-projectile-info (.getAbsolutePath dir))]
+          (is (some? info) "the local backend answers when no editor does")
+          (is (= "local" (:backend info)))
+          (is (= (.getAbsolutePath dir) (:root info))))
         (finally
           (svc/unregister-services! sh/registry-key)
           (when (seq prior)
-            (svc/register-services! sh/registry-key prior)))))))
+            (svc/register-services! sh/registry-key prior))
+          (.delete dir))))))
