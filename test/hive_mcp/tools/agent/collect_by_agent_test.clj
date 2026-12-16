@@ -34,3 +34,46 @@
     (testing "an agent with no task, and no ids at all, are MCP errors"
       (is (:isError (lifecycle/handle-collect tasks-for {:agent_id "ghost"})))
       (is (:isError (lifecycle/handle-collect tasks-for {}))))))
+
+(deftest current-run-tasks-bounds-by-spawn-time
+  (let [old (java.util.Date. 1000)
+        at-spawn (java.util.Date. 5000)
+        after (java.util.Date. 6000)
+        tasks [{:task/id "old" :task/started-at old}
+               {:task/id "at-spawn" :task/started-at at-spawn}
+               {:task/id "after" :task/started-at after}
+               {:task/id "undated"}]]
+    (testing "only tasks started at or after the spawn time are current"
+      (is (= ["at-spawn" "after"]
+             (mapv :task/id (lifecycle/current-run-tasks tasks at-spawn)))))
+    (testing "a nil spawn time does not bound (legacy rows without the timestamp)"
+      (is (= ["old" "at-spawn" "after" "undated"]
+             (mapv :task/id (lifecycle/current-run-tasks tasks nil)))))
+    (testing "no spawn time matches a task that is nil"
+      (is (= [] (lifecycle/current-run-tasks nil at-spawn))))))
+
+(deftest a-reused-name-does-not-collect-the-previous-runs-task
+  (let [old-task (str "task-old-" (random-uuid))
+        tasks {"ling-reused" [{:task/id old-task :task/started-at (java.util.Date. 1000)}]}
+        tasks-for #(get tasks %)
+        spawned-at-for (constantly (java.util.Date. 5000))]
+    (channel/record-task-result! old-task {:status "completed" :result "stale"})
+    (testing "a newer spawn with no task yet answers no task for the current run, not the old result"
+      (let [resp (lifecycle/handle-collect tasks-for spawned-at-for {:agent_id "ling-reused"})
+            b (body resp)]
+        (is (not (:isError resp)) (:text resp))
+        (is (nil? (:task_id b)) (str "must not collect the old run's task: " (:text resp)))
+        (is (= "no task yet for the current run of ling-reused" (:message b)) (:text resp))))))
+
+(deftest a-task-of-the-current-run-is-collected
+  (let [old-task (str "task-old-" (random-uuid))
+        new-task (str "task-new-" (random-uuid))
+        tasks {"ling-reused" [{:task/id old-task :task/started-at (java.util.Date. 1000)}
+                              {:task/id new-task :task/started-at (java.util.Date. 6000)}]}
+        tasks-for #(get tasks %)
+        spawned-at-for (constantly (java.util.Date. 5000))]
+    (channel/record-task-result! old-task {:status "completed" :result "stale"})
+    (channel/record-task-result! new-task {:status "completed" :result "fresh"})
+    (testing "the current run's task is collected, never the older one"
+      (let [resp (lifecycle/handle-collect tasks-for spawned-at-for {:agent_id "ling-reused"})]
+        (is (= new-task (:task_id (body resp))) (:text resp))))))

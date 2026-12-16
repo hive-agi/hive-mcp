@@ -29,7 +29,9 @@
             [hive.events.multi :as ev-multi]
             [hive-mcp.tools.op-outcome :as op-outcome]
             [malli.core :as m]
-            [hive-mcp.batch.ref-contract :as ref-contract]))
+            [hive-mcp.batch.ref-contract :as ref-contract]
+            [hive-weave.parallel :as wp]
+            [hive-mcp.swarm.datascript.queries :as queries]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -288,14 +290,73 @@
 ;; Wave execution
 ;; =============================================================================
 
+(def default-worker-timeout-ms
+  "Per-op worker timeout (ms) a :bx/j wave executor applies to ordinary ops
+   (hive-knowledge's execute-wave hardcodes 30000). Spawn ops get
+   `spawn-worker-timeout-ms` instead."
+  30000)
+
+(def spawn-worker-timeout-ms
+  "Per-op worker timeout (ms) for an `agent spawn` op inside a batch. A Codex
+   ling spawned in a fresh git worktree can take well over 30 s to register,
+   so the 30 s default worker timeout reported a started agent as a failure."
+  180000)
+
+(def ^:dynamic *spawn-worker-timeout-ms*
+  "When bound, overrides `spawn-worker-timeout-ms` for this thread's batches."
+  nil)
+
+(defn spawn-worker-timeout
+  "The spawn-op worker timeout in force: the bound override, else the def."
+  []
+  (or *spawn-worker-timeout-ms* spawn-worker-timeout-ms))
+
+(defn spawn-op?
+  "True when OP is an agent spawn operation (`agent spawn`, `agent batch-spawn`
+   or the DSL `agent` + `spawn`). Those need the longer worker timeout."
+  [{:keys [tool command]}]
+  (let [t (-> (str (or tool "")) (str/lower-case)
+              (str/replace "." " ") (str/replace "_" " ") (str/trim))
+        c (-> (str (or command "")) str/lower-case str/trim)]
+    (or (= t "agent spawn")
+        (and (= t "agent") (contains? #{"spawn" "batch-spawn"} c))
+        (and (str/includes? t "agent") (= c "spawn")))))
+
 (defn- execute-wave
   "Execute all operations in a single wave. Delegates to extension :bx/j
-   (noop: mapv); each op runs under the calling thread's bindings."
+   (noop: mapv); each op runs under the calling thread's bindings.
+
+   A spawn op is taken OUT of the delegated wave and run on hive-weave
+   bounded-pmap under `spawn-worker-timeout`, because a :bx/j executor
+   applies its own 30 s per-op timeout that a worktree spawn outlives.
+   Non-spawn ops keep the executor's timeout untouched. Results are returned
+   in input order."
   [resolve-handler wave-ops]
-  (let [exec-one (bound-fn* (partial execute-op resolve-handler))]
-    (if-let [f (ext/get-extension :bx/j)]
-      (f wave-ops exec-one)
-      (mapv exec-one wave-ops))))
+  (let [exec-one (bound-fn* (partial execute-op resolve-handler))
+        spawn-ops (filterv spawn-op? wave-ops)
+        other-ops (filterv (complement spawn-op?) wave-ops)
+        exec-other (fn [ops]
+                     (if-let [f (ext/get-extension :bx/j)]
+                       (f ops exec-one)
+                       (mapv exec-one ops)))
+        spawn-results (when (seq spawn-ops)
+                        (vec (wp/bounded-pmap
+                              {:concurrency 3 :timeout-ms (spawn-worker-timeout)}
+                              exec-one spawn-ops)))
+        other-results (when (seq other-ops)
+                        (vec (exec-other other-ops)))]
+    (cond
+      (empty? wave-ops) []
+      (empty? spawn-ops) other-results
+      (empty? other-ops) spawn-results
+      :else
+      (let [s (atom (seq spawn-results))
+            o (atom (seq other-results))]
+        (mapv (fn [op]
+                (if (spawn-op? op)
+                  (let [x (first @s)] (swap! s rest) x)
+                  (let [x (first @o)] (swap! o rest) x)))
+              wave-ops)))))
 
 (defn- check-deps-satisfied
   "Check if all dependencies for an op have succeeded.
@@ -383,20 +444,59 @@
                                                ")"))
                                         broken-refs)))}))
 
+(def ^:dynamic *spawn-agent-lookup*
+  "Port for `lookup-spawned-agent`: (fn [agent-name] -> {:id :status} or nil).
+   nil means use the swarm registry."
+  nil)
+
+(defn- lookup-spawned-agent
+  "Boundary: the registry state of the agent a spawn op named, or nil when it
+   is not registered (or the swarm addon is absent)."
+  [agent-name]
+  (let [lookup (or *spawn-agent-lookup*
+                   (fn [nm]
+                     (let [row (queries/get-slave-by-name-or-id nm)]
+                       (when row
+                         {:id     (:slave/id row)
+                          :name   (:slave/name row)
+                          :status (:slave/status row)}))))]
+    (try
+      (when-not (str/blank? (str agent-name))
+        (lookup agent-name))
+      (catch Exception _ nil))))
+
 (defn- normalize-exec-result
   "Pair each input op with its executor result; when the executor
-   returned `nil` (worker timeout), synthesise a failed result carrying
-   the op's id. Back-fills `:id` from the op when a result lacks one."
+   returned `nil` (worker timeout), synthesise a result carrying the op's id.
+   For an agent spawn op whose agent the registry now holds, answer that
+   agent's state with a note and keep the op a success (the spawn did run);
+   otherwise it is a failure that names `agent status` so the caller can
+   check whether the agent is up. Back-fills `:id` from the op when a result
+   lacks one."
   [op exec-result]
   (cond
     (nil? exec-result)
-    {:id         (:id op)
-     :tool       (:tool op)
-     :command    (:command op)
-     :success    false
-     :timed-out  true
-     :error-type :timeout
-     :error      "executor returned nil — likely worker timeout (op may still have run server-side; retry only if idempotent)"}
+    (let [base {:id        (:id op)
+                :tool      (:tool op)
+                :command   (:command op)
+                :timed-out true}
+          agent (when (spawn-op? op)
+                  (lookup-spawned-agent (:name op)))]
+      (if agent
+        (assoc base
+               :success true
+               :agent agent
+               :note (str "batch worker returned nil but agent " (or (:name op) (:id op))
+                          " is registered (" (name (or (:status agent) :unknown))
+                          "); check agent status for it before spawning again"))
+        (assoc base
+               :success false
+               :error-type :timeout
+               :error (if (spawn-op? op)
+                        (str "executor returned nil \u2014 likely worker timeout (op may still have run server-side; "
+                             "check agent status for " (or (:name op) (:id op))
+                             " before retrying)")
+                        "executor returned nil \u2014 likely worker timeout (op may still have run server-side; retry only if idempotent)"))))
 
     (nil? (:id exec-result))
     (assoc exec-result :id (:id op))
