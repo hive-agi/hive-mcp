@@ -3,7 +3,7 @@
    shapes, and the host-less refusals of broadcast / presets / status."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [hive-mcp.tools.swarm.core :as core]
             [hive-mcp.tools.swarm.status :as sts]
             [hive-schemas.test :refer [deftrifecta-from-schema]]
