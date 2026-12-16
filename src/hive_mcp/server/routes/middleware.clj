@@ -6,7 +6,7 @@
 
    Execution order (request flows inward):
    handler → nats-notify → observe → retry → async → [default-async] → guard
-   → normalize → compress → piggybacks → context → response
+   → normalize → compress → piggybacks → context → response → warmup
 
    DDD: Application Service layer — request processing pipeline."
   (:require [hive-mcp.server.routes.identity :as id]
@@ -28,6 +28,7 @@
             [hive-mcp.agent.identity :as agent-identity]
             [hive-mcp.server.routes.async-ack :as async-ack]
             [hive-mcp.tools.async-params :as async-params]
+            [hive-mcp.server.warmup :as warmup]
             [malli.core :as m]
             [hive-mcp.server.routes.async-task.lane :as async-lane]
             [hive-mcp.server.routes.metrics-seam :as metrics]
@@ -1174,6 +1175,35 @@
 
 (m/=> wrap-handler-observe [:=> [:cat Handler ToolName] Handler])
 
+(defn wrap-handler-warmup
+  "A tool call that arrives while the server is STILL BOOTING waits for
+   readiness inside its own budget, or answers the typed `warming-up` payload.
+
+   A hive-mcp restart spends 20-26 s inside Integrant init. A ling resumed
+   into that window used to lose the call to the caller's own deadline, and
+   the timeout killed the ling. Here the call either waits until the gate
+   opens, or answers `{:content [{:type \"text\" :isError true :text <json>}]}`
+   whose JSON names `:error \"warming-up\"` and `:retry-in-s N`, which
+   hive-agent's bridge retries instead of dying.
+
+   The wait budget is the call's own `timeout_ms` when it is smaller than the
+   server's warm-up budget (`warmup/budget-for`), so a call is never held
+   past the deadline it was given.
+
+   With the gate open (every call in a healthy server, and every call in a
+   test or a REPL that never closed it) this wrapper is ONE boolean read: the
+   handler runs directly, exactly as before. It sits just inside metrics and
+   outside every other layer, so a warming call neither queues as async work
+   nor is judged by gates that would run nothing."
+  [handler]
+  (fn [args]
+    (if-let [p (warmup/await-or-answer (warmup/budget-for args))]
+      {:content (warmup/warming-up-content {:elapsed-ms (:elapsed-ms p)
+                                            :retry-in-s (:retry-in-s p)})}
+      (handler args))))
+
+(m/=> wrap-handler-warmup [:=> [:cat Handler] Handler])
+
 (defn build-middleware-chain
   "Compose the 11-layer middleware chain around a raw tool handler.
    Testable in isolation — no tool definition machinery needed.
@@ -1202,6 +1232,7 @@
       (wrap-handler-piggybacks tool-name)
       wrap-handler-context
       wrap-handler-response
+      wrap-handler-warmup
       (wrap-handler-metrics tool-name)))
 
 (m/=> build-middleware-chain [:=> [:cat Handler ToolName [:maybe [:or [:set :any] [:sequential :any]]]] Handler])
