@@ -50,9 +50,11 @@
 ;;; ------------------------------------------------------------- store empty
 
 (deftest empty-store-answers-from-the-shipped-skills-and-says-so
+  ;; Found by name: when the answer is over its byte budget, the budget's
+  ;; inline-budget note sits between the header and the (pinned) section.
   (let [bs      (blocks (catchup-in-fresh-project "sfb-empty"))
         header  (first bs)
-        section (second bs)]
+        section (named bs "seed-pack")]
     (testing "the header says it fell back, why, and the command that fixes it"
       (is (= "header" (:_block header)))
       (is (= "store-empty" (get-in header [:fallback :reason])))
@@ -81,7 +83,7 @@
     (mem-stub/install! store)
     (let [bs      (blocks (catchup-in-fresh-project "sfb-down"))
           header  (first bs)
-          section (second bs)]
+          section (named bs "seed-pack")]
       (testing "the header names the store failure and how to fix it"
         (is (= "store-down" (get-in header [:fallback :reason])))
         (is (str/includes? (get-in header [:fallback :why]) msg))
