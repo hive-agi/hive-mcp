@@ -223,6 +223,28 @@ ollama pull nomic-embed-text      # local embeddings; Chroma is already up
 
 ---
 
+## Skills and Prompts
+
+**hive ships its operating knowledge as Agent Skills, the [agentskills.io](https://agentskills.io) standard that Claude Code, Codex, Cursor, Gemini CLI and Copilot all read. Any MCP client discovers them with no install (Skills over MCP, SEP-2640), and `hive-start`, `hive-catchup` and `hive-wrap` arrive as slash commands. One `memory seed` puts the same skills into memory and the knowledge graph.**
+
+An Agent Skill is a directory with a `SKILL.md`: YAML frontmatter (`name`, `description`)
+and markdown. Four things come with hive:
+
+| | What you get |
+|---|---|
+| **The seed pack** | `resources/hive-mcp/skills/` ships eight skills: `hive-getting-started`, `tools-tour`, `carto-editing`, `repl-and-ports`, `git-and-shipping`, `kanban-and-memory`, `swarm-and-lings`, `guards`. `memory seed` imports them into memory and the knowledge graph, so each skill is also a searchable entry. |
+| **Skills over MCP** | SEP-2640, the `io.modelcontextprotocol/skills` extension. bb-mcp serves the pack's skills, so any connected client lists and reads them with nothing installed. |
+| **MCP prompts** | `hive-start` (first-run tour), `hive-catchup` (arg: `directory`), `hive-wrap`. Every MCP client shows prompts as its own slash commands. |
+| **Cross-client install** | `hive guide --install` and `hive addon skill --install` write to `~/.agents/skills`, the path Codex, Gemini CLI, Cursor and others read, as well as `~/.claude/skills`. |
+
+New here? Install as in Quick Start, connect a client, and run the `hive-start` prompt, or
+just ask for the catch-up. `hive guide` lists what the CLI carries; `hive addon skill <id>`
+renders a skill for any addon on the store.
+
+See [Agents and Skills](https://github.com/hive-agi/hive-mcp/wiki/Agents-and-Skills).
+
+---
+
 ## What hive-mcp Is
 
 hive-mcp is a **host**: a runtime that other things mount into. It is not a library you
