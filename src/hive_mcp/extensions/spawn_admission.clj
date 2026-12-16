@@ -28,6 +28,7 @@
    the same key through the extension registry. A dry run calls it too."
   (:require [clojure.string :as str]
             [hive-mcp.extensions.registry :as ext]
+            [hive-spi.agent.spawn-route.registry :as spawn-route]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -100,13 +101,55 @@
    (when-let [refusal (admission-refusal route admit)]
      (throw (ex-info (:message refusal) {:spawn/refusal refusal})))))
 
+(defn- blank->nil [v]
+  (when-not (str/blank? (some-> v provider-name)) v))
+
+(defn default-route
+  "The provider and model the agent backend runs when a spawn names neither:
+   the default the hive-spi spawn-route slot answers for an empty request
+   ({:provider str|nil :model str|nil}). Both nil when no router is installed
+   or it refuses. A plain `agent spawn` with no model and no
+   [:agent-defaults :ling] runs THIS, so this is what admission judges
+   (GUARD-ROUTE-PIN finding 4)."
+  []
+  (let [res (try (spawn-route/route-spawn {}) (catch Throwable _ nil))]
+    (if-let [ok (:ok res)]
+      {:provider (blank->nil (:provider ok)) :model (blank->nil (:model ok))}
+      {:provider nil :model nil})))
+
+(defn- resolved-route
+  "PROVIDER and MODEL as the backend will run them. A route naming neither
+   takes the backend's own default (`default-route`), so admission never
+   judges an empty route that is not what runs. A route naming one of them
+   is left as named: the backend resolves the other from it.
+   DEFAULT is the 0-arg `default-route` port."
+  [provider model default]
+  (if (or (blank->nil provider) (blank->nil model))
+    {:provider (blank->nil provider) :model (blank->nil model)}
+    (default)))
+
+(def ^:dynamic *default-route*
+  "0-arg port answering the backend default route. Rebound by tests."
+  default-route)
+
 (defn route-of
-  "The admission route of a Ling spawn: the routed OPTS over LING."
+  "The admission route of a Ling spawn: the routed OPTS over LING. With no
+   provider and no model anywhere, the backend's default route
+   (`*default-route*`), because that is what the spawn runs.
+
+   NIL ROUTE: when even the backend names no default (no router installed),
+   :provider and :model are nil. An admission reads that as \"the host could
+   not say what runs\"; hive-guard refuses it as unknown-provider (fail
+   closed), so a host with hive-guard mounted needs the agent backend's
+   router installed, which the agent backend does at initialize!."
   [ling opts]
   (let [req (:spawn/request opts)
-        tier (some-> (or (:tier opts) (:tier req)) name str/lower-case keyword)]
-    (cond-> {:provider (or (:provider opts) (:provider ling))
-             :model    (or (:model opts) (:model ling))
+        tier (some-> (or (:tier opts) (:tier req)) name str/lower-case keyword)
+        {:keys [provider model]} (resolved-route (or (:provider opts) (:provider ling))
+                                                 (or (:model opts) (:model ling))
+                                                 *default-route*)]
+    (cond-> {:provider provider
+             :model    model
              :presets  (vec (or (:presets opts) (:presets ling) []))
              :sessions (vec (distinct (filter #(and (string? %) (not (str/blank? %)))
                                               [(:spawned-by opts) (:parent opts)])))
@@ -120,3 +163,4 @@
                          [:=> [:cat :map [:maybe ifn?]] [:maybe Refusal]]])
 (m/=> admit! [:function [:=> [:cat :map] :nil] [:=> [:cat :map [:maybe ifn?]] :nil]])
 (m/=> route-of [:=> [:cat :any [:maybe :map]] Route])
+(m/=> default-route [:=> [:cat] [:map [:provider [:maybe :string]] [:model [:maybe :string]]]])

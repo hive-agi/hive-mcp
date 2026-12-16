@@ -131,6 +131,75 @@
               (is (= "deepseek-v4-flash" (get-in (ex-data e) [:spawn/refusal :model])))
               (is (zero? @started)))))))))
 
+(def ^:private backend-default
+  "What the agent backend's router answers for an empty request: its own
+   default, the route a plain `agent spawn` runs."
+  {{:provider nil :model nil} {:provider "venice" :model "deepseek-v4-1-flash-1214"}})
+
+(defn- unknown-provider-admission
+  "hive-guard's reading of a route naming neither provider nor model: it
+   cannot tell what runs, so it refuses (unknown-provider '?:?')."
+  [{:keys [provider model] :as route}]
+  (if (and (nil? provider) (nil? model))
+    {:reason "spawn-model-off-policy" :why "unknown-provider"
+     :message "Spawn refused: ?:? is outside the model matrix."}
+    (pin-admission route)))
+
+(deftest a-plain-spawn-with-no-model-and-no-defaults-is-admitted-on-the-backend-default
+  ;; Finding 4 (pr-reviewer): route-of sent {:provider nil :model nil} when no
+  ;; model was named and [:agent-defaults :ling] was unset, so every plain
+  ;; spawn was refused once hive-guard mounted. The route is now the backend
+  ;; default the spawn-route slot names.
+  (let [prev (slot/get-router)
+        started (atom [])]
+    (try
+      (slot/set-router! (stub/make-router backend-default))
+      (with-ext* {admission/ext-key unknown-provider-admission}
+        (fn []
+          (with-redefs [strategy/strategy-spawn! (fn [_ling opts & _]
+                                                   (swap! started conj opts) "x")]
+            (let [ling (ling-spawn/->ling "adm-plain" {:cwd "/tmp" :spawn-mode :headless})
+                  route (admission/route-of ling {:task "t"})]
+              (is (= {:provider "venice" :model "deepseek-v4-1-flash-1214"}
+                     (select-keys route [:provider :model]))
+                  "admission judges the backend default, not an empty route")
+              (is (nil? (admission/admission-refusal route)))
+              (is (nil? (:spawn/refusal
+                         (try (proto/spawn! ling {:task "t"}) nil
+                              (catch clojure.lang.ExceptionInfo e (ex-data e)))))
+                  "the plain spawn passes admission (what follows it is the backend's)")))))
+      (finally (if (slot/noop? prev) (slot/clear-router!) (slot/set-router! prev))))))
+
+(deftest a-named-model-or-provider-is-not-replaced-by-the-default
+  (binding [admission/*default-route* (constantly {:provider "venice" :model "default-m"})]
+    (is (= {:provider "anthropic" :model "claude-opus-5-5"}
+           (select-keys (admission/route-of {} {:provider "anthropic" :model "claude-opus-5-5"})
+                        [:provider :model])))
+    (is (= {:provider nil :model "claude-opus-5-5"}
+           (select-keys (admission/route-of {} {:model "claude-opus-5-5"}) [:provider :model])))
+    (is (= {:provider "venice" :model "default-m"}
+           (select-keys (admission/route-of {:provider "" :model " "} {}) [:provider :model]))
+        "blank reads as unnamed")))
+
+(deftest with-no-router-the-route-is-nil-and-defined
+  (let [prev (slot/get-router)]
+    (try
+      (slot/clear-router!)
+      (is (= {:provider nil :model nil} (admission/default-route)))
+      (is (= {:provider nil :model nil}
+             (select-keys (admission/route-of {} {}) [:provider :model])))
+      (finally (when-not (slot/noop? prev) (slot/set-router! prev))))))
+
+(deftest admission-sessions-are-the-spawner-and-parent
+  ;; Finding 5: hive-guard files an operator yes under the same key it reads
+  ;; these under (hive-guard.spawn-model/session-key: the coordinator lane).
+  (binding [admission/*default-route* (constantly {:provider nil :model nil})]
+    (is (= ["coordinator:a2f8cfa6"]
+           (:sessions (admission/route-of {} {:spawned-by "coordinator:a2f8cfa6"
+                                              :parent "coordinator:a2f8cfa6"}))))
+    (is (= ["coordinator:a2f8cfa6" "ling-1"]
+           (:sessions (admission/route-of {} {:spawned-by "coordinator:a2f8cfa6" :parent "ling-1"}))))))
+
 (deftest admission-refusal-contract
   (testing "no admission registered admits everything"
     (is (nil? (admission/admission-refusal {:provider "x" :model "y"} nil))))
