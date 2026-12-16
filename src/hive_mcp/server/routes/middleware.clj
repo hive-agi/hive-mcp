@@ -1184,7 +1184,7 @@
    the timeout killed the ling. Here the call either waits until the gate
    opens, or answers `{:content [{:type \"text\" :isError true :text <json>}]}`
    whose JSON names `:error \"warming-up\"` and `:retry-in-s N`, which
-   hive-agent's bridge retries instead of dying.
+   the agent backend's bridge retries instead of dying.
 
    The wait budget is the call's own `timeout_ms` when it is smaller than the
    server's warm-up budget (`warmup/budget-for`), so a call is never held
