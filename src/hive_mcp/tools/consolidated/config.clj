@@ -5,6 +5,7 @@
             [hive-mcp.tools.result-bridge :as rb]
             [hive-mcp.dns.result :as result]
             [hive-mcp.config.core :as config]
+            [hive-mcp.config.doctor :as doctor]
             [hive-mcp.config.schema :as schema]
             [clojure.java.io :as io]
             [taoensso.timbre :as log]
@@ -280,6 +281,20 @@
 
 ;; ── Public handlers (MCP boundary) ────────────────────────────────────────────
 
+(defn- doctor*
+  "The doctor report: read-only, credentials as source only."
+  [_params]
+  (result/ok (doctor/doctor)))
+
+(defn handle-doctor
+  "One read-only call: backends and providers, credential presence, what each
+   tier and the default spawn resolve to (with the config path that decided),
+   the model matrix, attached vessels, and each problem with a one-line fix."
+  [params]
+  (respond :config/doctor-failed #(doctor* params)))
+
+(m/=> handle-doctor [:=> [:cat [:maybe :map]] tc/McpResponse])
+
 (defn handle-get
   "Read a config value by dotted key path. Secrets come back as state + source."
   [params]
@@ -344,6 +359,7 @@
    "list"     {:summary "Show the whole config, secrets as state and source."}
    "reload"   {:summary "Re-read config.edn from disk, merged with the defaults."}
    "path"     {:summary "Show where config.edn lives."}
+   "doctor"   {:summary "Read-only setup check: mounted backends and their providers, which providers have a credential (source only, never a value), what each tier and the default spawn resolve to with the config path that decided it, the model matrix, attached editor vessels, and each problem with a one-line fix. Run it first when a spawn or tool behaves unexpectedly."}
    "validate" {:summary "Check the config against its schema, the whole file or one section."
                :params  {"key" {:type "string"
                                 :description "Section to validate alone, e.g. \"memory\"; the whole config when absent"}}}})
@@ -361,7 +377,8 @@
    :list     #'handle-list
    :reload   #'handle-reload
    :path     #'handle-path
-   :validate #'handle-validate})
+   :validate #'handle-validate
+   :doctor   #'handle-doctor})
 
 (def handle-config
   (make-cli-handler #'handlers))
@@ -369,10 +386,10 @@
 (def tool-def
   {:name "config"
    :consolidated true
-   :description "Manage ~/.config/hive-mcp/config.edn: get (read value at key path), set (write value at key path), list (show all config), reload (re-read from disk), path (show config file location), validate (check config against schema, optionally key=section). Use command='help' to list all."
+   :description "Manage ~/.config/hive-mcp/config.edn: get (read value at key path), set (write value at key path), list (show all config), reload (re-read from disk), path (show config file location), validate (check config against schema, optionally key=section), doctor (read-only setup check: backends, providers, credentials present/absent, tier and spawn resolution with the deciding config path, model matrix, editor vessels, each problem with a one-line fix). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command" {:type "string"
-                                         :enum ["get" "set" "list" "reload" "path" "validate" "help"]
+                                         :enum ["get" "set" "list" "reload" "path" "validate" "doctor" "help"]
                                          :description "Config operation to perform"}
                               "key" {:type "string"
                                      :description "Dotted key path (e.g. \"embeddings.ollama.host\"). For validate: section name (e.g. \"memory\")"}

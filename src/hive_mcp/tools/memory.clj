@@ -27,7 +27,8 @@
             [hive-mcp.tools.memory.migration :as migration]
             [hive-mcp.tools.memory.review :as review]
             [hive-mcp.memory.type-registry :as type-registry]
-            [hive-mcp.tools.memory.reconcile :as reconcile]))
+            [hive-mcp.tools.memory.reconcile :as reconcile]
+            [hive-mcp.tools.memory.seed :as seed]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -71,6 +72,11 @@
 (def handle-mcp-memory-reconcile
   "Report vector-index ids absent from the entry store, and the reverse. Read-only."
   #'reconcile/handle-reconcile)
+
+(def handle-mcp-memory-seed
+  "Import the shipped seed pack (hive's operating knowledge as skill files)
+   into memory + KG. Idempotent; operator-edited entries are kept and reported."
+  #'seed/handle-seed)
 
 ;; Search Operations
 (def handle-mcp-memory-search-semantic #'search/handle-search-semantic)
