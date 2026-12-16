@@ -63,7 +63,7 @@
   (sorted-map
    :no-backends
    {:symptom "agent spawn fails: no headless backend can serve"
-    :fix     "mount the hive-agent addon (hot activate addon=hive.agent), then rerun config doctor"}
+    :fix     "activate an addon that contributes a headless backend (`hot lifecycle` lists them), then rerun config doctor"}
    :backend-no-providers
    {:symptom "a backend is mounted but never chosen for a provider"
     :fix     "name it in config.edn [:headless :default-backend], or have its addon declare :provides"}
@@ -416,3 +416,22 @@
   "The doctor report for this process."
   []
   (diagnose (collect-facts)))
+
+;;; --------------------------------------------------------------- contracts
+
+(def ^:private Report [:map [:problems [:vector :map]]])
+
+(m/=> decide [:=> [:cat ifn? [:vector :keyword] :any :string :any :any]
+              [:map [:value :any] [:decided-by :string]]])
+(m/=> credential-of [:=> [:cat :map :keyword] :keyword])
+(m/=> backends-report [:=> [:cat :map] [:vector :map]])
+(m/=> providers-report [:=> [:cat :map] [:vector :map]])
+(m/=> spawn-report [:=> [:cat :map] [:map [:tool-chain :map] [:ling-default :map] [:backend :map]]])
+(m/=> tiers-report [:=> [:cat :map] [:vector :map]])
+(m/=> editor-report [:=> [:cat :map] [:map [:emacs-daemon [:enum :running :not-running]]
+                                       [:vessels [:vector :string]] [:ports [:vector :map]]]])
+(m/=> problems [:=> [:cat :map :map] [:vector [:map [:id :keyword] [:what :string]]]])
+(m/=> credential-source [:=> [:cat [:maybe :map] :keyword [:maybe :string] [:maybe :string] ifn? ifn?]
+                         CredSource])
+(m/=> collect-facts [:=> [:cat] :map])
+(m/=> doctor [:=> [:cat] Report])

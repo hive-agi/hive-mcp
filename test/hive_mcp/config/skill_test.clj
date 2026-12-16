@@ -1,4 +1,4 @@
-(ns hive-mcp.skill.hive-skill-test
+(ns hive-mcp.config.skill-test
   "The committed hive skill must equal a fresh render: it fails when a tool
    schema, a spawn mode, a config path or a doctor problem changed and
    `bb skill:gen` was not rerun."
@@ -6,7 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.config.doctor :as doctor]
-            [hive-mcp.skill.hive-skill :as skill]))
+            [hive-mcp.config.skill :as skill]))
 
 (deftest committed-skill-is-fresh
   (let [f (io/file skill/skill-path)]
