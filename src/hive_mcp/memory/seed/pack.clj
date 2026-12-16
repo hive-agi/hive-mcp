@@ -2,12 +2,17 @@
   "The hive seed pack: hive's operating knowledge shipped as skill files.
 
    The pack is classpath resources: `resources/hive-mcp/seed-pack.edn` (the
-   index) and one `hive-mcp/skills/<name>/SKILL.md` per skill, in the Claude
-   Code skill format (YAML front matter + markdown body), the same format as
-   the generated `hive` skill (hive-mcp.config.skill). The resources are the
-   whole contract: the ling primer's skill-pack source reads them without
-   depending on this namespace, and requiring-resolves `load-pack` when it is
-   on the classpath, so the :skill/* keys below are a published shape.
+   index) and one `hive-mcp/skills/<name>/SKILL.md` per skill, in the Agent
+   Skills format (agentskills.io/specification; YAML front matter + markdown
+   body), the same format as the generated `hive` skill
+   (hive-mcp.config.skill). The front matter holds only the spec's fields
+   (hive-mcp.memory.seed.spec checks them); the primer line rides in the
+   spec's string metadata map as `metadata.hive-primer`, and the structured
+   memory block (:skill/memory) lives in the index, the pack's sidecar. The
+   resources are the whole contract: the ling primer's skill-pack source
+   reads them without depending on this namespace, and requiring-resolves
+   `load-pack` when it is on the classpath, so the :skill/* keys below are a
+   published shape.
 
    Pure apart from reading resources. `hive-mcp.memory.seed` imports the pack
    into memory + KG; `guidance` here answers memory first and falls back to
@@ -17,7 +22,8 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [hive-spi.crypto.hash :as hash]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.memory.seed.spec :as spec]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -28,7 +34,7 @@
   "hive-mcp/seed-pack.edn")
 
 (def max-primer-chars
-  "Longest `primer:` line a skill may carry (the ling primer budget)."
+  "Longest `metadata.hive-primer` line a skill may carry (the ling primer budget)."
   160)
 
 (def Skill
@@ -81,28 +87,32 @@
 (defn- strings [xs] (mapv str (or xs [])))
 
 (defn parse-skill
-  "Pure: the Skill map of index entry ENTRY ({:skill/name :skill/path}) whose
-   file text is TEXT. Throws when the front matter misses name, description
-   or memory.id, names another skill, or carries a primer over
-   `max-primer-chars`."
-  [{:skill/keys [name path]} text]
+  "Pure: the Skill map of index entry ENTRY ({:skill/name :skill/path
+   :skill/memory {:id :type :tags :maps-to}}) whose file text is TEXT.
+
+   The SKILL.md front matter is Agent Skills spec only (see
+   hive-mcp.memory.seed.spec): name, description, and the primer line under
+   the string metadata key `hive-primer`. The structured memory block lives
+   in the index entry, the pack's sidecar. Throws when the file breaks the
+   spec, names another skill, carries a primer over `max-primer-chars`, or
+   when the index entry has no :skill/memory :id."
+  [{:skill/keys [name path memory]} text]
   (let [{fm :front-matter body :body} (split-front-matter text)
-        mem    (:memory fm)
-        primer (some-> (:primer fm) str str/trim)
-        skill  {:skill/name         name
-                :skill/path         path
-                :skill/description  (str (:description fm))
-                :skill/primer       primer
-                :skill/body         body
-                :skill/content-hash (content-hash body)
-                :skill/memory       {:id      (str (:id mem))
-                                     :type    (str (or (:type mem) "convention"))
-                                     :tags    (strings (:tags mem))
-                                     :maps-to (strings (:maps-to mem))}}
-        problems (cond-> []
+        primer   (some-> (get-in fm [:metadata :hive-primer]) str str/trim not-empty)
+        dir-name (some-> path (str/split #"/") butlast last)
+        skill    {:skill/name         name
+                  :skill/path         path
+                  :skill/description  (str (:description fm))
+                  :skill/primer       primer
+                  :skill/body         body
+                  :skill/content-hash (content-hash body)
+                  :skill/memory       {:id      (str (:id memory))
+                                       :type    (str (or (:type memory) "convention"))
+                                       :tags    (strings (:tags memory))
+                                       :maps-to (strings (:maps-to memory))}}
+        problems (cond-> (spec/text-problems text dir-name)
                    (not= name (some-> (:name fm) str)) (conj (str "front matter name " (pr-str (:name fm)) " is not " name))
-                   (str/blank? (:description fm))      (conj "no description")
-                   (str/blank? (:id mem))              (conj "no memory.id")
+                   (str/blank? (:id memory))           (conj "no :skill/memory :id in the pack index")
                    (and primer (> (count primer) max-primer-chars))
                    (conj (str "primer is " (count primer) " chars, over " max-primer-chars)))]
     (when (seq problems)

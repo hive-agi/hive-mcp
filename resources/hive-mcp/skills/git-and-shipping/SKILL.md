@@ -1,12 +1,8 @@
 ---
 name: git-and-shipping
 description: Worktrees, commits, pull requests and landing through the hive git tool, and the gates a change passes before it ships. Use before branching, committing, pushing or opening a PR.
-primer: Work in your own worktree, git via the git tool (directory=worktree), run the repo CI gates before pushing, PR into staging, never push main or force-push
-memory:
-  id: seed-hive-git-and-shipping
-  type: convention
-  tags: [git, worktree, shipping, pull-request, ci-gates]
-  maps-to: ["20261001001747-1ec7ab0e", "20261004021512-2dabcb86", "20261206233613-31f79bbd", "20261003173240-0fd798e6"]
+metadata:
+  hive-primer: "Work in your own worktree, git via the git tool (directory=worktree), run the repo CI gates before pushing, PR into staging, never push main or force-push"
 ---
 
 # Git and shipping
