@@ -156,13 +156,30 @@
   [agent-id]
   (queries/get-tasks-for-slave agent-id))
 
+(defn- row-spawn-time
+  "Pure: the spawn time a registry ROW bounds `current-run-tasks` by, or nil
+   (unbounded) when the row gives no trustworthy spawn time.
+
+   `:slave/spawned-at` (epoch ms, stamped by the spawn) wins. A row that
+   carries `:slave/restored-at` was written by swarm.sync's restore, which
+   copies `:slave/created-at` only when the snapshot had one, so a restored row
+   without it carries the RESTORE time as its creation time — bounding by that
+   answers \"no task yet\" for the task a ling that survived the restart is
+   really working on. A restored row with no spawned-at is unbounded."
+  [row]
+  (cond
+    (not (map? row)) nil
+    (some? (:slave/spawned-at row)) (:slave/spawned-at row)
+    (some? (:slave/restored-at row)) nil
+    :else (:slave/created-at row)))
+
 (defn- registry-spawned-at
-  "Boundary: when the current registry row for AGENT-ID was created, or nil
-   when the row is unknown or the swarm addon is absent (nothing to bound by)."
+  "Boundary: when the current registry row for AGENT-ID was spawned, or nil
+   when the row is unknown, carries no trustworthy spawn time, or the swarm
+   addon is absent (nothing to bound by)."
   [agent-id]
   (try
-    (some-> (queries/get-slave-by-name-or-id agent-id)
-            :slave/created-at)
+    (row-spawn-time (queries/get-slave-by-name-or-id agent-id))
     (catch Exception _ nil)))
 
 (defn handle-collect

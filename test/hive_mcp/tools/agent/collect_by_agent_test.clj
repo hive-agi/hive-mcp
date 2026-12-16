@@ -65,15 +65,37 @@
         (is (nil? (:task_id b)) (str "must not collect the old run's task: " (:text resp)))
         (is (= "no task yet for the current run of ling-reused" (:message b)) (:text resp))))))
 
-(deftest a-task-of-the-current-run-is-collected
-  (let [old-task (str "task-old-" (random-uuid))
-        new-task (str "task-new-" (random-uuid))
-        tasks {"ling-reused" [{:task/id old-task :task/started-at (java.util.Date. 1000)}
-                              {:task/id new-task :task/started-at (java.util.Date. 6000)}]}
-        tasks-for #(get tasks %)
-        spawned-at-for (constantly (java.util.Date. 5000))]
-    (channel/record-task-result! old-task {:status "completed" :result "stale"})
-    (channel/record-task-result! new-task {:status "completed" :result "fresh"})
-    (testing "the current run's task is collected, never the older one"
-      (let [resp (lifecycle/handle-collect tasks-for spawned-at-for {:agent_id "ling-reused"})]
-        (is (= new-task (:task_id (body resp))) (:text resp))))))
+(def ^:private row-spawn-time
+  "The private registry-row spawn-time reading, driven directly so the
+   restored-row rule is tested without a registry."
+  (var-get #'lifecycle/row-spawn-time))
+
+(deftest a-restored-row-without-created-at-does-not-hide-the-current-task
+  (testing "a ling restored by swarm.sync carries the RESTORE time as
+            :slave/created-at (or none), so the bound must come from
+            :slave/spawned-at, else an unbounded lookup"
+    (let [restored-no-created {:slave/id "ling-r1" :slave/restored-at (java.util.Date. 9000)
+                               :slave/created-at (java.util.Date. 9000)}
+          restored-with-spawn {:slave/id "ling-r2" :slave/restored-at (java.util.Date. 9000)
+                               :slave/created-at (java.util.Date. 9000)
+                               :slave/spawned-at 4000}
+          plain {:slave/id "ling-p" :slave/created-at (java.util.Date. 3000)}]
+      (is (nil? (row-spawn-time restored-no-created))
+          "a restored row with no spawned-at is unbounded, never the restore time")
+      (is (= 4000 (row-spawn-time restored-with-spawn))
+          "spawned-at wins over both created-at and restored-at")
+      (is (= (java.util.Date. 3000) (row-spawn-time plain))
+          "a plain row still bounds by created-at")))
+  (testing "the restored ling's real task, started before the restore, is collected"
+    (let [task (str "task-restored-" (random-uuid))
+          tasks {"ling-r1" [{:task/id task :task/started-at (java.util.Date. 5000)}]}
+          tasks-for #(get tasks %)
+          ;; row-spawn-time of a restored row without spawned-at is nil →
+          ;; handle-collect is unbounded and finds the task.
+          spawned-at-for (fn [_] (row-spawn-time {:slave/id "ling-r1"
+                                                  :slave/restored-at (java.util.Date. 9000)
+                                                  :slave/created-at (java.util.Date. 9000)}))]
+      (channel/record-task-result! task {:status "completed" :result "survived"})
+      (let [resp (lifecycle/handle-collect tasks-for spawned-at-for {:agent_id "ling-r1"})]
+        (is (not (:isError resp)) (:text resp))
+        (is (= task (:task_id (body resp))) (:text resp))))))

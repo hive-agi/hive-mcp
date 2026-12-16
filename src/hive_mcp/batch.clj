@@ -270,7 +270,7 @@
       (if-not handler
         {:id id :tool tool :command command :success false
          :error (str "Tool not found: " tool)}
-        (let [meta-keys    #{:id :tool :depends_on :wave pd/entity-id-key}
+        (let [meta-keys    #{:id :tool :depends_on :wave :started-at-ms pd/entity-id-key}
               entity-id    (get op pd/entity-id-key)
               handler-args (-> (apply dissoc op meta-keys)
                                (cond-> (some? entity-id) (assoc :id entity-id))
@@ -334,8 +334,9 @@
    A spawn op is taken OUT of the delegated wave and run on hive-weave
    bounded-pmap under `spawn-worker-timeout`, because a :bx/j executor
    applies its own 30 s per-op timeout that a worktree spawn outlives.
-   Non-spawn ops keep the executor's timeout untouched. Results are returned
-   in input order."
+   Non-spawn ops keep the executor's timeout untouched. The two partitions run
+   CONCURRENTLY, so a spawn waiting 180 s on its worktree no longer holds the
+   wave's other ops. Results are returned in input order."
   [resolve-handler wave-ops]
   (let [exec-one (bound-fn* (partial execute-op resolve-handler))
         spawn-ops (filterv spawn-op? wave-ops)
@@ -344,12 +345,18 @@
                      (if-let [f (ext/get-extension :bx/j)]
                        (f ops exec-one)
                        (mapv exec-one ops)))
-        spawn-results (when (seq spawn-ops)
-                        (vec (wp/bounded-pmap
-                              {:concurrency 3 :timeout-ms (spawn-worker-timeout)}
-                              exec-one spawn-ops)))
-        other-results (when (seq other-ops)
-                        (vec (exec-other other-ops)))]
+        other-f (when (seq other-ops)
+                  (future (vec (exec-other other-ops))))
+        [spawn-results other-results]
+        (try
+          [(when (seq spawn-ops)
+             (vec (wp/bounded-pmap
+                   {:concurrency 3 :timeout-ms (spawn-worker-timeout)}
+                   exec-one spawn-ops)))
+           (when other-f @other-f)]
+          (finally
+            (when (and other-f (not (realized? other-f)))
+              (future-cancel other-f))))]
     (cond
       (empty? wave-ops) []
       (empty? spawn-ops) other-results
@@ -449,46 +456,83 @@
                                                ")"))
                                         broken-refs)))}))
 
-(def ^:dynamic *spawn-agent-lookup*
-  "Port for `lookup-spawned-agent`: (fn [agent-name] -> {:id :status} or nil).
-   nil means use the swarm registry."
-  nil)
-
 (defn- swarm-slave-row
-  "The registry row for AGENT-NAME, or nil. The swarm registry is an
-   extraction target the kernel may not require, so the query is resolved by
-   symbol at call time, as channel.lineage and tools.kanban.claim do; an
-   absent addon answers nil."
+  "The registry row whose `:slave/id` is exactly AGENT-NAME, or nil. The swarm
+   registry is an extraction target the kernel may not require, so the query is
+   resolved by symbol at call time, as channel.lineage and tools.kanban.claim
+   do; an absent addon answers nil.
+
+   EXACT `:slave/id` only. `get-slave-by-name-or-id` is deliberately NOT used:
+   it falls back to `get-slave-by-name` (an older row of a reused name) and then
+   to a keyword-overlap match of >= 50 % of the identifier's words, so a
+   timed-out spawn reported an unrelated or previous agent as its success."
   [agent-name]
   (when-let [get-slave (try (requiring-resolve
-                             'hive-mcp.swarm.datascript.queries/get-slave-by-name-or-id)
+                             'hive-mcp.swarm.datascript.queries/get-slave)
                             (catch Throwable _ nil))]
-    (get-slave agent-name)))
+    (get-slave (str agent-name))))
+
+(defn- row-spawn-ms
+  "Epoch ms of the spawn time ROW records: `:slave/spawned-at` (the immutable
+   stamp a spawn writes) first, else `:slave/created-at` (a Date or epoch ms).
+   nil when the row carries neither."
+  [row]
+  (let [t (and (map? row) (or (:slave/spawned-at row) (:slave/created-at row)))]
+    (cond
+      (instance? java.util.Date t) (.getTime ^java.util.Date t)
+      (number? t) (long t)
+      :else nil)))
+
+(defn- spawn-row-of?
+  "True when ROW is the registry row the spawn op for AGENT-NAME created: the
+   exact `:slave/id` AGENT-NAME, spawned at or after STARTED-MS (the ms the op
+   started running; a nil STARTED-MS skips the time bound).
+
+   The exact id keeps a fuzzy-matched row out; the spawn time keeps a PREVIOUS
+   run's row under the same, reused name out. Either one alone let a timed-out
+   spawn answer `success: true` naming an agent it never started."
+  [agent-name row started-ms]
+  (and (map? row)
+       (= agent-name (:slave/id row))
+       (or (nil? started-ms)
+           (some-> (row-spawn-ms row) (>= (long started-ms))))))
+
+(def ^:dynamic *spawn-agent-lookup*
+  "Port for `lookup-spawned-agent`: (fn [agent-name started-ms] -> the
+   registry row of the agent, or nil). nil means use the swarm registry. The
+   row is filtered by `spawn-row-of?` either way, so a port cannot answer an
+   unrelated or previous agent either."
+  nil)
 
 (defn- lookup-spawned-agent
-  "Boundary: the registry state of the agent a spawn op named, or nil when it
-   is not registered (or the swarm addon is absent)."
-  [agent-name]
+  "Boundary: the registry state of the agent a spawn op named, or nil when the
+   registry holds no row for THIS spawn (or the swarm addon is absent).
+
+   `started-ms` is when the op started running: only a row spawned at or after
+   it belongs to this op, so a previous run under the same name is not
+   reported."
+  [agent-name started-ms]
   (let [lookup (or *spawn-agent-lookup*
-                   (fn [nm]
-                     (let [row (swarm-slave-row nm)]
-                       (when row
-                         {:id     (:slave/id row)
-                          :name   (:slave/name row)
-                          :status (:slave/status row)}))))]
+                   (fn [nm _started-ms] (swarm-slave-row nm)))]
     (try
       (when-not (str/blank? (str agent-name))
-        (lookup agent-name))
+        (let [row (lookup agent-name started-ms)]
+          (when (spawn-row-of? agent-name row started-ms)
+            {:id     (:slave/id row)
+             :name   (:slave/name row)
+             :status (:slave/status row)})))
       (catch Exception _ nil))))
 
 (defn- normalize-exec-result
   "Pair each input op with its executor result; when the executor
    returned `nil` (worker timeout), synthesise a result carrying the op's id.
-   For an agent spawn op whose agent the registry now holds, answer that
+
+   For an agent spawn op whose OWN agent the registry now holds — the exact
+   `:slave/id`, spawned at or after the op's `:started-at-ms` — answer that
    agent's state with a note and keep the op a success (the spawn did run);
-   otherwise it is a failure that names `agent status` so the caller can
-   check whether the agent is up. Back-fills `:id` from the op when a result
-   lacks one."
+   otherwise it is a failure that names `agent status` so the caller can check
+   whether the agent is up. Back-fills `:id` from the op when a result lacks
+   one."
   [op exec-result]
   (cond
     (nil? exec-result)
@@ -497,7 +541,7 @@
                 :command   (:command op)
                 :timed-out true}
           agent (when (spawn-op? op)
-                  (lookup-spawned-agent (:name op)))]
+                  (lookup-spawned-agent (:name op) (:started-at-ms op)))]
       (if agent
         (assoc base
                :success true
@@ -571,13 +615,18 @@
              (mapv (fn [[_ op]] op)))
 
         resolved-ops (mapv #(resolve-op-refs % all-results) executable-ops)
-        raw-results  (execute-wave resolve-handler resolved-ops)
+        ;; :started-at-ms is the moment this wave starts: the registry row a
+        ;; timed-out spawn looks up must be at or after it, so a row of a
+        ;; previous run under the same (reused) name is never reported.
+        started-ms   (System/currentTimeMillis)
+        launched-ops (mapv #(assoc % :started-at-ms started-ms) resolved-ops)
+        raw-results  (execute-wave resolve-handler launched-ops)
         ;; Pair input ops with executor outputs by index so a nil result
         ;; (worker timeout) is synthesized into a failed entry carrying
         ;; the input op's id — preserves :total invariant.
         exec-results (mapv (fn [op raw]
                              (enrich-op-result (normalize-exec-result op raw)))
-                           executable-ops raw-results)]
+                           launched-ops raw-results)]
     (into (into dep-skip-results broken-ref-results) exec-results)))
 
 ;; =============================================================================
