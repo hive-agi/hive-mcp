@@ -175,6 +175,44 @@
                        [{:name "absent-tool" :handler (constantly :x)}]))
               "a tool with no dispatch entry is not reported"))))))
 
+(deftest unclaimed-addon-tool-never-displaces-core-dispatch
+  (testing "An addon tool sharing a :multi/core name WITHOUT a claim is a clash: not a divergence, never re-seated, reported naming both owners"
+    (with-fresh-registry
+      (fn []
+        (r-tools/reset-for-test!)
+        (let [core-fn (fn [_] :core)
+              addon-fn (fn [_] :addon)]
+          (r-tools/register! :multi/core "transcript" {:handler core-fn})
+          (r-tools/register! :multi/core "claimed" {:handler core-fn})
+          (let [surface [{:name "transcript" :handler addon-fn :addon-source "hive.agent"}
+                         {:name "claimed" :handler addon-fn :addon-source "hive.agent" :addon-claim true}]]
+            (is (= ["claimed"] (mapv :tool (registry/dispatch-divergences surface)))
+                "only the claimed name diverges")
+            (is (= [{:tool "transcript" :kept-owner :multi/core :rejected-owner "hive.agent"}]
+                   (registry/dispatch-clashes surface))
+                "the clash names both owners")
+            (is (= ["claimed"] (registry/reconcile-core-dispatch! surface))
+                "reconcile re-seats the claim only")
+            (is (identical? core-fn (:handler (r-tools/lookup "transcript")))
+                "the first owner's handler survives a reconcile (a reload)")
+            (is (= :multi/core (:owner (r-tools/lookup "transcript"))))
+            (is (identical? addon-fn (:handler (r-tools/lookup "claimed"))))
+            (is (empty? (registry/dispatch-clashes [{:name "transcript" :handler core-fn :addon-source "hive.agent"}]))
+                "the same handler is no clash")
+            (is (empty? (registry/dispatch-clashes [{:name "transcript" :handler addon-fn}]))
+                "a tool with no addon source is core/composite, never a clash")))))))
+
+(deftest same-owner-addon-reload-still-replaces
+  (testing "An addon that owns its multi entry replaces it on re-registration; a different addon cannot take it"
+    (with-fresh-registry
+      (fn []
+        (r-tools/reset-for-test!)
+        (is (= :ok (r-tools/register! "hive.agent" "own" {:handler (constantly :v1)})))
+        (is (= :replaced (r-tools/register! "hive.agent" "own" {:handler (constantly :v2)})))
+        (is (= :v2 ((:handler (r-tools/lookup "own")))))
+        (is (= :conflict (r-tools/register! "other.addon" "own" {:handler (constantly :nope)})))
+        (is (= "hive.agent" (:owner (r-tools/lookup "own"))))))))
+
 (deftest verbs-conflict-policy
   (testing "Verb registry: ok → replaced → conflict"
     (with-fresh-registry

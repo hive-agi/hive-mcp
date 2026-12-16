@@ -3,7 +3,7 @@
   :in ([{:name "c"}] [])},
  :case-1
  {:out
-  {:installed [{:name "c", :addon-source :z}],
+  {:installed [{:name "c", :addon-source :z, :addon-claim true}],
    :refused
    [{:addon-id :z, :tool "d", :reason :shadows-core, :holder :core}],
    :claims [{:addon-id :z, :tool "c", :how :declared, :over :core}]},
@@ -64,9 +64,15 @@
  :case-5
  {:out
   {:installed
-   [{:name "a", :addon-source :y}
-    {:name "d", :consolidated false, :addon-source :y}
-    {:name "b", :consolidated nil, :addon-source :y}],
+   [{:name "a", :addon-source :y, :addon-claim true}
+    {:name "d",
+     :consolidated false,
+     :addon-source :y,
+     :addon-claim true}
+    {:name "b",
+     :consolidated nil,
+     :addon-source :y,
+     :addon-claim true}],
    :refused
    [{:addon-id :y, :tool "a", :reason :duplicate, :holder :y}],
    :claims
@@ -96,7 +102,8 @@
  :case-7
  {:out
   {:installed
-   [{:name "c", :addon-source :x} {:name "a", :addon-source :x}],
+   [{:name "c", :addon-source :x, :addon-claim true}
+    {:name "a", :addon-source :x, :addon-claim true}],
    :refused [],
    :claims
    [{:addon-id :x, :tool "c", :how :declared, :over :addon}
