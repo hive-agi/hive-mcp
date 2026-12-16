@@ -16,10 +16,12 @@
 
    Thread safety: All operations are atomic via atom + swap!.
    Idempotent: Re-registering the same key replaces silently."
-  (:require [hive-mcp.protocols.registry :as reg]
+  (:require [hive-mcp.extensions.tool-clash :as tool-clash]
+            [hive-mcp.protocols.registry :as reg]
             [malli.core :as m]
             [hive-addon.registry.commands :as addon-cmds]
             [hive-addon.tool-contract :as tool-contract]
+            [taoensso.timbre :as log]
             [hive-mcp.extensions.departures :as departures]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -300,6 +302,27 @@
 ;; Tool Registry (dynamic MCP tool definitions)
 ;; =============================================================================
 
+(defn- core-owner-of
+  "The owner that already holds TOOL-NAME in the `multi` dispatch registry,
+   when that owner is a core one (:multi/core — a consolidated core tool such
+   as `transcript`). nil otherwise: no entry, or an addon-owned one.
+
+   Soft-resolved at call time, so the kernel's extensions segment takes no
+   load-time dependency on multi (and a JVM with no multi registry loaded
+   answers nil rather than failing)."
+  [tool-name]
+  (try
+    (when-let [lookup (requiring-resolve 'hive-mcp.multi.registry.tools/lookup)]
+      (when-let [entry (lookup tool-name)]
+        (let [o (:owner entry)]
+          (when (= :multi/core o) o))))
+    (catch Throwable _ nil)))
+
+(def ^:dynamic *core-owner-fn*
+  "Port: (fn [tool-name] owner-or-nil) naming the core owner that already
+   holds TOOL-NAME in the `multi` dispatch registry. Tests rebind it."
+  core-owner-of)
+
 (defn register-tool!
   "Register a full MCP tool definition for dynamic discovery.
    Tool-def must have :handler (ifn?) and satisfy the MCP root tool contract
@@ -307,29 +330,110 @@
    :inputSchema of type \"object\" with a :properties map, which may be empty
    for a zero-argument tool (hive-addon 1.1.11). Throws ex-info
    {:type :hive-addon/root-tool-contract} otherwise; nothing is registered.
-   Thread-safe, idempotent. Last-write-wins by tool name."
-  [tool-def]
-  {:pre [(ifn? (:handler tool-def))]}
-  (tool-contract/assert-root-tool! tool-def)
-  (reg/reg-put! tool-slot (:name tool-def) tool-def)
-  (:name tool-def))
 
-(m/=> register-tool! [:=> [:cat :any] :string])
+   OWNERSHIP: one name has one owner at a time, decided by
+   `hive-mcp.extensions.tool-clash/admit`:
+     - a reload of the SAME owner replaces its own claim (:replaced);
+     - the host (`tool-clash/host-owner`) may take any name, and an addon
+       never takes a name the host holds;
+     - a name a `:multi/core` dispatch entry already holds stays with the
+       core: the addon's tool is REFUSED (:conflict), nothing registered, and a
+       WARN names both owners — a live hive-agent reload can no longer
+       displace `multi tool=transcript` (friction 20261214121319-2d502239);
+     - two consolidated COMMAND tools (a `command` enum in the schema) SHARE
+       the name: their commands merge, each routing to its own owner
+       (:merged);
+     - otherwise the FIRST owner keeps the name (:conflict), logged.
+
+   Returns the tool name (unchanged, so callers that ignore the outcome keep
+   working). Thread-safe."
+  ([tool-def] (register-tool! tool-clash/host-owner tool-def))
+  ([owner tool-def]
+   {:pre [(ifn? (:handler tool-def))]}
+   (tool-contract/assert-root-tool! tool-def)
+   (let [name    (:name tool-def)
+         outcome (atom nil)]
+     (loop []
+       (let [before  (reg/reg-snapshot tool-slot)
+              claims  (:claims (get before name))
+              res     (tool-clash/admit claims owner tool-def
+                                        {:core-owner (*core-owner-fn* name)})
+              after   (if (empty? (:claims res))
+                        (dissoc before name)
+                        (assoc before name {:claims (:claims res)
+                                            :def    (tool-clash/effective-def (:claims res))}))]
+         ;; tool-slot is an IRegistry over an atom: CAS through the protocol's
+         ;; state so two registrations cannot interleave between admit and put.
+         (let [state (:state tool-slot)]
+           (if (compare-and-set! state before after)
+             (reset! outcome res)
+             (recur)))))
+     (let [{:keys [outcome clash]} @outcome]
+       (when clash
+         (let [detail (assoc clash :outcome outcome)]
+           (case (:resolution clash)
+             ;; a refusal of an addon by the core, or by an earlier addon: LOUD
+             (:core-kept :kept-first)
+             (log/warn "[extensions.registry] tool name clash: one MCP tool name, two owners — the first owner keeps it" detail)
+             ;; two consolidated command tools share the name by design
+             :merged-commands
+             (log/info "[extensions.registry] tool name clash: two consolidated command tools share the name; their commands merge" detail)
+             ;; the host's own builders seat the surface over an addon's tool
+             :host-override
+             (log/debug "[extensions.registry] tool name clash: the host takes the name from an addon" detail)))))
+     name)))
+
+(m/=> register-tool!
+      [:function
+       [:=> [:cat :any] :string]
+       [:=> [:cat [:or :string :keyword] :any] :string]])
 
 (defn get-registered-tools
-  "Return seq of all dynamically registered tool definitions."
+  "Return seq of all dynamically registered tool definitions: one per name, the
+   owner-resolved effective def (a merged def for a name two consolidated
+   command tools share)."
   []
-  (vals (reg/reg-snapshot tool-slot)))
+  (mapv :def (vals (reg/reg-snapshot tool-slot))))
 
 (m/=> get-registered-tools [:=> [:cat] [:maybe [:sequential :map]]])
 
-(defn deregister-tool!
-  "Remove a dynamically registered tool by name. Returns the name."
+(defn tool-claims
+  "The claims held on TOOL-NAME: [{:owner :def} ...] in registration order, or
+   [] when nobody holds it. Diagnostics and tests."
   [tool-name]
-  (reg/reg-remove! tool-slot tool-name)
-  tool-name)
+  (or (:claims (get (reg/reg-snapshot tool-slot) tool-name)) []))
 
-(m/=> deregister-tool! [:=> [:cat [:maybe :string]] [:maybe :string]])
+(m/=> tool-claims [:=> [:cat [:maybe :string]] [:vector :map]])
+
+(defn deregister-tool!
+  "Remove a dynamically registered tool by name. With OWNER, withdraw only
+   that owner's claim (a merged partner or the host keeps the name; a name
+   left with no claim disappears). Returns the name."
+  ([tool-name] (deregister-tool! nil tool-name))
+  ([owner tool-name]
+   (loop []
+     (let [before (reg/reg-snapshot tool-slot)
+           claims (:claims (get before tool-name))
+           left   (if claims (tool-clash/withdraw claims owner) [])
+           after  (if (empty? left)
+                    (dissoc before tool-name)
+                    (assoc before tool-name {:claims left
+                                             :def (tool-clash/effective-def left)}))]
+       (if (compare-and-set! (:state tool-slot) before after)
+         tool-name
+         (recur))))))
+
+(m/=> deregister-tool!
+      [:function
+       [:=> [:cat [:maybe :string]] [:maybe :string]]
+       [:=> [:cat [:maybe [:or :string :keyword]] [:maybe :string]] [:maybe :string]]])
+
+(defn tool-owners
+  "The owners holding TOOL-NAME, in registration order."
+  [tool-name]
+  (mapv :owner (tool-claims tool-name)))
+
+(m/=> tool-owners [:=> [:cat [:maybe :string]] [:vector [:or :string :keyword]]])
 
 (defn clear-all-tools!
   "Remove all tool registrations. Intended for testing only."
