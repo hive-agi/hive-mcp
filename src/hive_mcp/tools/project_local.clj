@@ -83,6 +83,21 @@
 
 (m/=> project-root [:=> [:cat :string] :string])
 
+(def ^:private vessel-never-ran
+  "Vessel failures proving the op never ran in an editor: no vessel
+   registered, the bridge did not load, or no daemon answered. Every op that
+   falls back on this is a read, so answering it locally is safe."
+  #"(?i)capability-unavailable|bridge entrypoints failed to load|circuit breaker open|can't find socket|connection refused|server did not respond|socket.*not available|cannot run program")
+
+(defn editor-absent?
+  "Pure: true when the vessel ENVELOPE shows no editor ran the op (see
+   `vessel-never-ran`), so the editor-free backend should answer it instead.
+   An editor that answered, even with an error, is not absent."
+  [{:keys [success error]}]
+  (boolean (and (not success) (re-find vessel-never-ran (str error)))))
+
+(m/=> editor-absent? [:=> [:cat [:maybe :map]] :boolean])
+
 (def ^:private type-markers
   [["package.json" "npm"] ["Cargo.toml" "cargo"] ["go.mod" "go-mod"]
    ["deps.edn" "clojure-deps"] ["project.clj" "leiningen"]
@@ -162,6 +177,7 @@
      :in-project true
      :backend "local"}))
 
+<<<<<<< HEAD
 (m/=> info-map
       [:=> [:cat [:maybe [:map [:directory {:optional true} [:maybe :string]]
                          [:pattern {:optional true} [:maybe :string]]
@@ -170,6 +186,9 @@
         [:name :string] [:root :string] [:type :string]
         [:extended-types ExtendedTypes] [:file-count nat-int?]
         [:in-project :boolean] [:backend [:= "local"]]]])
+=======
+(m/=> info-map [:=> [:cat [:maybe :map]] :map])
+>>>>>>> b2a62593 (feat(editor-free): wrap context and .hive-project.edn generation with no editor)
 
 (defn- files* [{:keys [pattern] :as op}]
   (let [fs (list-files (project-root (start-dir op)))]
@@ -204,13 +223,25 @@
          (take max-search-results)
          vec)))
 
+(defn recent-files
+  "The RECENT-COUNT most recently modified project files of DIR (a directory
+   path), relative to its project root, newest first. Pure over the
+   filesystem: there is no visit history without an editor."
+  ([dir] (recent-files dir recent-count))
+  ([dir n]
+   (let [root (project-root (str dir))]
+     (->> (list-files root)
+          (map (fn [f] [f (.lastModified (io/file root f))]))
+          (sort-by second >)
+          (take n)
+          (mapv first)))))
+
+(m/=> recent-files [:function
+                    [:=> [:cat :string] [:vector :string]]
+                    [:=> [:cat :string :int] [:vector :string]]])
+
 (defn- recent* [op]
-  (let [root (project-root (start-dir op))]
-    (->> (list-files root)
-         (map (fn [f] [f (.lastModified (io/file root f))]))
-         (sort-by second >)
-         (take recent-count)
-         (mapv first))))
+  (recent-files (start-dir op)))
 
 (defn- list-projects* [_]
   (->> (tree/query-all-projects)
