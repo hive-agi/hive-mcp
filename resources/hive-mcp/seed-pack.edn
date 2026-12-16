@@ -1,0 +1,26 @@
+;; The hive seed pack: hive's operating knowledge, shipped with hive-mcp.
+;;
+;; Each skill is a Claude Code style skill file (YAML front matter + markdown)
+;; at resources/<:skill/path>. Front matter keys: name, description, primer
+;; (one imperative line, at most 160 chars, read by the ling primer), and a
+;; `memory` block naming the entry the skill becomes and the operator entries
+;; it maps to. `memory seed` imports the pack into memory + KG (hive-mcp.seed);
+;; readers fall back to these files when memory is not live.
+;;
+;; Bump :pack/version whenever a skill body changes: the seed report names the
+;; version that wrote each entry. The classpath resources below are the whole
+;; contract (hive-agent's skill-pack primer source reads them without
+;; depending on hive-mcp).
+{:pack/version "1"
+ :pack/project-id "hive"
+ :pack/hub {:id          "seed-hive-memory-map"
+            :title       "Hive operating knowledge (seed pack hub)"
+            :maps-to     ["20261008223128-6cd36e91" "20261206233737-45846153"]}
+ :pack/skills
+ [{:skill/name "tools-tour"        :skill/path "hive-mcp/skills/tools-tour/SKILL.md"}
+  {:skill/name "carto-editing"     :skill/path "hive-mcp/skills/carto-editing/SKILL.md"}
+  {:skill/name "repl-and-ports"    :skill/path "hive-mcp/skills/repl-and-ports/SKILL.md"}
+  {:skill/name "git-and-shipping"  :skill/path "hive-mcp/skills/git-and-shipping/SKILL.md"}
+  {:skill/name "kanban-and-memory" :skill/path "hive-mcp/skills/kanban-and-memory/SKILL.md"}
+  {:skill/name "swarm-and-lings"   :skill/path "hive-mcp/skills/swarm-and-lings/SKILL.md"}
+  {:skill/name "guards"            :skill/path "hive-mcp/skills/guards/SKILL.md"}]}
