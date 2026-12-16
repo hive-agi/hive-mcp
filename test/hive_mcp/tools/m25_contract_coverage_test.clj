@@ -53,7 +53,12 @@
     ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
     ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56;
     ;; + resume-task-id (spawn, with its m/=> contract): 57.
-    (is (= 57 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; FB-2 (spawn preflight / dry_run) adds 8 contracted public fns in
+    ;; tools.agent.spawn (provider-backend, backend-provider-refusal,
+    ;; credential-message, vessel-need, accepted-modes, accepted-mode?,
+    ;; admission-verdict, route-why) and retires editor-preflight-refusal's
+    ;; companion; the tree now holds 65 public defns: 65 == covered.
+    (is (= 65 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)
