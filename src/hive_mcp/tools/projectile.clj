@@ -1,10 +1,10 @@
 (ns hive-mcp.tools.projectile
-  "Projectile integration handlers for MCP.
+  "Project verb handlers for MCP: info, files, find, search, recent, list.
 
-   Provides project management capabilities through Emacs projectile,
-   including project info, file listing, search, and navigation.
-
-   Requires the hive-mcp-projectile addon to be loaded in Emacs."
+   With an editor vessel (Emacs + the hive-mcp-projectile addon) they are
+   answered by projectile. With no editor they are answered by
+   `hive-mcp.tools.project-local` (git, ripgrep/grep, the filesystem), so no
+   editor is required."
   (:require [hive-mcp.context.request :as ctx]
             [hive-mcp.tools.core :refer [mcp-error]]
             [taoensso.timbre :as log]
@@ -23,10 +23,32 @@
 ;; Projectile Integration Handlers (requires hive-mcp-projectile addon)
 ;; =============================================================================
 
+(def ^:private vessel-never-ran
+  "Vessel failures proving the op never ran in an editor: no vessel
+   registered, the bridge did not load, or no daemon answered. Every
+   projectile op is a read, so answering it locally after one of these is safe."
+  #"(?i)capability-unavailable|bridge entrypoints failed to load|circuit breaker open|can't find socket|connection refused|server did not respond|socket.*not available|cannot run program")
+
+(defn editor-absent?
+  "Pure: true when the vessel ENVELOPE shows no editor ran the op (see
+   `vessel-never-ran`), so the editor-free backend should answer it."
+  [{:keys [success error]}]
+  (boolean (and (not success) (re-find vessel-never-ran (str error)))))
+
+(m/=> editor-absent? [:=> [:cat [:maybe :map]] :boolean])
+
 (defn- dispatch-projectile
-  "Dispatch a closed projectile op; keep the MCP text/error envelope."
+  "Dispatch a closed projectile op; keep the MCP text/error envelope.
+   The editor vessel answers first (projectile, when Emacs runs); when no
+   editor ran it, `hive-mcp.tools.project-local` answers from git and the
+   filesystem, so the verb works with no editor at all."
   [op]
-  (let [{:keys [success result error]} (svc/invoke :vessel :dispatch op nil)]
+  (let [vessel (svc/invoke :vessel :dispatch op nil)
+        {:keys [success result error]}
+        (if (editor-absent? vessel)
+          (do (log/info "project op: no editor answered, using the local backend" {:op (:op op)})
+              ((requiring-resolve 'hive-mcp.tools.project-local/dispatch) op))
+          vessel)]
     (if success
       {:type "text" :text result}
       (mcp-error (str "Error: " error)))))
