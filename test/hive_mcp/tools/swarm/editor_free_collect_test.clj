@@ -28,15 +28,56 @@
 
 (defn- write-transcript!
   "Write a two-entry JSONL transcript for AGENT-ID: a user turn and one final
-   assistant report carrying RUN-ID."
-  [agent-id run-id final-text]
-  (let [f (io/file transcript-dir (str agent-id ".jsonl"))]
-    (.mkdirs (.getParentFile f))
-    (spit f (str/join "\n"
-                      [(json/write-str {"role" "user" "turn" 1 "content" "do the thing"})
-                       (json/write-str {"role" "assistant" "turn" 2 "content" final-text
-                                        "run-id" run-id})]))
-    f))
+   assistant report carrying RUN-ID, both stamped AT (epoch ms, default now)."
+  ([agent-id run-id final-text]
+   (write-transcript! agent-id run-id final-text (System/currentTimeMillis)))
+  ([agent-id run-id final-text at]
+   (let [f (io/file transcript-dir (str agent-id ".jsonl"))]
+     (.mkdirs (.getParentFile f))
+     (spit f (str/join "\n"
+                       [(json/write-str {"role" "user" "turn" 1 "content" "do the thing"
+                                         "timestamp" at})
+                        (json/write-str {"role" "assistant" "turn" 2 "content" final-text
+                                         "run-id" run-id "timestamp" at})]))
+     f)))
+
+(deftest a-second-dispatch-never-answers-the-previous-run
+  (testing "entries older than the task's dispatch are another run's: pending, not its text"
+    (let [old-run {:read (fn [_] (r/ok [{:role "user" :turn 1 :content "first task" :timestamp 1000}
+                                        {:role "assistant" :turn 2 :content "FIRST run report"
+                                         :run-id "run-1" :timestamp 2000}]))
+                   :report insight/final-report
+                   :running? (constantly false)
+                   :in-window? insight/entry-in-window?}]
+      (is (nil? (collect/headless-run-result "ling-a" (assoc old-run :since-ms 5000)))
+          "dispatched at 5000, every entry is older: no result yet")
+      (is (= "FIRST run report"
+             (:result (collect/headless-run-result "ling-a" (assoc old-run :since-ms 1000))))
+          "the same entries answer the task they were written for")))
+
+  (testing "an idle ling whose new run only called tools so far is not finished"
+    (let [mid {:read (fn [_] (r/ok [{:role "user" :turn 1 :content "t" :timestamp 6000}
+                                    {:role "assistant" :turn 2 :content "looking"
+                                     :tool_calls [{:name "read" :arguments "{}"}]
+                                     :timestamp 6001}]))
+               :report insight/final-report
+               :running? (constantly false)
+               :in-window? insight/entry-in-window?
+               :since-ms 5000}]
+      (is (nil? (collect/headless-run-result "ling-a" mid)))))
+
+  (testing "end to end: dispatch after a finished run on disk collects as pending"
+    (let [ling-id (str "headless-ling-" (random-uuid))
+          file    (write-transcript! ling-id "run-old" "old report"
+                                     (- (System/currentTimeMillis) 60000))]
+      (try
+        (channel/record-dispatched-task! ling-id)
+        (let [resp (collect/handle-swarm-collect {:task_id ling-id :timeout_ms 300})
+              p    (body resp)]
+          (is (not= "old report" (:result p)) "the previous run's text is never the answer")
+          (is (not= "completed" (:status p)))
+          (is (= "timeout" (:status p)) "still pending for the new task"))
+        (finally (.delete file))))))
 
 (def ^:private a-run
   "Ports over a fixed transcript: one ling, one finished run."
@@ -70,10 +111,12 @@
 (deftest a-real-transcript-on-disk-answers-collect
   (testing "the operator's case: a dispatched headless id whose journal entry never landed"
     (let [ling-id (str "headless-ling-" (random-uuid))
-          file    (write-transcript! ling-id "run-on-disk" "on disk report")]
+          ;; a spawn registers the task under the ling id it starts, then
+          ;; the run writes its transcript
+          _       (channel/record-dispatched-task! ling-id)
+          file    (write-transcript! ling-id "run-on-disk" "on disk report"
+                                     (+ 1 (System/currentTimeMillis)))]
       (try
-        ;; a spawn registers the task under the ling id it starts
-        (channel/record-dispatched-task! ling-id)
         (let [t0   (System/currentTimeMillis)
               resp (collect/handle-swarm-collect {:task_id ling-id :timeout_ms 30000})
               p    (body resp)

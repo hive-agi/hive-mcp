@@ -6,10 +6,17 @@
    vessel would answer `Swarm host unavailable`; these pin the headless
    answer instead."
   (:require [clojure.data.json :as json]
+            [clojure.string]
+            [hive-mcp.tools.swarm.dispatch]
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.tools.swarm.core :as core]
             [hive-mcp.tools.swarm.status :as status]
             [hive-mcp.tools.agent.lifecycle :as lifecycle]
+            [hive-mcp.tools.agent.helpers :as helpers]
+            [hive-mcp.swarm.datascript.queries :as queries]
+            [hive-mcp.swarm.registry :as registry]
+            [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-spi.addon.headless :as headless]
             [hive-spi.editor.services :as svc]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -32,6 +39,16 @@
      (testing "with no :vessel registered, availability answers false and asks nobody"
        (is (false? (core/vessel-registered?)))
        (is (false? (core/swarm-addon-available?)))))))
+
+(deftest swarm-dispatch-without-an-editor-points-to-agent-dispatch
+  (without-vessel
+   (fn []
+     (let [resp ((requiring-resolve 'hive-mcp.tools.swarm.dispatch/handle-swarm-dispatch)
+                 {:slave_id "ling-a" :prompt "hi"})]
+       (testing "the error is honest and names the headless route"
+         (is (:isError resp))
+         (is (clojure.string/includes? (:text resp) "Swarm host unavailable"))
+         (is (clojure.string/includes? (:text resp) "agent dispatch")))))))
 
 (deftest headless-broadcast-routes-through-the-delivery-chain
   (testing "every registry ling is delivered to once through the injected delivery port"
@@ -103,10 +120,63 @@
          (is (not (:isError resp)))
          (is (contains? #{"registry" "empty-headless" "empty"} (:source parsed))))))))
 
+(defn- stub-backend
+  "A headless backend answering STATUS-BY-ID for headless-status."
+  [status-by-id]
+  (reify headless/IHeadlessBackend
+    (headless-id [_] :stub)
+    (headless-spawn! [_ _ _] nil)
+    (headless-dispatch! [_ _ _] nil)
+    (headless-status [_ ctx _] (when-let [s (get status-by-id (:id ctx))]
+                                 {:slave/id (:id ctx) :slave/status s}))
+    (headless-kill! [_ _] nil)
+    (headless-interrupt! [_ _] nil)))
+
+(def ^:private dead-pid
+  "A pid no process holds (above the kernel's pid_max)."
+  99999999)
+
+(defn- run-cleanup
+  "handle-cleanup over registry ROWS with no editor answering and BACKEND as
+   the only headless backend. Answers [parsed-response removed-ids]. The rows
+   are fixtures: the live swarm registry is never read or written."
+  [rows backend]
+  (let [removed (atom [])]
+    (with-redefs [queries/get-all-slaves                 (constantly rows)
+                  helpers/query-elisp-lings              (constantly nil)
+                  registry/remove-slave!                 #(swap! removed conj %)
+                  headless-registry/get-headless-backend (fn [mode] (when (= :stub mode) backend))]
+      [(body (lifecycle/handle-cleanup {})) @removed])))
+
 (deftest cleanup-runs-headless-without-a-vessel
-  (testing "cleanup with no vessel reports an envelope, never a vessel gate"
-    (without-vessel
-     (fn []
-       (let [resp (lifecycle/handle-cleanup {})]
-         (is (map? resp))
-         (is (contains? resp :text)))))))
+  (let [self-pid (.pid (java.lang.ProcessHandle/current))
+        rows     [{:slave/id "live-pid"  :slave/depth 1 :ling/spawn-mode :claude
+                   :slave/process-pid self-pid}
+                  {:slave/id "aborting"  :slave/depth 1 :ling/spawn-mode :stub}
+                  {:slave/id "running"   :slave/depth 1 :ling/spawn-mode :stub}
+                  {:slave/id "finished"  :slave/depth 1 :ling/spawn-mode :stub}
+                  {:slave/id "orphan"    :slave/depth 1 :ling/spawn-mode :claude
+                   :slave/process-pid dead-pid}
+                  {:slave/id "no-trace"  :slave/depth 1 :ling/spawn-mode :vterm}]
+        backend  (stub-backend {"aborting" :aborting "running" :running "finished" :done})
+        [resp removed] (run-cleanup rows backend)]
+    (testing "with no vessel the answer says so and is not a vessel gate"
+      (is (true? (:success resp)))
+      (is (= "absent" (:vessel resp))))
+    (testing "a ling whose recorded :slave/process-pid is alive survives"
+      (is (not-any? #{"live-pid"} removed)))
+    (testing "a hive-agent ling still :aborting (its loop finishing a turn) survives"
+      (is (not-any? #{"aborting"} removed)))
+    (testing "a running ling survives"
+      (is (not-any? #{"running"} removed)))
+    (testing "truly orphaned rows (dead pid, terminal backend status, no trace) are removed"
+      (is (= #{"orphan" "finished" "no-trace"} (set removed)))
+      (is (= 3 (:orphans-removed resp))))))
+
+(deftest backed-status-treats-the-unknown-as-alive
+  (is (true? (lifecycle/backed-status? :aborting)))
+  (is (true? (lifecycle/backed-status? :idle)))
+  (is (true? (lifecycle/backed-status? :some-new-status)))
+  (is (false? (lifecycle/backed-status? :done)))
+  (is (false? (lifecycle/backed-status? :killed)))
+  (is (false? (lifecycle/backed-status? nil))))

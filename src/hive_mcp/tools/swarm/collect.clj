@@ -208,14 +208,37 @@
                    (when-let [backend (and mode (backend-for mode))]
                      (= :running (:slave/status (status-fn backend {:id ling-id} nil)))))))))))
 
-(defn- event-from-entries
+(defn- in-window-fn
+  "The entry window predicate (fn [entry since-ms] -> bool), resolved late from
+   the transcript insight namespace: the same `entry-in-window?` the
+   transcript find verbs bound their reads with. An entry with no timestamp is
+   outside any window. nil when the namespace is not on the classpath."
+  []
+  (late-var "hive-mcp.agent.transcript-insight" :entry-in-window?))
+
+(defn entries-since
+  "Pure: the transcript ENTRIES written at or after SINCE-MS, read through
+   IN-WINDOW? (fn [entry since-ms] -> bool). A nil SINCE-MS keeps every entry.
+   This is what binds a collected result to the task it answers: entries older
+   than the task's dispatch belong to an earlier run of the same ling, and an
+   entry that carries no timestamp cannot be shown to be newer, so it is
+   dropped too."
+  [entries since-ms in-window?]
+  (if (nil? since-ms)
+    (vec entries)
+    (filterv #(in-window? % since-ms) entries)))
+
+(defn event-from-entries
   "Pure: the journal-shaped event for a FINISHED run, read from its transcript
    ENTRIES through REPORT (a `final-report` fn). nil when the transcript holds
-   no final assistant text. `:chat-point` is attached when the report names
-   the run, so a coordinator can resume it."
+   no final assistant text, or when its last assistant turn only called tools
+   (:ending \"tool-calls\": the run is mid-work, so its last text is not the
+   result). `:chat-point` is attached when the report names the run, so a
+   coordinator can resume it."
   [agent-id entries report]
   (let [rep (report agent-id entries)]
-    (when (:final-text rep)
+    (when (and (:final-text rep)
+               (not= "tool-calls" (:ending rep)))
       (cond-> {:status   "completed"
                :result   (:final-text rep)
                :slave-id agent-id}
@@ -229,46 +252,74 @@
    transcript when the event journal holds nothing for TASK-ID.
 
    A headless run that ended before its journal write landed (or whose journal
-   entry was evicted) used to leave `collect` polling to its timeout — the
+   entry was evicted) used to leave `collect` polling to its timeout: the
    operator's `agent collect task_id=<headless task>` answer was 'Collection
    timed out ... (via: jvm-poll)' for a run that had completed. The transcript
    store still holds the run: its final report IS the result.
 
+   BOUND TO THE TASK. One transcript holds every run of a ling, so only the
+   entries written at or after the task's dispatch (`:since-ms`, by default
+   `channel/dispatched-at`) are read; the same time bound agent collect puts
+   on a ling's task rows (tools.agent.lifecycle/current-run-tasks). A ling
+   dispatched again after a finished run therefore answers nil (still
+   pending), never the previous run's final text. A task with no recorded
+   dispatch time is unbounded (a transcript-only id).
+
    TASK-ID is resolved to a ling id through the task row, else taken to BE the
    ling id (a spawn registers its task under the ling id it starts). Answers a
    journal-shaped event map {:status :result :slave-id :chat-point}, or nil
-   when no transcript answers or the ling is still running (its transcript is
-   mid-write, so its last text is not a finished result).
+   when no transcript answers, nothing was written since the dispatch, or the
+   ling is still running (its transcript is mid-write, so its last text is not
+   a finished result).
 
-   Ports (:task-ling :read :report :running?) are injected for a caller that
-   has them; by default the swarm registry task row, the transcript store and
-   the headless backend liveness, all resolved late so this namespace carries
-   no load edge to any of them."
+   Ports (:task-ling :read :report :running? :in-window? :since-ms) are
+   injected for a caller that has them; by default the swarm registry task
+   row, the transcript store, the headless backend liveness and the dispatch
+   registry, all resolved late so this namespace carries no load edge to any
+   of them."
   ([task-id] (headless-run-result task-id {:default? true}))
-  ([task-id {:keys [task-ling read report running?] :as opts}]
-   (let [ports    (or (when (and read report) {:read read :report report})
-                      (transcript-ports))
-         running? (or running? (when (:default? opts) ling-running?))
-         ling-id  (or (when task-ling (task-ling task-id))
-                      (task->ling-id task-id)
-                      (some-> task-id str not-empty))]
-     (when (and ports (:read ports) (:report ports) ling-id)
+  ([task-id {:keys [task-ling read report running? in-window?] :as opts}]
+   (let [ports      (or (when (and read report) {:read read :report report})
+                        (transcript-ports))
+         running?   (or running? (when (:default? opts) ling-running?))
+         since-ms   (if (contains? opts :since-ms)
+                      (:since-ms opts)
+                      (channel/dispatched-at task-id))
+         in-window? (or in-window? (in-window-fn))
+         ling-id    (or (when task-ling (task-ling task-id))
+                        (task->ling-id task-id)
+                        (some-> task-id str not-empty))]
+     (when (and ports (:read ports) (:report ports) ling-id
+                (or (nil? since-ms) in-window?))
        (when-not (and running? (running? ling-id))
          (rescue nil
                  (let [entries-res ((:read ports) ling-id)]
                    (when (r/ok? entries-res)
-                     (event-from-entries ling-id (:ok entries-res) (:report ports))))))))))
+                     (let [entries (entries-since (:ok entries-res) since-ms in-window?)]
+                       (when (seq entries)
+                         (event-from-entries ling-id entries (:report ports))))))))))))
+
+(def Port
+  "A function-valued port: ifn?, generated as a few callables so the contract
+   gate can sample both sides."
+  [:fn {:gen/elements [(constantly nil) (constantly false) identity]} ifn?])
 
 (def HeadlessPorts
   "headless-run-result ports: task-id -> ling-id, the transcript read and the
    final report, plus the liveness probe that keeps a still-running ling's
    mid-write transcript from reading as a finished result."
   [:maybe [:map
-           [:task-ling {:optional true} [:maybe [:fn ifn?]]]
-           [:read {:optional true} [:maybe [:fn ifn?]]]
-           [:report {:optional true} [:maybe [:fn ifn?]]]
-           [:running? {:optional true} [:maybe [:fn ifn?]]]
+           [:task-ling {:optional true} [:maybe Port]]
+           [:read {:optional true} [:maybe Port]]
+           [:report {:optional true} [:maybe Port]]
+           [:running? {:optional true} [:maybe Port]]
+           [:in-window? {:optional true} [:maybe Port]]
+           [:since-ms {:optional true} [:maybe :int]]
            [:default? {:optional true} [:maybe :boolean]]]])
+
+(m/=> entries-since
+      [:=> [:cat [:maybe [:sequential :map]] [:maybe :int] [:maybe Port]]
+       [:vector :map]])
 
 (m/=> headless-run-result
       [:function

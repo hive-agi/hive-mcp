@@ -39,6 +39,8 @@
 
 (m/=> addon-not-loaded-error [:=> [:cat] SwarmError])
 
+(m/=> dispatch-unavailable-error [:=> [:cat] SwarmError])
+
 (m/=> mcp-error [:=> [:cat :any] SwarmError])
 
 (m/=> mcp-error-json [:=> [:cat :any] SwarmError])
@@ -77,6 +79,17 @@
   "Return the standard error when no swarm host answers."
   []
   {:type "text" :text "Swarm host unavailable: no :vessel :dispatch capability is registered, or the vessel reports its swarm addon unloaded." :isError true})
+
+(defn dispatch-unavailable-error
+  "The error `swarm dispatch` answers when no editor vessel hosts the legacy
+   swarm: it names the headless route that works without an editor."
+  []
+  {:type "text"
+   :text (str "Swarm host unavailable: `swarm dispatch` goes through an editor vessel, "
+              "and none is registered (or its swarm addon is unloaded). "
+              "Without an editor, use `agent dispatch` (agent_id, prompt): it hands the "
+              "task to the ling's headless backend and `agent collect` reads its result.")
+   :isError true})
 
 (defmacro with-swarm
   "Execute body only if swarm addon is available."

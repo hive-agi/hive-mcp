@@ -56,23 +56,46 @@
   [slave-id]
   (:success (svc/invoke :vessel :dispatch {:op :swarm/kill :slave-id slave-id} 5000)))
 
+(def ^:private terminal-headless-statuses
+  "Headless statuses that mean the ling's loop is gone for good. Every other
+   status a backend answers (:running, :idle, :aborting -- a loop told to
+   stop that is still finishing its turn -- or any status a backend adds)
+   means something in this JVM still holds the ling, so cleanup keeps it.
+   A destructive sweep treats the unknown as alive."
+  #{:done :error :killed :dead :terminated :exited})
+
+(defn backed-status?
+  "Pure: true when a headless backend's STATUS for a ling means its loop
+   still exists. nil (the backend does not know the id) is not backed; a
+   terminal status is not backed; anything else, :aborting included, is."
+  [status]
+  (boolean (and (some? status)
+                (not (contains? terminal-headless-statuses (keyword status))))))
+
 (defn- headless-backing?
-  "True when a registered headless backend reports the row's ling ALIVE: its
-   loop is :running or :idle. A row with no registered backend for its spawn
-   mode, or a backend that does not know the id, is not backed."
+  "True when a registered headless backend reports the row's ling still
+   holding a loop (see `backed-status?`). A row with no registered backend
+   for its spawn mode, or a backend that does not know the id, is not backed."
   [row]
   (when-let [backend (some-> (:ling/spawn-mode row)
                              headless-registry/get-headless-backend)]
     (try
-      (contains? #{:running :idle}
-                 (:slave/status (headless/headless-status backend {:id (:slave/id row)} nil)))
+      (backed-status?
+       (:slave/status (headless/headless-status backend {:id (:slave/id row)} nil)))
       (catch Exception _ false))))
+
+(defn- row-pid
+  "Pure: the process pid a registry row records. Rows read from the registry
+   (queries/get-all-slaves) carry it as :slave/process-pid; the bootstrap
+   snapshot shape carries :process-pid. Either is honoured."
+  [row]
+  (or (:slave/process-pid row) (:process-pid row)))
 
 (defn- process-backing?
   "True when the row's recorded process pid is alive."
   [row]
   (boolean
-   (when-let [pid (:process-pid row)]
+   (when-let [pid (row-pid row)]
      (= :liveness/alive (:adt/variant (liveness/check-pid-alive pid))))))
 
 (defn- live-row?
@@ -309,6 +332,8 @@
 (m/=> handle-interrupt LifecycleHandler)
 
 (m/=> handle-cleanup [:=> [:cat :any] rb/McpResponse])
+
+(m/=> backed-status? [:=> [:cat [:maybe [:or :keyword :string]]] :boolean])
 
 (m/=> handle-claims LifecycleHandler)
 

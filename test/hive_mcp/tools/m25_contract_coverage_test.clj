@@ -55,7 +55,9 @@
     ;; + resume-task-id (spawn, with its m/=> contract): 57.
     ;; + current-run-tasks (lifecycle, with its m/=> contract; agent collect
     ;; answers only the tasks of the agent's current run): 58.
-    (is (= 58 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; + backed-status? (lifecycle, with its m/=> contract; agent cleanup keeps
+    ;; a ling whose headless backend still holds its loop, :aborting included): 59.
+    (is (= 59 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

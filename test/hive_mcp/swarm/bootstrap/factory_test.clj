@@ -78,7 +78,8 @@
                             (factory/make-bootstrap {} (fn [& _] "emacs"))))
    :throwing-config    (do (vessel-answers! {:success true :result "{\"slaves-detail\":[{\"id\":1}]}"})
                            (factory/load-slaves
-                            (factory/make-bootstrap {} (fn [& _] (throw (ex-info "cfg" {}))))))
+                            (factory/make-bootstrap {:addon-available? false}
+                                                    (fn [& _] (throw (ex-info "cfg" {}))))))
    :none-source    (refusal #(factory/make-bootstrap {:source :none} no-config))
    :unknown-source (refusal #(factory/make-bootstrap {:source "f00-bogus"} no-config))})
 
@@ -91,7 +92,11 @@
     (= (map #(update-keys % keyword) slaves)
        (factory/load-slaves (factory/make-bootstrap {:source :emacs} no-config)))))
 
-(deftest default-source-is-emacs-test
-  (let [calls (vessel-answers! {:success true :result "{}"})]
-    (is (= [] (factory/load-slaves (factory/make-bootstrap {} no-config))))
-    (is (= [[:swarm/status 5000]] @calls) "the legacy default, with the default timeout")))
+(deftest default-source-is-headless-test
+  (let [calls (vessel-answers! {:success true :result "{\"slaves-detail\":[{\"id\":1}]}"})]
+    (is (= [] (factory/load-slaves (factory/make-bootstrap {:addon-available? false} no-config)))
+        "with no durable backend the default loads nothing")
+    (is (= [] @calls) "the default never asks the editor vessel, even when one answers")
+    (is (= [[:swarm/status 5000]]
+           (do (factory/load-slaves (factory/make-bootstrap {:source :emacs} no-config)) @calls))
+        "the editor source is still reachable when named, with the default timeout")))
