@@ -202,14 +202,14 @@
    frozen to whatever the spawn-route slot answered when this namespace
    loaded.
 
-   The slot is filled by an addon (hive-agent installs its router during addon
-   initialize!), which can happen AFTER this tool definition was built.
-   Without the port the advertised `model` and `provider` descriptions stayed
-   the neutral sentences for the life of the process, so the spawn tool never
-   described the real routes to a new user. With it every surface refresh
-   (tools/list, the server spec, the delegation registry) reads the current
-   descriptions; an unchanged answer returns the same map, so
-   `dispatch/current`'s walk stops at it."
+   The slot is filled by an addon, which installs its router during its own
+   initialize! — after this tool definition was built. Without the port the
+   advertised `model` and `provider` descriptions stayed the neutral
+   sentences for the life of the process, so the spawn tool never described
+   the real routes to a new user. With it every surface refresh (tools/list,
+   the server spec, the delegation registry) reads the current descriptions;
+   an unchanged answer returns the same map, so `dispatch/current`'s walk
+   stops at it."
   [tool-def]
   (let [last* (volatile! (docs-tool-def tool-def))]
     (with-meta @last*

@@ -129,16 +129,16 @@
   (queries/get-tasks-for-slave agent-id))
 
 (defn run-answer
-  "The answer a RUNNING-OR-FINISHED ling's own backend reports for AGENT-ID,
+  "The answer a running or finished ling's own backend reports for AGENT-ID,
    as the collect response body: {:status .. :result ..}, or nil when the
    ling has no backend, no status, or no result text.
 
-   A native subscription run (agy, kimi, codex, claude) never records a
-   dispatched task, so `collect agent_id=<id>` has no task row to read. Its
-   backend (`headless-status`) answers the run's state and, for a succeeded
-   run whose transcript the backend can read, `:result {:result <final
-   assistant text>}` (hive-agent.provider.substrate/oauth-backend). This is
-   the fallback that answers for such a run instead of a bare 'no task'.
+   A native subscription run never records a dispatched task, so
+   `collect agent_id=<id>` has no task row to read. Its backend
+   (`headless-status`) answers the run's state and, for a succeeded run whose
+   transcript the backend can read, `:result {:result <final assistant
+   text>}`. This is the fallback that answers for such a run instead of a
+   bare 'no task'.
 
    `status-of` is the port (fn [agent-id] -> the backend status map, or nil);
    the default reads the ling's registered headless backend by its
@@ -178,14 +178,14 @@
    started task is collected. `tasks-for` is the task-lookup port
    (fn [agent-id] -> task rows), the swarm registry by default.
 
-   When the ling has NO task row — a native subscription run (agy, kimi,
-   codex, claude) never records one — the answer comes from the ling's own
-   headless backend (`run-answer`): the run's state and its final assistant
-   text when the run succeeded and its transcript is readable, so a finished
-   agy run's answer is collectable instead of a bare 'no task'. `status-of`
-   is that port (fn [agent-id] -> the backend status map); the default reads
-   the registered backend by the ling's :ling/spawn-mode. An agent with no
-   task AND no backend status is still an MCP error."
+   When the ling has NO task row — a native subscription run never records
+   one — the answer comes from the ling's own headless backend
+   (`run-answer`): the run's state and its final assistant text when the run
+   succeeded and its transcript is readable, so a finished native run's
+   answer is collectable instead of a bare 'no task'. `status-of` is that
+   port (fn [agent-id] -> the backend status map); the default reads the
+   registered backend by the ling's :ling/spawn-mode. An agent with no task
+   AND no backend status is still an MCP error."
   ([params] (handle-collect registry-tasks-for registry-status-for params))
   ([tasks-for params] (handle-collect tasks-for registry-status-for params))
   ([tasks-for status-of {:keys [task_id agent_id] :as params}]
