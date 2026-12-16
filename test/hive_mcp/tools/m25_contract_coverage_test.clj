@@ -45,7 +45,10 @@
     ;; head). The var is private; its m/=> contract stays.
     ;; 50 = 49 + projectile/search-directory-refusal (project search refuses a
     ;; directory it cannot honour; carries its m/=> contract, so covered == universe).
-    (is (= 50 (count (:universe top)) (count (:covered top))) "every top-level public defn")
+    ;; 51 = 50 + projectile/editor-absent? (the project verbs answer with no
+    ;; editor: a vessel envelope proving no editor ran the op is handed to
+    ;; hive-mcp.tools.project-local).
+    (is (= 51 (count (:universe top)) (count (:covered top))) "every top-level public defn")
     ;; 49 on staging (tier-model and request-caller) + 6 card-brief fns in
     ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
     ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56;
