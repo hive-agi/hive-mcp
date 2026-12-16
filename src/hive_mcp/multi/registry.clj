@@ -146,6 +146,13 @@
   [h]
   (if (var? h) @h h))
 
+(defn- unclaimed-addon-tool?
+  "An advertised tool an addon contributed WITHOUT claiming the name (the
+   surface tags a claim `:addon-claim`). Such a tool never displaces the
+   :multi/core entry: a clash between different owners keeps the first."
+  [t]
+  (boolean (and (:addon-source t) (not (:addon-claim t)))))
+
 (defn dispatch-divergences
   "Coherence check between the advertised tool surface and the multi dispatch
    registry. Returns a vector of {:tool name :advertised-handler h :dispatch-owner o}
@@ -162,15 +169,38 @@
   ([advertised-tools] (dispatch-divergences advertised-tools r-tools/lookup))
   ([advertised-tools dispatch-lookup]
    (into []
-         (keep (fn [{:keys [name handler]}]
+         (keep (fn [{:keys [name handler] :as t}]
                  (let [entry (dispatch-lookup name)]
                    (when (and entry
                               (= :multi/core (:owner entry))
+                              (not (unclaimed-addon-tool? t))
                               (not= (handler-value handler) (handler-value (:handler entry))))
                      {:tool name
                       :advertised-handler handler
                       :dispatch-owner (:owner entry)}))))
          advertised-tools)))
+
+(defn dispatch-clashes
+  "Name clashes between DIFFERENT owners that `multi` resolved by keeping the
+   first: an advertised tool from an addon that did NOT claim the name, while
+   the `multi` entry is still :multi/core-owned with another handler. Returns
+   [{:tool :kept-owner :rejected-owner}]. `dispatch-lookup` defaults to
+   r-tools/lookup."
+  ([advertised-tools] (dispatch-clashes advertised-tools r-tools/lookup))
+  ([advertised-tools dispatch-lookup]
+   (into []
+         (keep (fn [{:keys [name handler addon-source] :as t}]
+                 (let [entry (dispatch-lookup name)]
+                   (when (and entry
+                              (unclaimed-addon-tool? t)
+                              (= :multi/core (:owner entry))
+                              (not= (handler-value handler) (handler-value (:handler entry))))
+                     {:tool name
+                      :kept-owner (:owner entry)
+                      :rejected-owner addon-source}))))
+         advertised-tools)))
+
+(m/=> dispatch-clashes [:function [:=> [:cat [:sequential :map]] [:vector :map]] [:=> [:cat [:sequential :map] [:fn {:gen/elements [(constantly nil)]} ifn?]] [:vector :map]]])
 
 (m/=> dispatch-divergences [:function [:=> [:cat] [:vector :map]] [:=> [:cat [:sequential :map]] [:vector :map]] [:=> [:cat [:sequential :map] [:fn {:gen/elements [(constantly nil)]} ifn?]] [:vector :map]]])
 
@@ -183,6 +213,9 @@
   ([] (check-dispatch-coherence! (advertised-surface)))
   ([advertised-tools]
    (let [divs (rescue [] (dispatch-divergences advertised-tools))]
+     (doseq [{:keys [tool kept-owner rejected-owner]} (rescue [] (dispatch-clashes advertised-tools))]
+       (log/warn "[multi.registry] tool name clash between owners: `multi` keeps the first owner's handler; the later owner's tool is advertised but not dispatched by `multi`"
+                 {:tool tool :kept-owner kept-owner :rejected-owner rejected-owner}))
      (doseq [{:keys [tool]} divs]
        (log/warn "[multi.registry] advertised tool overrides core but `multi` dispatches the :multi/core seed — override unreachable via `multi tool`; add a :multi/tool hook from the owning addon"
                  {:tool tool}))
