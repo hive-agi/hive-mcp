@@ -109,9 +109,9 @@
 (defn shout-ring
   "The swarm's agent shout ring as a plain {agent-id entry} map, resolved ON
    EVERY CALL (`hive-mcp.hivemind.state/current-agent-registry`), or nil when
-   hive-agent is not on the classpath.
+   the swarm addon is not on the classpath.
 
-   `hm-state/agent-registry` is a LOAD-TIME snapshot: after hive-agent reloads
+   `hm-state/agent-registry` is a LOAD-TIME snapshot: after the addon reloads
    (or was absent when this host loaded) it names an atom nobody writes to, so
    reading it gave a digest with no rows while lings were working (feedback
    2026-12-15, item 6). The live registry is the one `hivemind status` reads."

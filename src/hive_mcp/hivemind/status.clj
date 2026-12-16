@@ -35,8 +35,8 @@
 (defn- backend-runtime
   "What the headless backend reports for one row: {:turns :cost-usd}, only the
    keys it actually reported. A terminal-mode ling has no such telemetry, so
-   both keys are ABSENT — never zero. Resolved lazily: hive-agent's headless
-   registry is optional."
+   both keys are ABSENT — never zero. Resolved lazily: the swarm addon's
+   headless registry is optional."
   [slave]
   (let [status (try
                  (when-let [f (requiring-resolve 'hive-mcp.tools.agent.status/backend-status-fn)]
