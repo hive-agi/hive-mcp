@@ -40,8 +40,10 @@
 
 (def pinned-blocks
   "Blocks that never leave the inline answer. forge-inbox lists the PRs and
-   issues owing a maintainer reply, so it stays inline with the kanban."
-  #{"header" "axiom-review" "kanban" "forge-inbox" "inline-budget"})
+   issues owing a maintainer reply, so it stays inline with the kanban.
+   seed-pack is the shipped-skills fallback a new user reads when memory has
+   nothing to give (catchup.seed-fallback); shedding it would hide the fix."
+  #{"header" "axiom-review" "kanban" "forge-inbox" "inline-budget" "seed-pack"})
 
 (def shed-rank
   "Shedding order for known blocks: lower sheds first. A block not named
