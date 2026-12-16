@@ -4,7 +4,7 @@
    `hive-mcp.extensions.registry` keeps every dynamically registered tool-def
    under its name in one slot, and before this namespace that slot was a plain
    last-write-wins map: a second owner's tool silently replaced the first's.
-   A live reload of hive-agent did exactly that to hive-mcp's own `transcript`
+   A live reload of the agent backend did exactly that to hive-mcp's own `transcript`
    leaf (friction 20261214121319-2d502239), with no log line naming either
    owner.
 
@@ -91,7 +91,7 @@
   "The set of command names TOOL-DEF routes on, or nil when it does not route
    on a command: an :inputSchema whose \"command\" property declares an :enum
    of strings, which is the consolidated command-tool shape (both hive-mcp's
-   consolidated roots and an addon's command tool such as hive-agent's
+   consolidated roots and an addon's command tool such as the agent backend's
    `transcript`). A tool whose `command` is a free string (basic-tools'
    `clojure`) is not one."
   [tool-def]

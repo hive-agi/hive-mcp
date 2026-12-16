@@ -338,7 +338,7 @@
        never takes a name the host holds;
      - a name a `:multi/core` dispatch entry already holds stays with the
        core: the addon's tool is REFUSED (:conflict), nothing registered, and a
-       WARN names both owners — a live hive-agent reload can no longer
+       WARN names both owners — a live reload of the agent backend can no longer
        displace `multi tool=transcript` (friction 20261214121319-2d502239);
      - two consolidated COMMAND tools (a `command` enum in the schema) SHARE
        the name: their commands merge, each routing to its own owner
