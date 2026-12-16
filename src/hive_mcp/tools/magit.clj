@@ -357,13 +357,24 @@
   "The hive-git guard verbs when the addon is on the classpath, else nil.
    Resolved softly: hive-mcp does not depend on hive-git, so the host still
    starts and the verbs still work on the plain-git twins below when the addon
-   is absent."
+   is ABSENT (its namespace is not on the classpath).
+
+   Absent is the only case that answers nil. A hive-git that is there but
+   fails to load answers {:broken <why>}, which `guard-op` turns into a
+   refusal: a broken guard never degrades into the unguarded twin."
   []
-  (let [stage  (swallow/attempt-ex (requiring-resolve 'hive-git.commit-verbs/stage))
-        commit (swallow/attempt-ex (requiring-resolve 'hive-git.commit-verbs/commit!))
-        push   (swallow/attempt-ex (requiring-resolve 'hive-git.commit-verbs/push!))]
-    (when (and stage commit push)
-      {:stage @stage :commit @commit :push @push})))
+  (let [absent? (fn [^Throwable e]
+                  (and (instance? java.io.FileNotFoundException e)
+                       (str/includes? (str (.getMessage e)) "hive_git/commit_verbs")))]
+    (try
+      {:stage  @(requiring-resolve 'hive-git.commit-verbs/stage)
+       :commit @(requiring-resolve 'hive-git.commit-verbs/commit!)
+       :push   @(requiring-resolve 'hive-git.commit-verbs/push!)}
+      (catch Exception e
+        (let [root (loop [^Throwable t e] (if-let [c (.getCause t)] (recur c) t))]
+          (when-not (or (absent? e) (absent? root))
+            (log/warn e "hive-git.commit-verbs is on the classpath but did not load")
+            {:broken (str (.getName (class root)) ": " (.getMessage root))}))))))
 
 (def ^:private guard-categories
   "hive-git's refusal category -> the :magit/* category hive-mcp has always
@@ -380,7 +391,8 @@
    :git/commit-failed        :magit/commit-failed
    :git/push-failed          :magit/push-failed
    :git/push-rejected        :magit/push-failed
-   :git/detached-head        :magit/push-failed})
+   :git/detached-head        :magit/push-failed
+   :git/guard-failed         :magit/guard-failed})
 
 (defn- guard-failure
   "A hive-git Result's failure as the Result shape the magit handlers return:
@@ -393,11 +405,37 @@
                  (keyword "magit" (name (or (:error r) :dispatch-failed))))]
     (result/err cat {:message (str cat " - " (or (:message r) (pr-str (dissoc r :error/kind))))})))
 
+(defn- guard-call
+  "Call the hive-git guard verb F (named VERB) with PARAMS and answer its Result.
+   A guard that throws, or answers something that is not a Result, is a
+   :git/guard-failed refusal naming what went wrong. It is never nil: a
+   present but broken guard must refuse, never let `cli-op` fall through to
+   the unguarded plain-git twin."
+  [verb f params]
+  (let [r (try
+            (f params)
+            (catch Exception e
+              (log/warn e "hive-git guard verb threw; refusing" {:verb verb})
+              {:error :git/guard-failed
+               :message (str "hive-git's " verb " guard failed ("
+                             (.getName (class e)) ": " (.getMessage e)
+                             "); refused, the unguarded plain-git " verb " was not run")}))]
+    (if (and (map? r) (or (find r :ok) (find r :error)))
+      r
+      {:error :git/guard-failed
+       :message (str "hive-git's " verb " guard answered no Result (" (pr-str r)
+                     "); refused, the unguarded plain-git " verb " was not run")})))
+
 (defn- guard-op
   "Run a guarded write op through hive-git's guard path
    (`hive-git.commit-verbs`), or nil when that path does not apply: an op that
    is not a guarded write, no hive-git on the classpath, or a test that bound a
    fake repository (`*repo-port*`), whose git is not the CLI hive-git reads.
+
+   When the guard path applies it always answers: a guard that throws, or a
+   hive-git that is present but did not load, is a :magit/guard-failed
+   refusal (`guard-call`), never nil, so `cli-op` cannot degrade a broken
+   guard into the unguarded plain-git twin.
 
    The guard path is what `git local stage|commit|push` uses too, so the two
    surfaces refuse for exactly the same reasons (literal paths, staged scope,
@@ -408,45 +446,49 @@
    hive-git's own :auto probe would spawn emacsclient to find that out."
   [{:keys [op] :as m} timeout-ms]
   (when (and (contains? guard-verbs op) (nil? *repo-port*))
-    (when-let [{:keys [stage commit push]} (hive-git-guards)]
-      (let [base (cond-> {:directory (:directory m) :timeout_ms timeout-ms :backend "git-cli"})]
-        (case op
-          :magit/stage
-          (if-let [r (swallow/attempt-ex (stage (assoc base :files (:files m))))]
-            (if (find r :ok)
-              (let [staged (:staged (:ok r))]
-                (result/ok (if (sequential? staged)
-                             (str "Staged " (count staged) " path(s): " (str/join " " staged))
-                             "")))
-              (guard-failure r)))
+    (when-let [{:keys [stage commit push broken]} (hive-git-guards)]
+      (let [base {:directory (:directory m) :timeout_ms timeout-ms :backend "git-cli"}]
+        (if broken
+          (guard-failure {:error :git/guard-failed
+                          :message (str "hive-git's guard path is on the classpath but did not load ("
+                                        broken "); refused, the unguarded plain-git "
+                                        (name op) " was not run")})
+          (case op
+            :magit/stage
+            (let [r (guard-call "stage" stage (assoc base :files (:files m)))]
+              (if (find r :ok)
+                (let [staged (:staged (:ok r))]
+                  (result/ok (if (sequential? staged)
+                               (str "Staged " (count staged) " path(s): " (str/join " " staged))
+                               "")))
+                (guard-failure r)))
 
-          :magit/commit
-          (if-let [r (swallow/attempt-ex (commit (cond-> base
-                                                   (some? (:message m)) (assoc :message (:message m))
-                                                   (:all m) (assoc :all true))))]
-            (if (find r :ok)
-              (result/ok (str "Committed " (:sha (:ok r))))
-              (guard-failure r)))
+            :magit/commit
+            (let [r (guard-call "commit" commit (cond-> base
+                                                  (some? (:message m)) (assoc :message (:message m))
+                                                  (:all m) (assoc :all true)))]
+              (if (find r :ok)
+                (result/ok (str "Committed " (:sha (:ok r))))
+                (guard-failure r)))
 
-          :magit/push
-          (let [branch (git-out (:directory m) ["symbolic-ref" "--quiet" "--short" "HEAD"])
-                before (when branch (git-out (:directory m) ["rev-parse" "--abbrev-ref" "@{upstream}"]))
-                r (swallow/attempt-ex
-                    (push (cond-> base
-                            (some? (:remote m)) (assoc :remote (:remote m))
-                            (:set-upstream m) (assoc :set_upstream true))))
-                target (when (find r :ok)
-                         (str (:remote (:ok r)) "/" (:pushed (:ok r))))]
-            (if (and r (find r :ok))
-              (result/ok
-               (str/join "\n"
-                         (cond-> [(str "Pushed " (or (:pushed (:ok r)) branch) " to " target ".")]
-                           (and before (not= before target) (:set-upstream m))
-                           (conj (str "Upstream moved from " before " to " target "."))
-                           (and before (not= before target) (not (:set-upstream m)))
-                           (conj (str "Upstream left at " before "; set_upstream=true points it at "
-                                      target ".")))))
-              (guard-failure (or r {:error :git/push-failed :message "git push did not run"})))))))))
+            :magit/push
+            (let [branch (git-out (:directory m) ["symbolic-ref" "--quiet" "--short" "HEAD"])
+                  before (when branch (git-out (:directory m) ["rev-parse" "--abbrev-ref" "@{upstream}"]))
+                  r (guard-call "push" push (cond-> base
+                                              (some? (:remote m)) (assoc :remote (:remote m))
+                                              (:set-upstream m) (assoc :set_upstream true)))
+                  target (when (find r :ok)
+                           (str (:remote (:ok r)) "/" (:pushed (:ok r))))]
+              (if (find r :ok)
+                (result/ok
+                 (str/join "\n"
+                           (cond-> [(str "Pushed " (or (:pushed (:ok r)) branch) " to " target ".")]
+                             (and before (not= before target) (:set-upstream m))
+                             (conj (str "Upstream moved from " before " to " target "."))
+                             (and before (not= before target) (not (:set-upstream m)))
+                             (conj (str "Upstream left at " before "; set_upstream=true points it at "
+                                        target ".")))))
+                (guard-failure r)))))))))
 
 (def ^:private cli-backed-ops
   "Every op `cli-op` can run."

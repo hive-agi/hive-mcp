@@ -30,6 +30,10 @@
            (finally
              (reg/clear!)
              (reg/set-switch-sink! sink)
+             ;; Always drop the stub a test registered, even when no vessel
+             ;; was there before: a leaked stub :vessel answers every later
+             ;; test's editor dispatch (e.g. the :repl chain's :emacs-cider).
+             (svc/unregister-services! :vessel)
              (when (seq prior) (svc/register-services! :vessel prior)))))))
 
 (defn- temp-repo []

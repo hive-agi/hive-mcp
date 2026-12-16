@@ -40,6 +40,10 @@
            (finally
              (reg/clear!)
              (reg/set-switch-sink! sink)
+             ;; Always drop the stub a test registered, even when no vessel
+             ;; was there before: a leaked stub :vessel answers every later
+             ;; test's editor dispatch (e.g. the :repl chain's :emacs-cider).
+             (svc/unregister-services! :vessel)
              (when (seq prior) (svc/register-services! :vessel prior)))))))
 
 (defn- temp-repo [& files]
@@ -171,6 +175,58 @@
           (let [r (magit/handle-magit-push {:directory dir})]
             (is (true? (:isError r)))
             (is (str/includes? (:text r) ":magit/push-failed") (:text r))))))))
+
+(deftest a-broken-guard-refuses-and-never-runs-the-plain-git-twin
+  ;; Regression (review of #869): a guard that THROWS used to make guard-op
+  ;; answer nil, and cli-op then ran the UNGUARDED plain-git twin, so an
+  ;; AI-attributed commit landed. A present but broken guard must refuse,
+  ;; naming the failure; only an ABSENT hive-git falls through to the twin.
+  (let [dir      (temp-repo)
+        twin     (atom [])
+        counted  (into {} (map (fn [[op f]]
+                                 [op (fn [m t] (swap! twin conj op) (f m t))]))
+                       @#'magit/cli-op-table)
+        head     (fn [] (git-out dir "rev-parse" "--verify" "-q" "HEAD"))
+        boom     (fn [_] (throw (ex-info "guard exploded" {})))
+        verbs    {:stage boom :commit boom :push boom}
+        attributed "fix thing\n\nCo-Authored-By: Claude <noreply@anthropic.com>"]
+    (binding [magit/*repo-port* nil
+              magit/*emacs-daemon-up?* (constantly false)]
+      (with-redefs [magit/cli-op-table counted]
+        (testing "a throwing guard refuses every write verb with :magit/guard-failed"
+          (with-redefs [magit/hive-git-guards (constantly verbs)]
+            (let [st (magit/handle-magit-stage {:directory dir :files ["a.txt"]})
+                  cm (magit/handle-magit-commit {:directory dir :message attributed :all true})
+                  pu (magit/handle-magit-push {:directory dir})]
+              (doseq [[label r] [["stage" st] ["commit" cm] ["push" pu]]]
+                (is (true? (:isError r)) (str label ": " (:text r)))
+                (is (str/includes? (:text r) ":magit/guard-failed") (str label ": " (:text r)))
+                (is (str/includes? (:text r) "guard exploded")
+                    (str label " names the guard failure: " (:text r)))))
+            (is (= "" (head)) "nothing was committed")
+            (is (= "" (git-out dir "diff" "--cached" "--name-only")) "nothing was staged")))
+        (testing "a guard answering no Result refuses too"
+          (with-redefs [magit/hive-git-guards (constantly {:stage (constantly nil)
+                                                           :commit (constantly :weird)
+                                                           :push (constantly nil)})]
+            (let [r (magit/handle-magit-commit {:directory dir :message attributed :all true})]
+              (is (str/includes? (:text r) ":magit/guard-failed") (:text r)))
+            (is (= "" (head)))))
+        (testing "a hive-git that is present but did not load refuses"
+          (with-redefs [magit/hive-git-guards (constantly {:broken "CompilerException: boom"})]
+            (let [r (magit/handle-magit-commit {:directory dir :message attributed :all true})]
+              (is (str/includes? (:text r) ":magit/guard-failed") (:text r))
+              (is (str/includes? (:text r) "CompilerException: boom") (:text r)))
+            (is (= "" (head)))))
+        (is (not-any? #{:magit/stage :magit/commit :magit/push} @twin)
+            (str "the unguarded plain-git twin was never called: " (pr-str @twin)))
+        (testing "an ABSENT hive-git still serves the verbs on the plain-git twin"
+          (reset! twin [])
+          (with-redefs [magit/hive-git-guards (constantly nil)]
+            (let [r (magit/handle-magit-commit {:directory dir :message "plain" :files ["a.txt"]})]
+              (is (nil? (:isError r)) (:text r))
+              (is (= "plain" (git-out dir "log" "-1" "--format=%s")))
+              (is (some #{:magit/commit} @twin)))))))))
 
 (deftest the-git-tool-description-says-it-needs-no-editor
   (doseq [[label {:keys [description]}] [["git" git-tool/tool-def]
