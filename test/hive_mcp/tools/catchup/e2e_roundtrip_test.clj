@@ -5,7 +5,7 @@
      Work -> Wrap (crystallize) -> Memory (persist) -> Catchup (recall) -> Context restored
 
    Strategy:
-   - An atom acts as the shared in-memory store (the 'Chroma')
+   - An atom-backed IMemoryStore acts as the shared in-memory store
    - Phase 1 (Wrap): harvest + crystallize with deterministic mocks.
      Verifies a session-summary entry lands in the atom.
    - Phase 2 (Catchup): With the same atom, call handle-native-catchup.
@@ -13,6 +13,9 @@
    - All external deps (git, Emacs, DataScript, events, extensions, piggyback,
      context-store, scope, pool) are mocked out."
   (:require [clojure.test :refer [deftest testing is]]
+            [clojure.test.check.generators :as gen]
+            [hive-test.trifecta :refer [deftrifecta]]
+            [hive-spi.catchup.registry :as catchup-registry]
             [clojure.data.json :as json]
             ;; Wrap path
             [hive-mcp.crystal.harvest.collect :as collect]
@@ -27,10 +30,9 @@
             ;; Infrastructure mocked
             [hive-mcp.protocols.memory :as mem-proto]
             [hive-mcp.vectordb.facade :as facade]
-            [hive-mcp.chroma.core :as chroma]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.duration :as dur]
-            [hive-mcp.agent.context :as ctx]
+            [hive-mcp.context.request :as ctx]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.channel.piggyback :as piggyback]
             [hive-mcp.channel.memory-piggyback :as memory-piggyback]
@@ -57,7 +59,7 @@
 (def ^:private test-agent "e2e-agent")
 
 ;; =============================================================================
-;; In-Memory Store (shared atom acts as Chroma)
+;; In-Memory Store (shared atom behind the IMemoryStore port)
 ;; =============================================================================
 
 (defn- make-memory-store
@@ -251,6 +253,25 @@
 ;; E2E Roundtrip Test
 ;; =============================================================================
 
+(defn- contributed-block-names
+  "The `_block` names every block registered in the catchup-registry would
+   emit. The registry is open by design (addons contribute blocks such as
+   kg-digest), so the roundtrip allowlist must include them."
+  []
+  (into #{} (map (comp fmt/block-name :block/id)) (catchup-registry/registered-blocks)))
+
+(deftrifecta contributed-block-name-contract
+  #'hive-mcp.tools.catchup.format/block-name
+  {:golden-path "test/golden/catchup/contributed-block-name.edn"
+   :cases       {:simple    :kg-digest
+                 :qualified :hive-knowledge/kg-digest
+                 :string    "tool-friction"}
+   :gen         (gen/one-of [gen/keyword gen/keyword-ns])
+   :pred        string?
+   :num-tests   50
+   :mutations   [["keep-colon" (fn [id] (str id))]
+                 ["drop-namespace" (fn [id] (if (keyword? id) (clojure.core/name id) (str id)))]]})
+
 (deftest e2e-wrap-catchup-roundtrip
   (testing "Session summary crystallized by wrap is retrieved by catchup"
     (let [[entries-atom store] (make-memory-store)]
@@ -340,13 +361,17 @@
                                     catchup-result)
                   core-blocks     #{"header" "context" "recent-wraps" "meta"}
                   optional-blocks #{"kanban" "carto-status"}
+                  ;; Addon blocks arrive through the open catchup-registry
+                  ;; (kg-digest, tool-friction, ...): any block registered in
+                  ;; this JVM may legitimately appear in the answer.
+                  contributed     (contributed-block-names)
                   _ (is (= ["header" "context" "recent-wraps" "meta"]
                            (filterv core-blocks block-names))
                         "catchup should emit header/context/recent-wraps/meta, in that order")
                   _ (is (not-any? #{"kg-insights"} block-names)
                         "no kg-insights block: handle-native-catchup supplies no :kg-insights")
-                  _ (is (every? (into core-blocks optional-blocks) block-names)
-                        "catchup should emit no block outside core + addon-optional (kanban, carto-status)")
+                  _ (is (every? (into core-blocks (concat optional-blocks contributed)) block-names)
+                        "catchup should emit no block outside core + addon-optional (kanban, carto-status) + registry-contributed")
 
                   ;; Parse the blocks
                   header-block (json/read-str (:text (nth catchup-result 0)) :key-fn keyword)
@@ -444,50 +469,36 @@
 ;; phantom duplicates, no synthesized progress it never saw.
 ;; =============================================================================
 
-(deftest e2e-empty-wrap-minimal-breadcrumb
-  (testing "Wrap with no activity persists one minimal breadcrumb; catchup surfaces exactly it"
+(deftest e2e-empty-wrap-persists-nothing (testing "Wrap with no activity persists nothing; catchup surfaces no session"
     (let [[entries-atom store] (make-memory-store)]
       (register-lifecycle-extensions!)
       (try
         (with-e2e-mocks store
 
-          ;; Override session-start to nil for the empty-session scenario
           (with-redefs [crystal/get-session-start (fn [& _] nil)]
 
-            ;; Wrap with empty session (no progress notes, no tasks, no commits)
             (let [harvested (collect/harvest-all {:directory test-directory
                                                 :agent-id test-agent})
                   crystal-result (synthesis/synthesize harvested)]
 
-              ;; No content => minimal breadcrumb, NOT a skip
-              (is (not (:skipped crystal-result))
-                  "quiet session should still crystallize (breadcrumb, not skip)")
-              (is (some? (:summary-id crystal-result))
-                  "quiet session should produce a summary-id")
+              (is (true? (:skipped crystal-result))
+                  "quiet session is skipped, not crystallized")
+              (is (= "no-activity" (:reason crystal-result)))
+              (is (nil? (:summary-id crystal-result))
+                  "quiet session produces no summary-id")
+              (is (map? (:memory-decay-stats crystal-result))
+                  "lifecycle maintenance still runs on a skipped wrap")
 
-              ;; Exactly one entry lands in the store, and it is the minimal one
-              (is (= 1 (count @entries-atom))
-                  "quiet wrap should persist exactly one entry (no phantom extras)")
-              (let [breadcrumb (first @entries-atom)
-                    tags (set (:tags breadcrumb))]
-                (is (contains? tags "wrap-minimal")
-                    "the breadcrumb should be tagged 'wrap-minimal'")
-                (is (contains? tags "session-summary")
-                    "the breadcrumb should be tagged 'session-summary'")
-                (is (re-find #"Progress notes: 0" (str (:content breadcrumb)))
-                    "the breadcrumb should report zero harvested progress notes"))
+              (is (zero? (count @entries-atom))
+                  "quiet wrap persists no entry, not even a wrap-minimal breadcrumb")
 
-              ;; Catchup surfaces exactly that one breadcrumb session
               (let [catchup-result (catchup/handle-native-catchup
                                     {:directory test-directory
                                      :_caller_id "coordinator"})
                     context-block (json/read-str (:text (nth catchup-result 1)) :key-fn keyword)
                     sessions (get-in context-block [:context :sessions])]
-                (is (= 1 (count sessions))
-                    "catchup should return exactly the one breadcrumb session")
-                (is (re-find #"Quiet session|Progress notes: 0|Session Summary"
-                             (str (:P (first sessions))))
-                    "the catchup session preview should be the quiet-session breadcrumb")))))
+                (is (empty? sessions)
+                    "catchup surfaces no session for a skipped wrap")))))
 
         (finally
           (deregister-lifecycle-extensions!))))))

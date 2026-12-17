@@ -1,0 +1,12 @@
+{:throwing-config [],
+ :from-string-config [],
+ :good-json
+ {:slaves
+  [{:slave-id "a", :status "idle"} {:slave-id "b", :status "working"}],
+  :calls [[:swarm/status 1234]]},
+ :unavailable {:slaves [], :calls nil},
+ :bad-json {:slaves [], :calls [[:swarm/status 1234]]},
+ :unknown-source [:built true],
+ :none-source [:built true],
+ :snapshot-is-self [true true nil],
+ :failed {:slaves [], :calls [[:swarm/status 1234]]}}

@@ -38,16 +38,22 @@
   []
   @*unhandled-effect-counts)
 
+(m/=> unhandled-effect-counts [:=> [:cat] [:map-of :keyword [:int {:min 0}]]])
+
 (defn reset-unhandled-effect-counts!
   "Clear the unhandled-effect counter — call from test fixtures."
   []
   (reset! *unhandled-effect-counts {}))
+
+(m/=> reset-unhandled-effect-counts! [:=> [:cat] :map])
 
 (defn interceptor?
   "Returns true if m is a valid interceptor map."
   [m]
   (and (map? m)
        (contains? m :id)))
+
+(m/=> interceptor? [:=> [:cat :any] :boolean])
 
 ;; =============================================================================
 ;; Interceptor Chain Execution
@@ -74,6 +80,8 @@
      :effects {}
      :queue (vec interceptors)
      :stack []})))
+
+(m/=> execute [:function [:=> [:cat [:vector :any] [:or [:sequential :map] [:set :map]]] :map] [:=> [:cat [:vector :any] [:or [:sequential :map] [:set :map]] :map] :map]])
 
 ;; =============================================================================
 ;; Effect Execution (with metrics tracking)
@@ -115,6 +123,8 @@
         (log/error "Effect" effect-id "failed:" (.getMessage e))))
     (record-unhandled-effect! effect-id)))
 
+(m/=> effect-executor [:=> [:cat :keyword :any] [:or :nil [:int {:min 1}] :map]])
+
 (defonce ^:private effect-executor-installed
   ^{:doc "Installs `effect-executor` once, at load. Held in a defonce so a
           namespace reload does not reinstall over a test's own policy."}
@@ -140,9 +150,32 @@
   ([context _fx-handlers]
    (do-fx context)))
 
+(m/=> do-fx [:function [:=> [:cat :map] :map] [:=> [:cat :map :any] :map]])
+
 ;; =============================================================================
 ;; Dispatch
 ;; =============================================================================
+
+(defonce ^:private metrics-record
+  ^{:doc "Deref: `hive-ttracking.metrics/record!` or nil when that namespace is
+          absent. Required once; later derefs re-check with a plain `resolve`,
+          so a port mounted after first use is still picked up."}
+  (let [d (delay (try (requiring-resolve 'hive-ttracking.metrics/record!)
+                      (catch Throwable _ nil)))]
+    (reify clojure.lang.IDeref
+      (deref [_] (or @d (resolve 'hive-ttracking.metrics/record!))))))
+
+(defn record-dispatch!
+  "Record one dispatch of `event-id` that started at `start-ns`
+   (System/nanoTime) with `outcome` (:ok | :error) as
+   `[:event/dispatch event-id]`. Total: never throws, no-op without the port."
+  [event-id start-ns outcome]
+  (when-let [f @metrics-record]
+    (try (f [:event/dispatch event-id] (- (System/nanoTime) (long start-ns)) outcome)
+         (catch Throwable _sink-failure-must-not-fail-dispatch nil)))
+  nil)
+
+(m/=> record-dispatch! [:=> [:cat :any :int [:enum :ok :error]] :nil])
 
 (defn dispatch
   "Dispatch an event through its registered handler chain.
@@ -152,7 +185,10 @@
    and notifies observers. This namespace contributes only what is the host's:
 
    1. malli schema validation at the boundary
-   2. Prometheus telemetry
+   2. timing, recorded as `[:event/dispatch event-id]` through the late-bound
+      hive-ttracking metrics port (`record-dispatch!`); outcome :error when the
+      chain throws or no handler is registered. A successful dispatch is also
+      observed in the Prometheus request histogram as `event-dispatch-<id>`.
    3. effect metrics and the ENGINE-L0.4 unhandled-effect counter, contributed
       as an fx executor (see `effect-executor`) rather than as a second do-fx
 
@@ -172,18 +208,30 @@
   (let [event-id (first event)
         start-ns (System/nanoTime)]
     (metrics-port/inc-events! event-id :info)
-    (if-let [result (router/dispatch-sync event)]
-      (do
-        (metrics-port/observe-request-duration! (str "event-dispatch-" (name event-id)) (/ (- (System/nanoTime) start-ns) 1e9))
-        result)
-      (throw (ex-info (str "No handler registered for event: " event-id)
-                      {:event event})))))
+    (let [result (try
+                   (router/dispatch-sync event)
+                   (catch Throwable t
+                     (record-dispatch! event-id start-ns :error)
+                     (throw t)))]
+      (if result
+        (do (metrics-port/observe-request-duration!
+             (str "event-dispatch-" (name event-id))
+             (/ (- (System/nanoTime) start-ns) 1e9))
+            (record-dispatch! event-id start-ns :ok)
+            result)
+        (do (record-dispatch! event-id start-ns :error)
+            (throw (ex-info (str "No handler registered for event: " event-id)
+                            {:event event})))))))
+
+(m/=> dispatch [:=> [:cat [:vector :any]] :map])
 
 (defn dispatch-sync
   "Synchronous dispatch — same as dispatch for now.
    Future: dispatch may become async."
   [event]
   (dispatch event))
+
+(m/=> dispatch-sync [:=> [:cat [:vector :any]] :map])
 
 ;; =============================================================================
 ;; Built-in Interceptors (dispatch-side)
@@ -259,3 +307,5 @@
                                      :error (me/humanize (m/explain data-schema event-data))
                                      :schema-type :data}))))
                 context)))))
+
+(m/=> validate-event [:function [:=> [:cat] [:map [:id :keyword] [:before ifn?]]] [:=> [:cat :any] [:map [:id :keyword] [:before ifn?]]]])

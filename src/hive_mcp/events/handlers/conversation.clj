@@ -21,7 +21,9 @@
   (:require [hive-mcp.events.core :as ev]
             [hive-mcp.events.interceptors.conversation :as cix]
             [hive-mcp.hivemind.conversation :as conv]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]
+            [hive-mcp.events.handlers.schema :as hs]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -29,6 +31,11 @@
 ;; =============================================================================
 ;; Handler: :conversation/tell
 ;; =============================================================================
+
+(def ^:private InboxPush
+  "The :conversation/inbox-push effect: the receiver and the envelope dropped
+   into its piggyback inbox."
+  [:map [:agent-id :any] [:envelope :map]])
 
 (defn handle-conversation-tell
   "Pure handler for :conversation/tell.
@@ -45,6 +52,13 @@
                                  :envelope envelope}
      :log {:level :debug
            :message (str "tell " (:from envelope) " → " (:to envelope))}}))
+
+(m/=> handle-conversation-tell
+      [:=> hs/HandlerArgs
+       [:map
+        [:conversation/publish-tell [:map [:envelope :map]]]
+        [:conversation/inbox-push InboxPush]
+        [:log hs/LogEffect]]])
 
 ;; =============================================================================
 ;; Handler: :conversation/ask
@@ -73,6 +87,14 @@
            :message (str "ask " (:from envelope) " → " (:to envelope)
                          " ask-id=" ask-id)}}))
 
+(m/=> handle-conversation-ask
+      [:=> hs/HandlerArgs
+       [:map
+        [:conversation/register-ask [:map [:envelope :map]]]
+        [:conversation/publish-ask [:map [:envelope :map] [:ask-id :any]]]
+        [:conversation/inbox-push InboxPush]
+        [:log hs/LogEffect]]])
+
 ;; =============================================================================
 ;; Handler: :conversation/respond
 ;; =============================================================================
@@ -80,33 +102,43 @@
 (defn handle-conversation-respond
   "Pure handler for :conversation/respond.
 
-   Uses the :conversation/correlated-ask coeffect injected by the
-   `correlate-ask-id` interceptor. If matched, emit deliver-response
-   to fulfill the local promise-chan AND publish on NATS so the sender's
-   process (possibly remote) can also resolve. If unmatched, log + drop.
+   ALWAYS emits :conversation/deliver-response, correlated or not. The
+   :conversation/correlated-ask coeffect (from `correlate-ask-id`) is a
+   snapshot taken before this handler ran, so an unmatched respond may be
+   one that overtook its own ask (an in-process responder answering inside
+   publish, or a NATS respond racing the local ask event). Dropping it here
+   was the ask window: the asker registered a moment later and parked until
+   its timeout. deliver-response! buffers an answer for an unknown ask-id
+   (bounded, TTL) and hands it over when the ask registers; for a sender on
+   another node the buffered entry simply expires.
 
    Effects:
-     - :conversation/deliver-response (when correlated-ask present)
-     - :conversation/publish-respond  (always — remote sender may be parked)
+     - :conversation/deliver-response (always)
+     - :conversation/publish-respond  (always, a remote sender may be parked)
      - :conversation/inbox-push       (so sender can also see the answer in piggyback)
      - :log"
   [coeffects [_ payload]]
-  (let [envelope        (conv/respond-envelope payload)
-        ask-id          (:ask-id envelope)
-        correlated      (:conversation/correlated-ask coeffects)
-        base-effects    {:conversation/publish-respond {:envelope envelope}
-                         :conversation/inbox-push      {:agent-id (:to envelope)
-                                                        :envelope envelope}}]
-    (if correlated
-      (assoc base-effects
-             :conversation/deliver-response
-             {:ask-id ask-id :answer (:answer envelope)}
-             :log {:level :debug
-                   :message (str "respond delivered locally for ask-id " ask-id)})
-      (assoc base-effects
-             :log {:level :info
-                   :message (str "respond received but no local ask-id "
-                                 ask-id " — forwarding via publish only")}))))
+  (let [envelope   (conv/respond-envelope payload)
+        ask-id     (:ask-id envelope)
+        correlated (:conversation/correlated-ask coeffects)]
+    {:conversation/deliver-response {:ask-id ask-id :answer (:answer envelope)}
+     :conversation/publish-respond  {:envelope envelope}
+     :conversation/inbox-push       {:agent-id (:to envelope)
+                                     :envelope envelope}
+     :log (if correlated
+            {:level :debug
+             :message (str "respond delivered locally for ask-id " ask-id)}
+            {:level :debug
+             :message (str "respond for ask-id " ask-id
+                           " has no local ask yet; buffered and published")})}))
+
+(m/=> handle-conversation-respond
+      [:=> hs/HandlerArgs
+       [:map
+        [:conversation/deliver-response [:map [:ask-id :any] [:answer :any]]]
+        [:conversation/publish-respond [:map [:envelope :map]]]
+        [:conversation/inbox-push InboxPush]
+        [:log hs/LogEffect]]])
 
 ;; =============================================================================
 ;; Registration
@@ -142,7 +174,11 @@
       (log/info "[hive-events] Conversation handlers registered: :conversation/tell :conversation/ask :conversation/respond"))
     true))
 
+(m/=> register-handlers! [:=> [:cat] [:= true]])
+
 (defn reset-registration!
   "Reset registration state. Test only."
   []
   (reset! *registered false))
+
+(m/=> reset-registration! [:=> [:cat] [:= false]])

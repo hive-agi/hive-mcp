@@ -17,7 +17,6 @@
             [hive-mcp.tools.catchup :as catchup]
             [hive-mcp.channel.context-store :as ctx-store]
             [hive-mcp.test.stub.extensions :as ext-stub]
-            [hive-mcp.chroma.core :as chroma]
             [hive-mcp.dispatch.handler :as dispatch]))
 
 ;; =============================================================================
@@ -137,11 +136,12 @@
         (is (:isError result))
         (is (str/includes? (:text result) "Catchup failed"))))))
 
-(deftest test-catchup-without-chroma
-  (testing "catchup when Chroma not configured returns error"
-    ;; When Chroma is not configured, handle-native-catchup returns error
-    (with-redefs [chroma/embedding-configured? (constantly false)
-                  catchup/handle-native-catchup
+(deftest test-catchup-without-memory-store
+  (testing "catchup when the memory store is not configured returns error"
+    ;; When no store is configured, handle-native-catchup returns error. The
+    ;; session handler only delegates, so the fault is injected at that seam;
+    ;; a redef of the backend's embedding-configured? was inert here.
+    (with-redefs [catchup/handle-native-catchup
                   (fn [_]
                     {:type "text"
                      :text "Chroma not configured"
@@ -513,12 +513,22 @@
     (with-redefs [crystal/handle-wrap-crystallize
                   (fn [_] {:type "text" :text "{\"status\":\"ok\"}"})]
       (let [result (deref (#'session/wrap-async!
+                           "wrap-test-id-1"
                            "swarm-wrap-test-1"
                            "/tmp/test")
                           2000
                           ::timeout)]
         (is (not= ::timeout result))
-        (is (= 0 (:total (ctx-store/context-stats))))))))
+        (is (= 0 (:total (ctx-store/context-stats))))
+        (let [status (session/wrap-status* @@#'session/wrap-ledger "wrap-test-id-1")]
+          (is (:found? status))
+          (is (= :done (:state status))))))))
+
+(deftest test-wrap-status-unknown-id
+  (testing "wrap-status answers found? false for an id it never issued"
+    (let [parsed (parse-response (session/handle-session {:command "wrap-status"
+                                                          :wrap_id "wrap-nope"}))]
+      (is (false? (:found? parsed))))))
 
 (deftest test-complete-evicts-context
   (testing "handle-complete evicts agent context after session completion"

@@ -27,11 +27,13 @@
      effective-agent-id        — coalesce caller-provided id > config-resolved id"
   (:require [hive-di.core :as di]
             [hive-di.source :as src]
-            [hive-dsl.result :as r]))
+            [hive-dsl.result :as r]
+            [hive-mcp.config.path :as config-path]
+            [malli.core :as m]))
 
-(def ^:const config-edn-path
+(def config-edn-path
   "Canonical hive-mcp config file. Each field's :file source reads from here."
-  (str (System/getProperty "user.home") "/.config/hive-mcp/config.edn"))
+  config-path/config-path)
 
 (def ^:const default-agent-id
   "Sentinel agent identifier when no swarm slave id is configured.
@@ -60,11 +62,18 @@
        (throw (ex-info "SAAHandlerConfig resolution failed"
                        {:result result :overrides overrides}))))))
 
+(m/=> resolve!
+      [:function
+       [:=> [:cat] SAAHandlerConfig-schema]
+       [:=> [:cat :any] SAAHandlerConfig-schema]])
+
 (defn slave-agent-id
   "Resolved CLAUDE_SWARM_SLAVE_ID (or config.edn / default).
    Always returns a non-blank string."
   []
   (:slave-agent-id (resolve!)))
+
+(m/=> slave-agent-id [:=> [:cat] [:string {:min 1}]])
 
 (defn effective-agent-id
   "Coalesce caller-provided agent-id with the resolved slave-agent-id.
@@ -72,3 +81,5 @@
    payload omits :agent-id."
   [agent-id]
   (or agent-id (slave-agent-id)))
+
+(m/=> effective-agent-id [:=> [:cat :any] :some])

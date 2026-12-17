@@ -11,7 +11,10 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [hive-spi.memory.ports :as ports]
             [hive-spi.memory.registry :as registry]
-            [hive-mcp.resilience.store :as resilience]))
+            [hive-mcp.resilience.store :as resilience]
+            [hive-test.golden :refer [deftest-golden]]
+            [hive-mcp.test-support.registry-isolation :as registry-isolation]
+            [hive-mcp.vectordb.resilience :as vr]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -108,22 +111,24 @@
 (defn- put-store! [k store]
   (registry/register-store! k store))
 
-(defn- clear-registry! []
-  (registry/reset-registry!))
-
 (defn- registry-fixture
-  "Run each test against an empty store registry, restoring the prior one."
+  "Run each test against an empty store registry. Refuses a running addon
+   server before any write, empties the slot map and puts the exact prior one
+   back in one atomic swap; the global reset-registry! is never called."
   [t]
-  (let [snapshot (registry/registered-stores)]
-    (try
-      (clear-registry!)
-      (t)
-      (finally
-        (clear-registry!)
-        (doseq [[k s] snapshot]
-          (put-store! k s))))))
+  (registry-isolation/with-restored-store-registry
+    (fn []
+      (registry-isolation/restore-stores! {})
+      (t))))
 
 (use-fixtures :each registry-fixture)
+
+(deftest registry-fixture-cannot-clobber-a-live-registry
+  ;; Test isolation (card 20260629165759-7b9fd43c): the fixture called the
+  ;; global reset-registry! before and after every test and re-registered the
+  ;; prior stores one by one, with no addon-server refusal.
+  (is (= registry-isolation/isolated-fixture-report
+         (registry-isolation/fixture-isolation-report registry-fixture))))
 
 ;; =============================================================================
 ;; transient-failure? — pure classification
@@ -227,3 +232,27 @@
             (resilience/call-with-resilience
              (fn [] (throw (java.io.IOException. "still dead")))
              100))))))
+
+;; The DEPRECATED facade names (hive-mcp.vectordb.resilience), driven through
+;; the same LiveStub port: every call-through and both macros, with the
+;; liveness calls each path made.
+(deftest-golden facade-call-throughs-golden
+  "test/golden/hive-mcp/vectordb/resilience-facade.edn"
+  (let [calls (atom [])
+        _     (put-store! :default (live-stub calls :await-result true))
+        run   (fn [thunk] (reset! calls []) {:out (thunk) :calls @calls})
+        flaky (fn [] (let [n (atom 0)]
+                       (fn [] (if (= 1 (swap! n inc))
+                                (throw (java.io.IOException. "Connection reset"))
+                                :recovered))))]
+    {:budget       vr/default-budget-ms
+     :transient?   (mapv vr/transient-failure? [(java.io.IOException. "x")
+                                                (ex-info "t" {:cause :io})
+                                                (IllegalStateException. "schema")])
+     :kick         (run #(vr/kick-and-wait! 250))
+     :ok           (run #(vr/call-with-resilience (constantly 7)))
+     :retried      (run #(vr/call-with-resilience (flaky) 300))
+     :result-ok    (run #(vr/call-with-resilience-result (constantly 8)))
+     :result-retry (run #(vr/call-with-resilience-result (flaky) 300))
+     :macro        (run #(vr/with-resilience (+ 1 2)))
+     :macro-result (run #(vr/with-resilience-result :v))}))

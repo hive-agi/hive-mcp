@@ -29,7 +29,11 @@
   (:require [hive-spi.addon.headless :as headless]
             [hive-mcp.agent.ling.headless-addon-strategy :as headless-strat]
             [taoensso.timbre :as log]
-            [hive-mcp.config.headless-defaults :as headless-defaults]))
+            [hive-mcp.config.headless-defaults :as headless-defaults]
+            [malli.core :as m]
+            [hive-mcp.agent.ling.strategy :as strategy]
+            [hive-mcp.protocols.registry :as reg-core]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -57,38 +61,65 @@
 ;; Public API
 ;; =============================================================================
 
+(def RegistrationOpts
+  "`register-headless!` metadata: providers served, priority, extra capabilities."
+  [:maybe
+   [:map
+    [:provides {:optional true} [:maybe [:or [:set :keyword] [:sequential :keyword]]]]
+    [:priority {:optional true} [:maybe :int]]
+    [:capabilities {:optional true} [:maybe [:or [:set :keyword] [:sequential :keyword]]]]]])
+
+(def BackendMetadata
+  "What the registry records per backend."
+  [:map
+   [:priority :int]
+   [:capabilities [:set :keyword]]
+   [:provides {:optional true} [:set :keyword]]])
+
+(def Registration
+  "The answer of `register-headless!`."
+  [:map
+   [:registered? :boolean]
+   [:headless-id :keyword]
+   [:errors {:optional true} [:vector :string]]])
+
 (defn register-headless!
   "Register a headless backend under a keyword identifier.
    Validates that backend satisfies IHeadlessBackend protocol.
    Idempotent: re-registration replaces the previous backend (last-write-wins).
 
    Optional 3-arg form accepts metadata:
-     :provides — set of provider keywords this backend serves (e.g. #{:claude})
-     :priority — integer; higher wins in best-headless-for-provider tie-breaks
+     :provides     — set of provider keywords this backend serves (e.g. #{:claude})
+     :priority     — integer; higher wins in best-headless-for-provider tie-breaks
+     :capabilities — extra capability keywords (e.g. #{:chat-points}), unioned
+                     with the backend's own `headless/capabilities`
 
    Returns {:registered? true  :headless-id id} on success,
            {:registered? false :headless-id id :errors [...]} on failure."
-  ([headless-id backend]
-   (register-headless! headless-id backend nil))
+  ([headless-id backend] (register-headless! headless-id backend nil))
   ([headless-id backend opts]
    {:pre [(keyword? headless-id)]}
    (if-not (satisfies? headless/IHeadlessBackend backend)
-     (do (log/warn "Cannot register headless: does not satisfy IHeadlessBackend"
-                   {:headless-id headless-id})
-         {:registered? false
-          :headless-id headless-id
-          :errors ["Object does not satisfy IHeadlessBackend protocol"]})
-     (let [{:keys [provides priority]} opts
-           meta-entry (cond-> {:priority (or priority default-priority)}
+     (do (log/warn "Cannot register headless: does not satisfy IHeadlessBackend" {:headless-id headless-id})
+         {:registered? false :headless-id headless-id :errors ["Object does not satisfy IHeadlessBackend protocol"]})
+     (let [{:keys [provides priority capabilities]} opts
+           declared (set (headless/capabilities backend))
+           meta-entry (cond-> {:priority (or priority default-priority)
+                               :capabilities (into declared capabilities)}
                         (seq provides) (assoc :provides (set provides)))]
        (swap! registry assoc headless-id backend)
        (swap! metadata assoc headless-id meta-entry)
        (log/info "Headless backend registered" {:headless-id headless-id
-                                                :capabilities (headless/capabilities backend)
-                                                :provides    (:provides meta-entry)
-                                                :priority    (:priority meta-entry)})
-       {:registered? true
-        :headless-id headless-id}))))
+                                                 :capabilities (:capabilities meta-entry)
+                                                 :provides (:provides meta-entry)
+                                                 :priority (:priority meta-entry)})
+       {:registered? true :headless-id headless-id}))))
+
+;; The backend is checked inside and refused with :errors, so any value is accepted.
+(m/=> register-headless!
+      [:function
+       [:=> [:cat :keyword :any] Registration]
+       [:=> [:cat :keyword :any RegistrationOpts] Registration]])
 
 (defn resolve-headless-strategy
   "Look up headless-id in registry and wrap as ILingStrategy.
@@ -97,28 +128,39 @@
   (when-let [backend (get @registry headless-id)]
     (headless-strat/->headless-addon-strategy backend)))
 
+(m/=> resolve-headless-strategy [:=> [:cat :any] [:maybe strategy/LingStrategy]])
+
 (defn registered-headless
   "Return the set of registered headless-id keywords."
   []
   (set (keys @registry)))
+
+(m/=> registered-headless [:=> [:cat] [:set :keyword]])
 
 (defn get-headless-backend
   "Get the raw IHeadlessBackend instance for a headless-id, or nil."
   [headless-id]
   (get @registry headless-id))
 
+(m/=> get-headless-backend [:=> [:cat :any] [:maybe headless-strat/HeadlessBackend]])
+
 (defn headless-capabilities
-  "Get declared capabilities for a registered headless backend.
+  "Get declared capabilities for a registered headless backend: the
+   protocol set unioned with registration :capabilities.
    Returns the capability set, or nil if headless-id not registered."
   [headless-id]
-  (when-let [backend (get @registry headless-id)]
-    (headless/capabilities backend)))
+  (when (get @registry headless-id)
+    (get-in @metadata [headless-id :capabilities])))
+
+(m/=> headless-capabilities [:=> [:cat :any] [:maybe [:set :keyword]]])
 
 (defn headless-metadata
   "Get the registered metadata map for a headless-id, or nil.
    Shape: {:provides #{providers} :priority N}."
   [headless-id]
-  (get @metadata headless-id))
+  (reg-core/atom-get metadata headless-id))
+
+(m/=> headless-metadata [:=> [:cat :any] [:maybe BackendMetadata]])
 
 (defn deregister-headless!
   "Remove a headless backend from the registry (for addon shutdown).
@@ -132,6 +174,8 @@
       (log/info "Headless backend deregistered" {:headless-id headless-id}))
     {:deregistered? had-entry?
      :headless-id headless-id}))
+
+(m/=> deregister-headless! [:=> [:cat :any] [:map [:deregistered? :boolean] [:headless-id :any]]])
 
 (defn best-headless-for-provider
   "Return the best headless-id for a provider keyword (:claude, :openai, etc.),
@@ -169,6 +213,8 @@
                            (namespace %))
                        (registered-headless)))))))
 
+(m/=> best-headless-for-provider [:=> [:cat [:maybe :keyword]] [:maybe :keyword]])
+
 (defn resolve-default-backend
   "Resolve the configured default headless-backend keyword.
 
@@ -191,8 +237,7 @@
    META-INF discovery and `register-headless!`; the operator picks
    among them in config.edn."
   [provider-kw]
-  (let [configured (try (headless-defaults/default-backend)
-                        (catch Throwable _ nil))]
+  (let [configured (swallow/attempt (headless-defaults/default-backend))]
     (cond
       ;; :auto sentinel — registry-driven preference.
       (or (nil? configured) (headless-defaults/auto? configured))
@@ -210,9 +255,55 @@
                      :provider   provider-kw})
           (best-headless-for-provider provider-kw)))))
 
+(m/=> resolve-default-backend [:=> [:cat [:maybe :keyword]] [:maybe :keyword]])
+
+(defn backend-gap
+  "Pure. {:configured k :registered #{...}} when CONFIGURED is a concrete
+   backend keyword absent from REGISTERED; nil for nil, the :auto sentinel,
+   a non-keyword, or a registered backend."
+  [configured registered]
+  (let [registered (set registered)]
+    (when (and (keyword? configured)
+               (not (headless-defaults/auto? configured))
+               (not (contains? registered configured)))
+      {:configured configured :registered registered})))
+
+(m/=> backend-gap
+      [:=> [:cat :any [:maybe [:or [:set :keyword] [:sequential :keyword]]]]
+       [:maybe [:map [:configured :keyword] [:registered [:set :keyword]]]]])
+
+(defn missing-configured-backend
+  "`backend-gap` of the configured default backend against this process's
+   registry. An unreadable config reads as :auto."
+  []
+  (backend-gap (swallow/attempt (headless-defaults/default-backend))
+               (registered-headless)))
+
+(m/=> missing-configured-backend
+      [:=> [:cat] [:maybe [:map [:configured :keyword] [:registered [:set :keyword]]]]])
+
+(defn ensure-configured-backend!
+  "Nil when a :headless spawn may resolve its backend. Throws ex-info
+   {:reason :spawn/backend-unavailable :configured :registered} when the
+   configured default backend is a concrete keyword that is not registered."
+  []
+  (when-let [{:keys [configured registered]} (missing-configured-backend)]
+    (throw (ex-info (str "Configured headless backend " configured
+                         " is not registered (registered: " (pr-str (vec (sort registered)))
+                         "). The addon that contributes it is not mounted. Remount it"
+                         " (hot reload / hot activate), or set [:headless :default-backend]"
+                         " to :auto in config.edn to accept any registered backend.")
+                    {:reason :spawn/backend-unavailable
+                     :configured configured
+                     :registered registered}))))
+
+(m/=> ensure-configured-backend! [:=> [:cat] :nil])
+
 (defn clear-registry!
   "Reset the headless registry. Intended for testing only."
   []
   (reset! registry {})
   (reset! metadata {})
   nil)
+
+(m/=> clear-registry! [:=> [:cat] :nil])

@@ -20,6 +20,7 @@
             [hive-mcp.server.init :as init]
             [hive-mcp.server.routes :as routes]
             [hive-mcp.dns.result :as result]
+            [malli.core :as m]
             [taoensso.timbre :as log]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -129,6 +130,8 @@
           (let [load-config! (resolve 'hive-mcp.config.core/load-global-config!)
                 scan!        (resolve 'hive-mcp.tools.hive-project/scan-and-generate-missing!)]
             (load-config!)
+            (result/rescue-log ":hive/config transport chains" nil
+              ((requiring-resolve 'hive-mcp.transport.registry/install!)))
             (let [scan-result (scan!)]
               (log/info ":hive/config global config loaded + auto-gen .hive-project.edn:" scan-result)
               {:config-loaded true :scan-result scan-result})))]
@@ -139,24 +142,39 @@
   [_ _state]
   ;; Config is read-once; no resources to release.
   ;; Global config atom persists across resets (re-read on next init-key).
-  (log/info ":hive/config halt — noop (config is read-once)"))
+  ;; The transport probe loops are the one thread this key starts.
+  (result/rescue-log ":hive/config halt transport probes" nil
+    ((requiring-resolve 'hive-mcp.transport.registry/stop-probe-loops!)))
+  (log/info ":hive/config halt — config is read-once; transport probes stopped"))
 
 ;; =============================================================================
 ;; :hive/extensions — Classpath addon discovery + self-registration
 ;; =============================================================================
 
+(defn discovery-mode
+  "Addon discovery the :hive/extensions CONFIG asks for: :classpath (the
+   default, every META-INF/hive-addons manifest) or :none (core only)."
+  [config]
+  (get config :discover :classpath))
+
+(m/=> discovery-mode [:=> [:cat [:maybe [:map [:discover {:optional true} :keyword]]]] :keyword])
+
 (defmethod ig/init-key :hive/extensions
-  [_ _config]
-  (log/info ":hive/extensions init — loading classpath extensions + addon discovery")
-  (let [{:keys [ok? result]}
-        (try {:ok? true :result (init/load-extensions!)}
-             (catch Throwable t
-               (log/warn t ":hive/extensions load-extensions! threw (non-fatal) — some addons may be missing")
-               {:ok? false :result nil}))]
-    {:status     (if ok? :running :failed)
-     :registered (:registered result)
-     :total      (:total result)
-     :sources    (:sources result)}))
+  [_ config]
+  (if (= :none (discovery-mode config))
+    (do (log/info ":hive/extensions init — addon discovery off (:discover :none), core only")
+        (init/install-owner-liveness!)
+        {:status :bare :registered 0 :total 0 :sources []})
+    (do (log/info ":hive/extensions init — loading classpath extensions + addon discovery")
+        (let [{:keys [ok? result]}
+              (try {:ok? true :result (init/load-extensions!)}
+                   (catch Throwable t
+                     (log/warn t ":hive/extensions load-extensions! threw (non-fatal) — some addons may be missing")
+                     {:ok? false :result nil}))]
+          {:status     (if ok? :running :failed)
+           :registered (:registered result)
+           :total      (:total result)
+           :sources    (:sources result)}))))
 
 (defmethod ig/halt-key! :hive/extensions
   [_ state]

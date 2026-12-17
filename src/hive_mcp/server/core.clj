@@ -22,11 +22,16 @@
             [hive-mcp.system.layer3]
             [hive-mcp.system.layer4]
             [hive-mcp.system.layer5]
+            [hive-mcp.system.addon-hot]
             [hive-mcp.system.keepalive :as keepalive]
             ;; Engine resilience — defense-in-depth L0.3 boot-time hprof control
             [hive-mcp.engine.hprof.boot :as hprof]
             ;; Engine resilience — defense-in-depth L0.5 bounded manifold pool
-            [hive-mcp.engine.manifold-pool :as manifold-pool])
+            [hive-mcp.engine.manifold-pool :as manifold-pool]
+            [hive-mcp.config.io :as config-io]
+            [hive-mcp.server.log-sink :as log-sink]
+            [malli.core :as m]
+            [hive-mcp.server.log-guard :as log-guard])
   (:gen-class))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -37,15 +42,56 @@
 ;; This is CRITICAL for MCP servers — stdout is the JSON-RPC channel
 ;; =============================================================================
 
+(defonce console-sink
+  (log-sink/make-sink (log-sink/err-stream-writer)))
+
+(defonce file-sink
+  (log-sink/make-sink (log-guard/guarded-writer (log-sink/file-line-writer))))
+
+(defonce ^{:doc "Embedding warnings beside coordinator.log, so a starved or failing
+   embedder leaves an on-disk trace (kanban 20261020223606-16e6e1ef). A delay:
+   only `install-log-files!` (the -main path) starts its drain thread."}
+  embed-log-sink
+  (delay (log-sink/make-sink
+          (log-guard/guarded-writer
+           (log-sink/file-line-writer
+            (io/file (.getParentFile ^java.io.File (log-sink/file-path)) "embeddings.log"))))))
+
+(defn- install-log-files!
+  "Production wiring, called from -main: route embedding warnings to
+   embeddings.log, and close both file sinks in a JVM shutdown hook. Those
+   sinks call libc through JNA on daemon threads; closing them first means no
+   native log call is in flight while the JVM tears down (kanban
+   20261020231003-2a41a962). Returns the hook thread."
+  []
+  (let [embed @embed-log-sink]
+    (log/merge-config!
+     {:appenders {:embedding-warnings
+                  {:enabled? true
+                   :async? false
+                   :fn (log-guard/ns-warn-appender-fn embed ["hive-mcp.embeddings."])}}})
+    (log-guard/register-close-on-shutdown! [file-sink embed] 2000)))
+
+(defn register-coordinator-file!
+  "Install the boot-only file appender over an injected asynchronous sink."
+  [sink]
+  (log/merge-config!
+   {:appenders {:coordinator-file {:enabled? true
+                                   :async? false
+                                   :fn (log-sink/boot-appender-fn sink)}}}))
+
+(m/=> register-coordinator-file! [:=> [:cat log-sink/Sink] :map])
+
+;; Min level from HIVE_MCP_LOG_LEVEL, default :info. Timbre's own default is
+;; :debug, which the server must not run at (see log-sink/parse-log-level).
 (log/merge-config!
- {:appenders
+ {:min-level (log-sink/parse-log-level (System/getenv "HIVE_MCP_LOG_LEVEL"))
+  :appenders
   {:println {:enabled? true
              :async? false
-             :fn (fn [data]
-                   (let [{:keys [output_]} data]
-                     (binding [*out* *err*]
-                       (println (force output_)))))}}})
+             :fn (log-sink/appender-fn console-sink)}}})
 
+(register-coordinator-file! file-sink)
 ;; =============================================================================
 ;; System State — single defonce atom replaces 6 private atoms
 ;; =============================================================================
@@ -62,18 +108,40 @@
 ;; =============================================================================
 
 (defn profile-from
-  "The profile keyword for a CLI --profile value and a HIVE_PROFILE value,
-   either of which may be nil. Precedence: CLI > env > :desktop. Pure, so the
-   precedence can be tested under any ambient environment."
-  [cli-profile env-profile]
-  (keyword (or cli-profile env-profile "desktop")))
+  "The profile keyword for a CLI --profile value, a HIVE_PROFILE value and the
+   config.edn [:system :profile] value, any of which may be nil. Precedence:
+   CLI > env > config.edn > :desktop. Pure, so the precedence can be tested
+   under any ambient environment."
+  ([cli-profile env-profile] (profile-from cli-profile env-profile nil))
+  ([cli-profile env-profile config-profile]
+   (keyword (or cli-profile env-profile config-profile "desktop"))))
+
+(def ProfileName
+  "A profile as the CLI, the env or config.edn spell it: a string or a
+   keyword, nil when that source names none."
+  [:maybe [:or [:string {:min 1}] :keyword]])
+
+(m/=> profile-from [:function
+                    [:=> [:cat ProfileName ProfileName] :keyword]
+                    [:=> [:cat ProfileName ProfileName ProfileName] :keyword]])
+
+(defn config-system
+  "The :system section of config.edn: {:profile kw, :overrides {ig-key map-or-nil}}.
+   {} when the file or the section is absent or unreadable."
+  []
+  (or (some-> (config-io/read-config-file config-io/config-path) :ok :system) {}))
+
+(m/=> config-system [:=> [:cat] [:map [:profile {:optional true} :any]
+                                 [:overrides {:optional true} [:maybe :map]]]])
 
 (defn resolve-profile
-  "Resolve profile keyword from CLI --profile arg, HIVE_PROFILE env, or :desktop.
-   Precedence: explicit arg > env > default."
+  "Resolve the profile keyword from the CLI --profile arg, HIVE_PROFILE env,
+   config.edn [:system :profile], or :desktop, in that order."
   ([] (resolve-profile nil))
   ([cli-profile]
-   (profile-from cli-profile (System/getenv "HIVE_PROFILE"))))
+   (profile-from cli-profile (System/getenv "HIVE_PROFILE") (:profile (config-system)))))
+
+(m/=> resolve-profile [:function [:=> [:cat] :keyword] [:=> [:cat ProfileName] :keyword]])
 
 (defn read-base-config
   "Read and parse the base system.edn config with Integrant readers."
@@ -84,6 +152,12 @@
                     {:resource "hive/system.edn"
                      :hint "Ensure resources/ is on :paths"}))))
 
+(def SystemConfig
+  "An Integrant config: component key -> its config."
+  [:map-of :keyword :any])
+
+(m/=> read-base-config [:=> [:cat] SystemConfig])
+
 (defn read-profile-config
   "Read profile overlay EDN. Returns {} if profile file not found."
   [profile]
@@ -93,23 +167,32 @@
       (do (log/warn "Profile" path "not found, using base config only")
           {}))))
 
-(defn load-system-config
-  "Load base system.edn merged with profile overlay via meta-merge.
-   Profile nil keys are removed (Integrant convention for exclusion).
+(m/=> read-profile-config [:=> [:cat [:or :keyword :string]] SystemConfig])
 
-   Note: meta-merge ignores nil overlay values (keeps base), so we must
-   explicitly dissoc keys that the profile sets to nil BEFORE merging."
+(defn apply-overlay
+  "BASE with OVERLAY meta-merged over it. A key OVERLAY sets to nil is removed
+   (Integrant exclusion); meta-merge alone would keep the base value."
+  [base overlay]
+  (let [nil-keys (into #{} (comp (filter (fn [[_ v]] (nil? v))) (map key)) overlay)
+        overlay' (into {} (remove (fn [[_ v]] (nil? v))) overlay)]
+    (apply dissoc (meta-merge base overlay') nil-keys)))
+
+(m/=> apply-overlay [:=> [:cat [:map-of :any :any] [:map-of :any :any]] [:map-of :any :any]])
+
+(defn load-system-config
+  "Base system.edn, then the profile overlay, then config.edn's
+   [:system :overrides], each applied with `apply-overlay`."
   ([] (load-system-config (resolve-profile)))
-  ([profile]
-   (let [base       (read-base-config)
-         overlay    (read-profile-config profile)
-         ;; Identify keys the profile explicitly sets to nil (exclusion markers)
-         nil-keys   (into #{} (comp (filter (fn [[_ v]] (nil? v))) (map key)) overlay)
-         ;; Remove nil entries from overlay before meta-merge (meta-merge ignores nil)
-         overlay'   (into {} (remove (fn [[_ v]] (nil? v))) overlay)
-         ;; Merge remaining overlay into base, then remove excluded keys
-         merged     (meta-merge base overlay')]
-     (apply dissoc merged nil-keys))))
+  ([profile] (load-system-config profile (:overrides (config-system))))
+  ([profile overrides]
+   (-> (read-base-config)
+       (apply-overlay (read-profile-config profile))
+       (apply-overlay (or overrides {})))))
+
+(m/=> load-system-config [:function
+                          [:=> [:cat] SystemConfig]
+                          [:=> [:cat [:or :keyword :string]] SystemConfig]
+                          [:=> [:cat [:or :keyword :string] [:maybe [:map-of :any :any]]] SystemConfig]])
 
 ;; =============================================================================
 ;; Boot timing — per-init-key duration instrumentation
@@ -144,22 +227,42 @@
                            r  (ig/init-key k v)
                            ms (/ (- (System/nanoTime) s) 1e6)]
                        (swap! timings conj [k ms])
-                       (log/info (format "[boot-timing] init %-30s %9.1f ms" (str k) ms))
+                       (log/info (log-sink/boot-event k :init ms :ok))
                        r))
                    assertf
                    ig/resolve-key)
           total   (/ (- (System/nanoTime) t0) 1e6)
           slowest (take 8 (sort-by (comp - second) @timings))]
-      (log/info (format "[boot-timing] ===== ig/init complete: %.1f ms over %d keys ====="
-                        total (count @timings)))
+      (log/info (log-sink/boot-event :system :complete total :ok))
       (doseq [[k ms] slowest]
-        (log/info (format "[boot-timing]   slowest %-30s %9.1f ms  (%.0f%%)"
-                          (str k) ms (* 100.0 (/ ms (max total 0.001))))))
+        (log/info (log-sink/boot-event k :slowest ms :ok)))
       sys)))
 
 ;; =============================================================================
 ;; Lifecycle — start! / stop! / reset!
 ;; =============================================================================
+
+(defn install-metrics!
+  "Install the metrics port sink and contribute the `project metrics` verbs,
+   both bound late (a no-op when hive-ttracking.metrics is absent), then start
+   the JVM resource sampler (idempotent). Never throws."
+  []
+  (try
+    (when-let [install (requiring-resolve 'hive-mcp.telemetry.metrics/install-default!)]
+      (when (install)
+        (when-let [verbs (requiring-resolve 'hive-mcp.telemetry.metrics-tool/install!)]
+          (verbs))))
+    (catch Throwable e
+      (log/warn "metrics install failed (non-fatal):" (ex-message e))
+      nil))
+  (try
+    (when-let [start (requiring-resolve 'hive-mcp.telemetry.resources/start-default!)]
+      (start))
+    (catch Throwable e
+      (log/warn "resource sampler start failed (non-fatal):" (ex-message e))
+      nil)))
+
+(m/=> install-metrics! [:=> [:cat] :any])
 
 (defn start!
   "Initialize the Integrant system from system.edn + profile overlay.
@@ -170,8 +273,12 @@
    Idempotent guard: throws if system already running.
 
    Accepts optional profile keyword (:desktop, :k8s-headless, :k8s-minimal).
-   Profile precedence: explicit :profile > HIVE_PROFILE env > :desktop."
-  [& {:keys [profile] :or {profile nil}}]
+   Profile precedence: explicit :profile > HIVE_PROFILE env > :desktop.
+   `:hprof-boot!` is a boot port for isolated lifecycle tests; production
+   defaults to hprof/boot! and retains the disk-pressure abort.
+   The metrics sink (`install-metrics!`) is installed before ig/init so boot
+   work is observed too."
+  [& {:keys [profile hprof-boot!] :or {profile nil hprof-boot! hprof/boot!}}]
   (let [profile (resolve-profile profile)]
     (when @system
       (throw (ex-info "System already running. Call (stop!) first or (reset!) to restart."
@@ -181,10 +288,11 @@
       (log/info "Targeting Emacs daemon:" sock))
     ;; ENGINE-L0.3 — rotate stale hprofs and abort early on disk pressure
     ;; before allocating any heap-heavy subsystems.
-    (hprof/boot!)
+    (hprof-boot!)
     ;; ENGINE-L0.5 — cap manifold's wait-pool BEFORE any deferred runs
     ;; (the wait-pool fn is delay-cached, so this must precede ig/init).
     (manifold-pool/boot!)
+    (install-metrics!)
     (let [config (load-system-config profile)
           sys    (timed-init config)]
       (clojure.core/reset! system sys)
@@ -199,23 +307,36 @@
       (log/info "Integrant system initialized:" (count sys) "keys")
       sys)))
 
+(def StartOpts
+  "start! / reset! keyword args: :profile, and the :hprof-boot! port."
+  [:* [:alt [:cat [:= :profile] ProfileName]
+       [:cat [:= :hprof-boot!] [:=> [:cat] :any]]]])
+
+(m/=> start! [:=> [:cat StartOpts] SystemConfig])
+
 (defn stop!
   "Halt the running Integrant system. Safe to call when no system running.
-   Keys are halted in reverse init order (Integrant default)."
+   Keys are halted in reverse init order (Integrant default). The JVM
+   resource sampler is stopped too (idempotent)."
   []
   (when-let [sys @system]
     (log/info "Halting Integrant system...")
     (ig/halt! sys)
     (clojure.core/reset! system nil)
+    (try (when-let [stop (requiring-resolve 'hive-mcp.telemetry.resources/stop!)] (stop))
+         (catch Throwable _ nil))
     (log/info "Integrant system halted.")
     :halted))
+
+(m/=> stop! [:=> [:cat] [:maybe [:= :halted]]])
 
 (defn reset!
   "Stop system, reload changed namespaces via clj-reload, re-init system.
    The full REPL-driven development cycle.
 
-   clj-reload is dev-only (not in main deps), so we use requiring-resolve."
-  [& {:keys [profile] :or {profile nil}}]
+   clj-reload is dev-only (not in main deps), so we use requiring-resolve.
+   Accepts the same optional hprof boot port as start! for isolated tests."
+  [& {:keys [profile hprof-boot!] :or {profile nil hprof-boot! hprof/boot!}}]
   (let [profile (or profile (resolve-profile))]
     (stop!)
     (log/info "Reloading changed namespaces...")
@@ -223,7 +344,9 @@
       (do (reload-fn)
           (log/info "Namespaces reloaded. Restarting..."))
       (log/warn "clj-reload not available (dev-only dep). Skipping reload."))
-    (start! :profile profile)))
+    (start! :profile profile :hprof-boot! hprof-boot!)))
+
+(m/=> reset! [:=> [:cat StartOpts] SystemConfig])
 
 ;; =============================================================================
 ;; Blocking — keepalive integration for -main
@@ -278,9 +401,14 @@
 
    Profile precedence: --profile flag > HIVE_PROFILE env > desktop"
   [& args]
+  (install-log-files!)
   (let [{:keys [profile]} (parse-cli-args args)
         sys (start! :profile profile)]
     (block-until-shutdown! sys)))
+
+;; CLI strings in. It blocks until shutdown and then System/exit, so no value
+;; ever comes back; :nil is the output type of a call that does not return.
+(m/=> -main [:=> [:cat [:* :string]] :nil])
 
 (comment
   ;; For REPL development — use dev/user.clj (go)/(halt)/(reset) instead

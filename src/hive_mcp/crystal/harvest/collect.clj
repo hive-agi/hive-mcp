@@ -16,7 +16,7 @@
             [hive-mcp.crystal.recall :as recall]
             [hive-spi.editor.services :as svc]
             [hive-mcp.swarm.datascript :as ds]
-            [hive-mcp.agent.context :as ctx]
+            [hive-mcp.context.request :as ctx]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.vectordb.facade :as facade]
             [hive-mcp.knowledge-graph.edges :as kg-edges]
@@ -30,7 +30,12 @@
             [taoensso.timbre :as log]
             [hive-mcp.crystal.harvest.attribution :as attr]
             [hive-mcp.crystal.harvest.partition :as part]
-            [hive-mcp.session.current :as session]))
+            [hive-mcp.session.current :as session]
+            [hive-mcp.project.tree :as tree]
+            [hive-mcp.crystal.harvest.git-scopes :as git-scopes]
+            [malli.core :as m]
+            [hive-mcp.crystal.harvest.by-scope :as bs]
+            [malli.util :as mu]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -88,6 +93,19 @@
 ;; =============================================================================
 ;; Kept for fallback and compatibility. Prefer direct-* versions.
 
+(def HarvestOpts
+  "Options every harvester accepts. nil means 'use the request context'."
+  [:maybe [:map
+           [:directory   {:optional true} [:maybe :string]]
+           [:agent-id    {:optional true} [:maybe :string]]
+           [:session-ref {:optional true} [:maybe :map]]
+           [:parent-of   {:optional true} [:maybe [:map-of :string :string]]]
+           [:lineage     {:optional true} [:maybe [:set :string]]]]])
+
+(def HarvestErr
+  "A source failure carried under :error / :errors."
+  [:map [:type [:enum :harvest-failed :harvest-timeout :git-failed]] [:fn {:optional true} :string]])
+
 (defn ^:deprecated harvest-session-progress
   "DEPRECATED: Use harvest-all (direct Chroma access). Legacy Emacs roundtrip version."
   ([] (harvest-session-progress nil))
@@ -112,6 +130,11 @@
                         {:notes []
                          :count 0
                          :error err}))))))
+
+(m/=> harvest-session-progress
+      [:function
+       [:=> [:cat] [:map [:notes [:vector :map]] [:count [:int {:min 0}]] [:error {:optional true} HarvestErr]]]
+       [:=> [:cat HarvestOpts] [:map [:notes [:vector :map]] [:count [:int {:min 0}]] [:error {:optional true} HarvestErr]]]])
 
 (defn ^:deprecated harvest-completed-tasks
   "DEPRECATED: Use harvest-all (direct DataScript+Chroma access). Legacy Emacs roundtrip version."
@@ -158,6 +181,11 @@
                              :project-id project-id}
                       err (assoc :error err))))))
 
+(m/=> harvest-completed-tasks
+      [:function
+       [:=> [:cat] [:map [:tasks [:sequential :map]] [:count [:int {:min 0}]] [:ds-count [:int {:min 0}]] [:emacs-count [:int {:min 0}]] [:error {:optional true} HarvestErr]]]
+       [:=> [:cat HarvestOpts] [:map [:tasks [:sequential :map]] [:count [:int {:min 0}]] [:ds-count [:int {:min 0}]] [:emacs-count [:int {:min 0}]] [:error {:optional true} HarvestErr]]]])
+
 (defn ^:deprecated harvest-git-commits
   "DEPRECATED: Use harvest-all (direct JVM subprocess). Legacy Emacs roundtrip version."
   ([] (harvest-git-commits nil))
@@ -185,13 +213,110 @@
                          :count 0
                          :error err}))))))
 
+(m/=> harvest-git-commits
+      [:function
+       [:=> [:cat] [:map [:commits [:sequential :string]] [:count [:int {:min 0}]] [:error {:optional true} HarvestErr]]]
+       [:=> [:cat HarvestOpts] [:map [:commits [:sequential :string]] [:count [:int {:min 0}]] [:error {:optional true} HarvestErr]]]])
+
 ;; =============================================================================
 ;; Direct Harvest Functions (bypass Emacs — JVM-native)
 ;; =============================================================================
 
+(defn- tag-id
+  "The part of tag T after PREFIX, nil when T does not start with it."
+  [t prefix]
+  (when (and (string? t) (str/starts-with? t prefix))
+    (subs t (count prefix))))
+
+(defn authored-by-lineage?
+  "True when memory entry ENTRY carries an `agent:<id>` or `agent-session:<id>`
+   tag whose id is in LINEAGE. Pure. The bare `coordinator` role is never in a
+   lineage, so the shared `agent:coordinator` tag attributes nothing; the
+   per-session `agent-session:coordinator:<hex>` tag does.
+   Kanban 20261214102140-0d437abb."
+  [entry lineage]
+  (boolean (some (fn [t] (or (contains? lineage (tag-id t "agent:"))
+                             (contains? lineage (tag-id t "agent-session:"))))
+                 (:tags entry))))
+
+(m/=> authored-by-lineage? [:=> [:cat [:maybe :map] [:set :string]] :boolean])
+
+(defn scope-rows-by-agent
+  "Keep the registry rows whose AGENT-KEY value is in LINEAGE. Pure. A nil
+   lineage means the caller asked for no scoping and ROWS come back as they
+   are; with a lineage, a row that names no agent cannot be attributed to the
+   caller and is dropped.
+   Kanban 20261214102140-0d437abb."
+  [rows agent-key lineage]
+  (if (nil? lineage)
+    rows
+    (filterv #(contains? lineage (get % agent-key)) rows)))
+
+(m/=> scope-rows-by-agent [:=> [:cat [:maybe [:sequential [:maybe :map]]] :keyword [:maybe [:set :string]]] [:sequential :any]])
+
+(defn scope-task-harvest
+  "Narrow a `harvest-tasks-direct` result to LINEAGE. Pure. A DataScript row is
+   the caller's when its :agent-id is in the lineage; a Chroma card note when
+   it carries a lineage `agent:`/`agent-session:` tag. nil lineage: unchanged.
+   Kanban 20261214102140-0d437abb."
+  [h lineage]
+  (if (nil? lineage)
+    h
+    (let [mine (filterv #(if (= :chroma (:source %))
+                           (authored-by-lineage? % lineage)
+                           (contains? lineage (:agent-id %)))
+                        (:tasks h))]
+      (assoc h :tasks mine :count (count mine)
+             :ds-count (count (filter #(= :datascript (:source %)) mine))
+             :chroma-count (count (filter #(= :chroma (:source %)) mine))))))
+
+(m/=> scope-task-harvest [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
+(defn scope-kanban-activity
+  "Narrow a `harvest-kanban-activity` result to LINEAGE by :agent-id. Pure."
+  [h lineage]
+  (if (nil? lineage)
+    h
+    (let [mine (scope-rows-by-agent (:tasks-completed h) :agent-id lineage)]
+      (assoc h :tasks-completed mine :completed-count (count mine)))))
+
+(m/=> scope-kanban-activity [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
+(defn scope-kanban-movements
+  "Narrow a `harvest-kanban-movements-direct` result to LINEAGE by the
+   movement's :kanban-movement/agent-id, recomputing :count and :transitions.
+   Pure. A movement stamped with no agent cannot be attributed and is dropped."
+  [h lineage]
+  (if (nil? lineage)
+    h
+    (let [mine (scope-rows-by-agent (:movements h) :kanban-movement/agent-id lineage)]
+      (assoc h :movements mine :count (count mine)
+             :transitions (frequencies
+                           (map #(str (or (:kanban-movement/from %) "nil") "->" (:kanban-movement/to %))
+                                mine))))))
+
+(m/=> scope-kanban-movements [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+
+(defn moved-cards
+  "The cards a harvest's kanban movements moved: [{:id :from :to :title}] in
+   movement order. Pure. This is what the wrap's `kanban->done` count counts,
+   so a reader can check the count against the board.
+   Kanban 20261214102140-0d437abb."
+  [kanban-movements]
+  (mapv (fn [mv] {:id (:kanban-movement/task-id mv)
+                  :from (:kanban-movement/from mv)
+                  :to (:kanban-movement/to mv)
+                  :title (:kanban-movement/title mv)})
+        (:movements kanban-movements)))
+
+(m/=> moved-cards [:=> [:cat [:maybe :map]] [:vector :map]])
+
 (defn- harvest-progress-direct
-  "Harvest progress notes directly from Chroma (no Emacs roundtrip)."
-  [{:keys [directory]}]
+  "Harvest progress notes directly from Chroma (no Emacs roundtrip).
+
+   :lineage, when given, keeps only the notes written by the caller or its
+   lings; without it every author's ephemeral notes in the project come back."
+  [{:keys [directory lineage]}]
   (result/rescue {:notes [] :count 0}
                  (let [dir (or directory (ctx/current-directory))
                        project-id (when dir (scope/get-current-project-id dir))
@@ -201,6 +326,7 @@
                                                  :limit 100)
                        notes (->> raw
                                   (filter #(= "ephemeral" (:duration %)))
+                                  (filter #(or (nil? lineage) (authored-by-lineage? % lineage)))
                                   (take 50)
                                   vec)
                        ms (- (System/currentTimeMillis) t0)]
@@ -256,6 +382,34 @@
                     :chroma-count (count chroma-tasks)
                     :project-id project-id})))
 
+(defn- git-log-since
+  "GitLog reader for `git-scopes/harvest-descendant-commits`: one-line commits
+   in DIR since SINCE, or {:error ...} when git fails."
+  [since dir]
+  (let [{:keys [exit out err]} (sh "git" "log" (str "--since=" since) "--oneline" :dir dir)]
+    (if (zero? exit)
+      {:commits (if (str/blank? out) [] (str/split-lines (str/trim out)))}
+      {:error {:type :git-failed :exit exit :err err}})))
+
+(defn- with-descendant-commits
+  "ROOT-RESULT plus the commits of descendant projects of DIR's project that
+   live in their own git repositories (HCR, include_descendants semantics).
+   A project with no such descendants gets ROOT-RESULT unchanged.
+   Kanban 20260516114613-10aeb0be."
+  [root-result dir since]
+  (result/rescue root-result
+                 (let [pid (when dir (scope/get-current-project-id dir))
+                       repos (when pid
+                               (git-scopes/descendant-repos
+                                (:project/git-root (tree/query-project-by-id pid))
+                                (keep tree/query-project-by-id
+                                      (sort (tree/get-descendant-ids pid)))))]
+                   (if (seq repos)
+                     (git-scopes/merge-commit-sets
+                      root-result
+                      (git-scopes/harvest-descendant-commits (partial git-log-since since) repos))
+                     root-result))))
+
 (defn- harvest-commits-direct
   "Harvest git commits via JVM subprocess (no Emacs roundtrip)."
   [{:keys [directory agent-id]}]
@@ -276,18 +430,29 @@
                      (let [commits (when (and out (not (str/blank? out)))
                                      (str/split-lines (str/trim out)))]
                        (log/info "harvest-commits-direct:" (count (or commits [])) "commits in" ms "ms")
-                       {:commits (or commits [])
-                        :count (count (or commits []))
-                        :directory dir})
+                       (with-descendant-commits
+                         {:commits (or commits [])
+                          :count (count (or commits []))
+                          :directory dir}
+                         dir since))
                      (do
                        (log/warn "harvest-commits-direct: git failed exit=" exit "err=" err "in" ms "ms")
-                       {:commits []
-                        :count 0
-                        :error {:type :git-failed :exit exit :err err}})))))
+                       ;; An umbrella that is not itself a git repository still
+                       ;; harvests the repositories of its descendants.
+                       (with-descendant-commits
+                         {:commits []
+                          :count 0
+                          :error {:type :git-failed :exit exit :err err}}
+                         dir since))))))
 
 (defn- harvest-hivemind-messages
-  "Harvest hivemind shouts since session start (no Emacs roundtrip)."
-  [{:keys [directory agent-id]}]
+  "Harvest hivemind shouts since session start (no Emacs roundtrip).
+
+   :lineage, when given, is the set of agent ids whose shouts belong to this
+   wrap: the caller and its own lings. Without it every author in the project
+   (and every author's `global` shouts) is returned, which is how a wrap came
+   to summarize other sessions' work. Kanban 20261002152638-34671747."
+  [{:keys [directory agent-id lineage]}]
   (result/rescue {:messages [] :count 0}
                  (let [dir (or directory (ctx/current-directory))
                        project-id (when dir (scope/get-current-project-id dir))
@@ -297,12 +462,16 @@
                                  (crystal/get-session-start nil))
                        since-ms (if start (.toEpochMilli start) 0)
                        t0 (System/currentTimeMillis)
-                       messages (piggyback/fetch-history :since since-ms
-                                                        :limit 100
+                       fetched (piggyback/fetch-history :since since-ms
+                                                        :limit (if lineage 5000 100)
                                                         :project-id project-id)
+                       messages (if lineage
+                                  (->> fetched (filter #(contains? lineage (:a %))) (take 100) vec)
+                                  fetched)
                        ms (- (System/currentTimeMillis) t0)]
                    (log/info "harvest-hivemind-messages:" (count messages) "shouts in" ms "ms"
-                             "since" (or (some-> start .toString) "epoch"))
+                             "since" (or (some-> start .toString) "epoch")
+                             "lineage:" (some-> lineage count))
                    {:messages (vec messages)
                     :count (count messages)
                     :project-id project-id})))
@@ -401,6 +570,70 @@
 ;; Harvest Result Assembly (pure)
 ;; =============================================================================
 
+(defn lineage-agent-ids
+  "The agent ids whose activity belongs to `agent-id`'s wrap: itself plus every
+   slave whose parent chain reaches it. Pure over `slaves`, the swarm rows
+   ({:slave/id, :slave/parent-id or :slave/parent {:slave/id}}).
+
+   nil for a blank id or the bare `coordinator` role: the role names every
+   coordinator session at once, so it owns no one's shouts.
+   Kanban 20261002152638-34671747."
+  [agent-id slaves]
+  (when (and (string? agent-id)
+             (not (str/blank? agent-id))
+             (not= ctx/coordinator-role agent-id))
+    (let [parent (into {}
+                       (keep (fn [s]
+                               (let [id (:slave/id s)
+                                     p  (or (:slave/parent-id s)
+                                            (get-in s [:slave/parent :slave/id]))]
+                                 (when (and id p (not= id p)) [id p]))))
+                       slaves)
+          owned? (fn [id]
+                   (loop [cur id seen #{}]
+                     (cond
+                       (= cur agent-id)      true
+                       (nil? cur)            false
+                       (contains? seen cur)  false
+                       :else (recur (get parent cur) (conj seen cur)))))]
+      (into #{agent-id} (filter owned?) (keys parent)))))
+
+(m/=> lineage-agent-ids [:=> [:cat :any [:maybe [:sequential [:maybe :map]]]] [:maybe [:set :string]]])
+
+(defn scope-recalls
+  "Keep the recall-buffer entries read by `lineage` in `project-id`. Pure.
+   An event carries its reader as :agent-id and its project as :project; an
+   event that names neither cannot be attributed and is dropped."
+  [recalls lineage project-id]
+  (into {}
+        (keep (fn [[id events]]
+                (let [mine (filterv #(and (contains? lineage (:agent-id %))
+                                          (= project-id (:project %)))
+                                    events)]
+                  (when (seq mine) [id mine]))))
+        recalls))
+
+(m/=> scope-recalls [:=> [:cat [:maybe [:map-of :any [:sequential [:maybe :map]]]] [:maybe [:set :string]] [:maybe :string]]
+                     [:map-of :any [:vector :map]]])
+
+(defn scope-created-ids
+  "Keep the created entries scoped to `project-id`. Pure. An unscoped entry
+   names no project, so it is not this wrap's to summarize."
+  [entries project-id]
+  (filterv #(= project-id (:project-id %)) entries))
+
+(m/=> scope-created-ids [:=> [:cat [:maybe [:sequential [:maybe :map]]] [:maybe :string]] [:vector [:maybe :map]]])
+
+(defn caller-lineage
+  "Effectful: `lineage-agent-ids` of `agent-id` over the live swarm rows, the
+   value a wrap passes to `harvest-all` as :lineage. Never nil: a caller with
+   no resolvable id (blank, or the bare coordinator role) owns nothing."
+  [agent-id]
+  (or (lineage-agent-ids agent-id (result/rescue [] (ds/get-all-slaves)))
+      #{}))
+
+(m/=> caller-lineage [:=> [:cat :any] [:set :string]])
+
 (defn assemble-harvest-result
   "Pure fn: assembles the final harvest result map from deref'd harvest data.
    No IO — only data transformation.
@@ -431,6 +664,7 @@
              :recall-count         (count recalls)
              :hivemind-shout-count (:count hivemind)
              :kanban-completed     (:completed-count kanban)
+             :kanban-closed-transitions (count (filter #(= "done" (name (or (:kanban-movement/to %) :unknown))) (:movements kanban-mvs)))
              :kg-edge-count        (:count kg-edges)
              :kanban-movement-count (:count kanban-mvs)
              :created-count        (count memory-ids-created)
@@ -441,9 +675,195 @@
              :created-by-type      (frequencies (keep :type memory-ids-created))}
    :errors (when (seq errors) errors)})
 
+(def HarvestSummary
+  "The flat :summary counts of a harvest. Counts read from a source that
+   failed without reporting one come through as nil."
+  [:map
+   [:progress-count [:maybe :int]] [:task-count [:maybe :int]] [:commit-count [:maybe :int]]
+   [:recall-count :int] [:hivemind-shout-count [:maybe :int]] [:kanban-completed [:maybe :int]]
+   [:kg-edge-count [:maybe :int]] [:kanban-movement-count [:maybe :int]]
+   [:created-count :int] [:accessed-count :int]
+   [:created-by-type [:map-of :any [:int {:min 1}]]]])
+
+(def HarvestResult
+  "The unified flat harvest map (`assemble-harvest-result` / `harvest-all`)."
+  [:map
+   [:progress-notes [:maybe [:sequential :any]]]
+   [:completed-tasks [:maybe [:sequential :any]]]
+   [:git-commits [:maybe [:sequential :any]]]
+   [:recalls [:maybe [:map-of :any :any]]]
+   [:hivemind-messages [:maybe [:sequential :any]]]
+   [:kanban-activity [:maybe :map]]
+   [:kg-edges-created [:maybe :map]]
+   [:kanban-movements [:maybe :map]]
+   [:session-temporal [:maybe :map]]
+   [:memory-ids-created [:maybe [:sequential :any]]]
+   [:memory-ids-accessed [:maybe [:sequential :any]]]
+   [:session [:maybe :string]]
+   [:summary HarvestSummary]
+   [:errors [:maybe [:sequential :map]]]])
+
+(m/=> assemble-harvest-result
+      [:=> [:cat [:map
+                  [:progress {:optional true} [:maybe [:map [:notes {:optional true} [:maybe [:sequential :any]]] [:count {:optional true} [:maybe :int]]]]]
+                  [:tasks {:optional true} [:maybe [:map [:tasks {:optional true} [:maybe [:sequential :any]]] [:count {:optional true} [:maybe :int]]]]]
+                  [:commits {:optional true} [:maybe [:map [:commits {:optional true} [:maybe [:sequential :any]]] [:count {:optional true} [:maybe :int]]]]]
+                  [:recalls {:optional true} [:maybe [:map-of :any :any]]]
+                  [:hivemind {:optional true} [:maybe [:map [:messages {:optional true} [:maybe [:sequential :any]]] [:count {:optional true} [:maybe :int]]]]]
+                  [:kanban {:optional true} [:maybe [:map [:completed-count {:optional true} [:maybe :int]]]]]
+                  [:kg-edges {:optional true} [:maybe [:map [:count {:optional true} [:maybe :int]]]]]
+                  [:kanban-mvs {:optional true} [:maybe [:map [:count {:optional true} [:maybe :int]]]]]
+                  [:session-timing {:optional true} [:maybe :map]]
+                  [:memory-ids-created {:optional true} [:maybe [:sequential [:maybe :map]]]]
+                  [:memory-ids-accessed {:optional true} [:maybe [:sequential :any]]]
+                  [:errors {:optional true} [:maybe [:sequential :map]]]
+                  [:session {:optional true} [:maybe :string]]]]
+       HarvestResult])
+
 ;; =============================================================================
 ;; Harvest Orchestrator
 ;; =============================================================================
+
+(defn- harvest-failure-fallback
+  "The harvest returned when collection itself blows up: every source empty,
+   one :harvest-failed error. A function, not a def, so :session is read at the
+   moment of failure."
+  []
+  {:progress-notes []
+   :completed-tasks []
+   :git-commits []
+   :recalls {}
+   :hivemind-messages []
+   :kanban-activity {:tasks-completed [] :completed-count 0}
+   :kg-edges-created {:edges [] :count 0 :by-relation {}}
+   :kanban-movements {:movements [] :count 0 :transitions {}}
+   :session-temporal {:session-start nil :session-end nil :duration-minutes 0}
+   :memory-ids-created []
+   :memory-ids-accessed []
+   :session (result/rescue "unknown" (crystal/session-id))
+   :summary {:progress-count 0
+             :task-count 0
+             :commit-count 0
+             :recall-count 0
+             :hivemind-shout-count 0
+             :kanban-completed 0
+             :kg-edge-count 0
+             :kanban-movement-count 0
+             :created-count 0
+             :accessed-count 0
+             :created-by-type {}}
+   :errors [{:type :harvest-failed :fn "harvest-all"}]})
+
+(def ^:private harvest-timeout-ms 10000)
+
+(defn- timeout-fallback
+  "Pure: the value a source reports when it misses the harvest deadline."
+  [base fn-name]
+  (assoc base :error {:type :harvest-timeout :fn fn-name}))
+
+(defn- start-harvest-sources!
+  "Boundary: start the 8 parallel source reads on the IO pool. Returns a map of
+   source key -> future."
+  [{:keys [dir effective-agent project-id scoped lineage]}]
+  {:progress   (pool/with-io (harvest-progress-direct {:directory dir :lineage lineage}))
+   :tasks      (pool/with-io (scope-task-harvest (harvest-tasks-direct scoped) lineage))
+   :commits    (pool/with-io (harvest-commits-direct {:directory dir :agent-id effective-agent}))
+   :recalls    (pool/with-io (let [all (result/rescue {} (recall/get-buffered-recalls))]
+                               (if lineage
+                                 (scope-recalls all lineage project-id)
+                                 all)))
+   :hivemind   (pool/with-io (harvest-hivemind-messages {:directory dir, :agent-id effective-agent, :lineage lineage}))
+   :kanban     (pool/with-io (scope-kanban-activity (harvest-kanban-activity scoped) lineage))
+   :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent}))
+   :kanban-mvs (pool/with-io (scope-kanban-movements (harvest-kanban-movements-direct scoped) lineage))})
+
+(defn- await-harvest-sources
+  "Boundary: deref every source future against the harvest deadline. A source
+   that misses it reports an empty value carrying a :harvest-timeout error."
+  [futures]
+  (let [await (fn [k base fn-name]
+                (deref (get futures k) harvest-timeout-ms (timeout-fallback base fn-name)))]
+    {:progress   (await :progress {:notes [] :count 0} "harvest-session-progress")
+     :tasks      (await :tasks {:tasks [] :count 0} "harvest-completed-tasks")
+     :commits    (await :commits {:commits [] :count 0} "harvest-git-commits")
+     :recalls    (deref (:recalls futures) harvest-timeout-ms {})
+     :hivemind   (await :hivemind {:messages [] :count 0} "harvest-hivemind-messages")
+     :kanban     (await :kanban {:tasks-completed [] :completed-count 0} "harvest-kanban-activity")
+     :kg-edges   (await :kg-edges {:edges [] :count 0 :by-relation {}} "harvest-kg-edges")
+     :kanban-mvs (await :kanban-mvs {:movements [] :count 0 :transitions {}} "harvest-kanban-movements")}))
+
+(defn- source-errors
+  "Pure: the non-nil :error of each harvested source, in source order."
+  [{:keys [progress tasks commits hivemind kanban kg-edges kanban-mvs]}]
+  (filterv some? (map :error [progress tasks commits hivemind kanban kg-edges kanban-mvs])))
+
+(defn- harvest-session-timing
+  "Boundary: the session's temporal metadata, empty when it cannot be read."
+  [effective-agent]
+  (let [session-start (or (crystal/get-session-start effective-agent)
+                          (crystal/get-session-start "_global")
+                          (crystal/get-session-start nil))]
+    (result/rescue
+     {:session-start nil :session-end nil :duration-minutes 0}
+     (crystal/session-timing-metadata session-start (java.time.Instant/now)))))
+
+(defn- flush-created-ids!
+  "Boundary: drain the buffered created-memory ids for PROJECT-ID, narrowed to
+   the caller's lineage when it has one."
+  [project-id lineage]
+  (let [flushed (result/rescue [] (recall/flush-created-ids! project-id))]
+    (if lineage
+      (scope-created-ids flushed project-id)
+      flushed)))
+
+(defn- harvest-world
+  "Boundary: resolve who and where this harvest is for. The swarm world is read
+   ONCE for the whole harvest: a coordinator owns a row by walking the parent map
+   upward, and paying for it per source would read the store three times."
+  [{:keys [directory agent-id session-ref parent-of lineage]}]
+  (let [dir (or directory (ctx/current-directory))
+        parent-of (or parent-of
+                      (when session-ref
+                        (result/rescue {} (session/parent-of))))]
+    {:dir dir
+     :effective-agent (or agent-id (ctx/current-agent-id))
+     :project-id (when dir (scope/get-current-project-id dir))
+     :lineage lineage
+     :scoped {:directory dir :session-ref session-ref :parent-of parent-of}}))
+
+(defn- log-harvest-timing!
+  [t0 {:keys [progress tasks commits recalls hivemind kanban kg-edges kanban-mvs]} session-ref]
+  (log/info "harvest-all: parallel collection" (- (System/currentTimeMillis) t0) "ms"
+            "progress:" (:count progress) "tasks:" (:count tasks)
+            "commits:" (:count commits) "recalls:" (count recalls)
+            "hivemind:" (:count hivemind)
+            "kanban:" (:completed-count kanban)
+            "kg-edges:" (:count kg-edges)
+            "kanban-mvs:" (:count kanban-mvs)
+            "scoped-to:" (:session/id session-ref)))
+
+(defn- finish-harvest
+  "Pure: assemble the harvest map from the collected SOURCES and add what this
+   harvest consumed (so the wrap clears exactly that and leaves a concurrent
+   session's rows alone) and, for a caller-scoped harvest, the scope the
+   synthesizer's own shout filter reads."
+  [{:keys [dir effective-agent project-id lineage]} sources extras session-ref]
+  (let [{:keys [tasks kanban-mvs]} sources]
+    (cond->
+     (assoc
+      (assemble-harvest-result
+       (merge sources
+              extras
+              {:dir dir
+               :effective-agent effective-agent
+               :errors (source-errors sources)}))
+      :harvested-task-ids     (vec (distinct (keep :id (:tasks tasks))))
+      :harvested-movement-ids (vec (distinct (keep :kanban-movement/id
+                                                   (:movements kanban-mvs))))
+      :cards-moved            (moved-cards kanban-mvs)
+      :session-ref            session-ref)
+      lineage (assoc :project-id project-id
+                     :coordination-agent-ids (vec (sort lineage))))))
 
 (defn harvest-all
   "Harvest all session data for wrap crystallization.
@@ -465,113 +885,34 @@
                      Kanban 20260915164015-7e057e5b.
      :parent-of   -- session-id -> parent session-id, for the ownership walk.
                      Derived from the swarm world when a ref is given and this
-                     is absent."
+                     is absent.
+
+   CPPB: `harvest-world` (collect scope) -> `start-harvest-sources!` /
+   `await-harvest-sources` (collect) -> `finish-harvest` (pure assemble)."
   ([] (harvest-all nil))
-  ([{:keys [directory agent-id session-ref parent-of] :as _opts}]
-   (result/rescue {:progress-notes []
-                   :completed-tasks []
-                   :git-commits []
-                   :recalls {}
-                   :hivemind-messages []
-                   :kanban-activity {:tasks-completed [] :completed-count 0}
-                   :kg-edges-created {:edges [] :count 0 :by-relation {}}
-                   :kanban-movements {:movements [] :count 0 :transitions {}}
-                   :session-temporal {:session-start nil :session-end nil :duration-minutes 0}
-                   :memory-ids-created []
-                   :memory-ids-accessed []
-                   :session (result/rescue "unknown" (crystal/session-id))
-                   :summary {:progress-count 0
-                             :task-count 0
-                             :commit-count 0
-                             :recall-count 0
-                             :hivemind-shout-count 0
-                             :kanban-completed 0
-                             :kg-edge-count 0
-                             :kanban-movement-count 0
-                             :created-count 0
-                             :accessed-count 0
-                             :created-by-type {}}
-                   :errors [{:type :harvest-failed :fn "harvest-all"}]}
-                  (let [dir (or directory (ctx/current-directory))
-                        effective-agent (or agent-id (ctx/current-agent-id))
-                        project-id (when dir (scope/get-current-project-id dir))
-                        ;; Read the world ONCE for the whole harvest: a coordinator
-                        ;; owns a row by walking this map upward, and paying for it
-                        ;; per source would read the store three times.
-                        parent-of (or parent-of
-                                      (when session-ref
-                                        (result/rescue {} (session/parent-of))))
-                        scoped {:directory dir :session-ref session-ref :parent-of parent-of}
-                        t0 (System/currentTimeMillis)
-                        f-progress   (pool/with-io (harvest-progress-direct {:directory dir}))
-                        f-tasks      (pool/with-io (harvest-tasks-direct scoped))
-                        f-commits    (pool/with-io (harvest-commits-direct {:directory dir :agent-id effective-agent}))
-                        f-recalls    (pool/with-io (result/rescue {} (recall/get-buffered-recalls)))
-                        f-hivemind   (pool/with-io (harvest-hivemind-messages {:directory dir :agent-id effective-agent}))
-                        f-kanban     (pool/with-io (harvest-kanban-activity scoped))
-                        f-kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent}))
-                        f-kanban-mvs (pool/with-io (harvest-kanban-movements-direct scoped))
-                        harvest-timeout 10000
-                        progress   (deref f-progress harvest-timeout {:notes [] :count 0 :error {:type :harvest-timeout :fn "harvest-session-progress"}})
-                        tasks      (deref f-tasks harvest-timeout {:tasks [] :count 0 :error {:type :harvest-timeout :fn "harvest-completed-tasks"}})
-                        commits    (deref f-commits harvest-timeout {:commits [] :count 0 :error {:type :harvest-timeout :fn "harvest-git-commits"}})
-                        recalls    (deref f-recalls harvest-timeout {})
-                        hivemind   (deref f-hivemind harvest-timeout {:messages [] :count 0 :error {:type :harvest-timeout :fn "harvest-hivemind-messages"}})
-                        kanban     (deref f-kanban harvest-timeout {:tasks-completed [] :completed-count 0 :error {:type :harvest-timeout :fn "harvest-kanban-activity"}})
-                        kg-edges   (deref f-kg-edges harvest-timeout {:edges [] :count 0 :by-relation {} :error {:type :harvest-timeout :fn "harvest-kg-edges"}})
-                        kanban-mvs (deref f-kanban-mvs harvest-timeout {:movements [] :count 0 :transitions {} :error {:type :harvest-timeout :fn "harvest-kanban-movements"}})
-                        _ (log/info "harvest-all: parallel collection" (- (System/currentTimeMillis) t0) "ms"
-                                    "progress:" (:count progress) "tasks:" (:count tasks)
-                                    "commits:" (:count commits) "recalls:" (count recalls)
-                                    "hivemind:" (:count hivemind)
-                                    "kanban:" (:completed-count kanban)
-                                    "kg-edges:" (:count kg-edges)
-                                    "kanban-mvs:" (:count kanban-mvs)
-                                    "scoped-to:" (:session/id session-ref))
-                        session-start (or (crystal/get-session-start effective-agent)
-                                          (crystal/get-session-start "_global")
-                                          (crystal/get-session-start nil))
-                        session-timing (result/rescue
-                                        {:session-start nil :session-end nil :duration-minutes 0}
-                                        (crystal/session-timing-metadata
-                                         session-start
-                                         (java.time.Instant/now)))
-                        memory-ids-created (result/rescue [] (recall/flush-created-ids! project-id))
-                        _ (log/info "harvest-all: flushed" (count memory-ids-created)
-                                    "created-ids for project-id" project-id
-                                    "ids:" (mapv :id memory-ids-created))
-                        memory-ids-accessed (vec (keys recalls))
-                        errors (filterv some? [(:error progress)
-                                               (:error tasks)
-                                               (:error commits)
-                                               (:error hivemind)
-                                               (:error kanban)
-                                               (:error kg-edges)
-                                               (:error kanban-mvs)])
-                        session (crystal/session-id)]
-                    (assoc
-                     (assemble-harvest-result
-                      {:progress            progress
-                       :tasks               tasks
-                       :commits             commits
-                       :recalls             recalls
-                       :hivemind            hivemind
-                       :kanban              kanban
-                       :kg-edges            kg-edges
-                       :kanban-mvs          kanban-mvs
-                       :session-timing      session-timing
-                       :memory-ids-created  memory-ids-created
-                       :memory-ids-accessed memory-ids-accessed
-                       :dir                 dir
-                       :effective-agent     effective-agent
-                       :errors              errors
-                       :session             session})
-                     ;; What this harvest actually consumed, so the wrap can clear
-                     ;; exactly that and leave a concurrent session's rows alone.
-                     :harvested-task-ids     (vec (distinct (keep :id (:tasks tasks))))
-                     :harvested-movement-ids (vec (distinct (keep :kanban-movement/id
-                                                                 (:movements kanban-mvs))))
-                     :session-ref            session-ref)))))
+  ([{:keys [session-ref], :as opts}]
+   (result/rescue
+    (harvest-failure-fallback)
+    (let [world (harvest-world opts)
+          t0 (System/currentTimeMillis)
+          sources (await-harvest-sources (start-harvest-sources! world))
+          _ (log-harvest-timing! t0 sources session-ref)
+          {:keys [effective-agent project-id lineage]} world
+          created (flush-created-ids! project-id lineage)
+          _ (log/info "harvest-all: flushed" (count created)
+                      "created-ids for project-id" project-id
+                      "ids:" (mapv :id created))]
+      (finish-harvest world sources
+                      {:session-timing (harvest-session-timing effective-agent)
+                       :memory-ids-created created
+                       :memory-ids-accessed (vec (keys (:recalls sources)))
+                       :session (crystal/session-id)}
+                      session-ref)))))
+
+(m/=> harvest-all
+      [:function
+       [:=> [:cat] HarvestResult]
+       [:=> [:cat HarvestOpts] HarvestResult]])
 
 (defn harvest-all-by-scope
   "Per-scope variant of `harvest-all`. Returns a `HarvestByScope` shape
@@ -621,3 +962,17 @@
             ;; consumer that still wants flat counts during the migration
             ;; window. Step-5 may drop this once synthesis is fan-out.
             :summary   (:summary legacy)))))
+
+(def HarvestByScopeWithSummary
+  "`harvest-all-by-scope` output: a HarvestByScope carrying the legacy flat
+   :summary. Merged (not `:and`-ed) so it generates."
+  (mu/merge bs/HarvestByScope
+            ;; carried verbatim from harvest-all's result, whatever it held
+            [:map [:summary [:maybe [:map-of :keyword :any]]]]))
+
+(m/=> harvest-all-by-scope
+      [:function
+       [:=> [:cat] HarvestByScopeWithSummary]
+       [:=> [:cat HarvestOpts] HarvestByScopeWithSummary]])
+
+(malli.core/=> harvest-world [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :map] :map])

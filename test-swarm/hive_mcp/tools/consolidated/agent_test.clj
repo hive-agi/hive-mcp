@@ -19,7 +19,7 @@
             [hive-mcp.swarm.datascript.lings :as ds-lings]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.swarm.logic :as logic]
-            [hive-mcp.emacs.client :as ec]
+            [hive-mcp.emacs-ext.client :as ec]
             [hive-mcp.tools.swarm.core :as swarm-core]
             [hive-mcp.events.core :as events]
             [hive-mcp.scheduler.dag-waves :as dag-waves]
@@ -28,7 +28,11 @@
             [hive-test.isolation :as iso]
             [hive-mcp.test.stub.terminal-addon :as stub-term]
             [hive-mcp.isolation-methods]
-            [hive-mcp.dispatch.handler :as dispatch]))
+            [hive-mcp.dispatch.handler :as dispatch]
+            [hive-mcp.dispatch.verbs :as verbs]
+            [hive-mcp.transport.registry :as reg]
+            [hive-mcp.test.stub.headless-backend :as headless-stub]
+            [hive-mcp.transport.delivery :as delivery]))
 
 ;; =============================================================================
 ;; Test Fixtures
@@ -44,9 +48,30 @@
                 (constantly {:provider :anthropic :model "claude-test-model"})]
     (try (f) (finally (logic/reset-db!)))))
 
+(defn- headless-backend-fixture
+  "Register a recording stub headless backend through the headless-registry
+   port, restoring the prior registry after. The default spawn mode is
+   :headless and every headless backend is addon-contributed, so a cold test
+   JVM resolves no strategy and every spawn fails with \"No strategy
+   registered for mode: :headless\". The stub names its process
+   slave-<requested id>."
+  [f]
+  (headless-stub/with-backend* :test-headless (headless-stub/->backend :test-headless) f))
+
+(defn- transport-registry-fixture
+  "Start each test from an unbound transport registry. The :delivery chain is
+   sticky: a test that makes a ling's terminal dispatch fail leaves :emacs
+   degraded and the ling lane's :active on :hivemind-shout, so every later
+   dispatch in the JVM answers via the shout instead of reaching the ling."
+  [f]
+  (reg/clear!)
+  (try (f) (finally (reg/clear!))))
+
 (use-fixtures :each
   (iso/with-isolations :swarm-ds)
   stub-term/with-terminal
+  headless-backend-fixture
+  transport-registry-fixture
   logic-and-redefs-fixture)
 
 ;; =============================================================================
@@ -106,43 +131,31 @@
 
 (deftest test-handle-spawn-ling-success
   (testing "spawn ling returns agent-id on success"
-    ;; Mock elisp calls at the emacsclient level
-    ;; The vterm strategy uses (:result resp) as the slave-id, so mock must
-    ;; return the expected agent name (not a generic string like "spawned").
-    (with-redefs [ec/eval-elisp-with-timeout (fn [_elisp _timeout]
-                                               {:success true :result "test-ling-1"})]
-      (let [result (agent/handle-spawn {:type "ling"
-                                        :name "test-ling-1"
-                                        :cwd "/tmp/project"
-                                        :presets ["coordinator"]})]
-        (is (not (:isError result)) (str "Unexpected error: " (:text result)))
-        (let [parsed (parse-response result)]
-          (is (:success parsed))
-          (is (= "test-ling-1" (:agent-id parsed)))
-          ;; JSON returns strings, not keywords
-          (is (= "ling" (:type parsed)))
-          (is (= "/tmp/project" (:cwd parsed)))
-          (is (= ["coordinator"] (:presets parsed))))))))
+    ;; The default spawn mode is :headless; `headless-backend-fixture`
+    ;; registers the stub backend, which names its process slave-<id>.
+    (let [result (agent/handle-spawn {:type "ling"
+                                      :name "test-ling-1"
+                                      :cwd "/tmp/project"
+                                      :presets ["coordinator"]})]
+      (is (not (:isError result)) (str "Unexpected error: " (:text result)))
+      (let [parsed (parse-response result)]
+        (is (:success parsed))
+        (is (= "slave-test-ling-1" (:agent-id parsed)))
+        ;; JSON returns strings, not keywords
+        (is (= "ling" (:type parsed)))
+        (is (= "/tmp/project" (:cwd parsed)))
+        (is (= ["coordinator"] (:presets parsed)))))))
 
 (deftest test-handle-spawn-auto-generates-id
   (testing "spawn auto-generates agent-id when name not provided"
-    ;; The vterm strategy uses (:result resp) as the slave-id.
-    ;; When no name is provided, the handler generates a "ling-<uuid>" id
-    ;; and passes it to elisp. The mock returns the elisp result which
-    ;; vterm strategy uses as slave-id. We capture the generated id
-    ;; from the elisp call to return it back correctly.
-    (with-redefs [ec/eval-elisp-with-timeout (fn [elisp _timeout]
-                                               ;; Extract the agent-id from the elisp spawn call
-                                               ;; Format: (hive-mcp-swarm-api-spawn "ling-xxx" ...)
-                                               (let [m (re-find #"\"(ling-[^\"]+)\"" elisp)
-                                                     agent-id (or (second m) "ling-fallback")]
-                                                 {:success true :result agent-id}))]
-      (let [result (agent/handle-spawn {:type "ling" :cwd "/tmp/project"})]
-        (is (not (:isError result)))
-        (let [parsed (parse-response result)]
-          (is (:success parsed))
-          (is (string? (:agent-id parsed)))
-          (is (re-find #"^ling-" (:agent-id parsed))))))))
+    ;; With no name the handler generates a "ling-<uuid>" id and hands it to
+    ;; the backend; the stub headless backend answers slave-<that id>.
+    (let [result (agent/handle-spawn {:type "ling" :cwd "/tmp/project"})]
+      (is (not (:isError result)))
+      (let [parsed (parse-response result)]
+        (is (:success parsed))
+        (is (string? (:agent-id parsed)))
+        (is (re-find #"^slave-ling-" (:agent-id parsed)))))))
 
 (deftest test-handle-spawn-invalid-type
   (testing "spawn requires valid type"
@@ -282,47 +295,6 @@
 ;; Kill Handler Tests
 ;; =============================================================================
 
-(deftest test-handle-kill-missing-agent-id
-  (testing "kill requires agent_id"
-    (let [result (agent/handle-kill {})]
-      (is (:isError result))
-      (is (re-find #"agent_id is required" (:text result))))))
-
-(deftest test-handle-kill-agent-not-found
-  (testing "kill with non-existent agent returns error"
-    (let [result (agent/handle-kill {:agent_id "non-existent"})]
-      (is (:isError result))
-      (is (re-find #"not found" (:text result))))))
-
-(deftest test-handle-kill-ling-success
-  (testing "kill successfully terminates ling"
-    (add-test-slave! "ling-to-kill" {:depth 1 :status :idle})
-
-    ;; Mock at the emacsclient level - the ling's kill! implementation
-    ;; calls emacsclient to kill the process
-    (with-redefs [ec/eval-elisp-with-timeout (fn [_elisp _timeout]
-                                               {:success true :result "killed"})]
-      (let [result (agent/handle-kill {:agent_id "ling-to-kill"})
-            parsed (parse-response result)]
-        (is (not (:isError result)))
-        (is (:killed? parsed))
-        (is (= "ling-to-kill" (:id parsed)))))))
-
-(deftest test-handle-kill-exception-handling
-  (testing "an addon exception is reported in-band, not as a tool error"
-    (add-test-slave! "ling-error" {:depth 1 :status :idle})
-
-    ;; A terminal whose kill! throws drives the handler's failure path.
-    ;; terminal-addon-strategy rescues it to {:killed? false :reason
-    ;; :addon-exception}, so the tool answers with a structured failure rather
-    ;; than an MCP error.
-    (stub-term/register-terminal! :claude {:kill! "terminal crashed"})
-    (let [result (agent/handle-kill {:agent_id "ling-error"})
-          parsed (parse-response result)]
-      (is (not (:isError result)))
-      (is (false? (:killed? parsed)))
-      (is (= "addon-exception" (:reason parsed))))))
-
 ;; =============================================================================
 ;; Dispatch Handler Tests
 ;; =============================================================================
@@ -382,10 +354,20 @@
     ;; Make the DataScript update throw to trigger exception path
     (with-redefs [ds-lings/update-slave! (fn [& _]
                                            (throw (ex-info "DataScript error" {})))]
-      (let [result (agent/handle-dispatch {:agent_id "ling-dispatch-error"
-                                           :prompt "test"})]
-        (is (:isError result))
-        (is (re-find #"Failed to dispatch" (:text result)))))))
+      (testing "the terminal dispatch fails, the :delivery chain falls through to the shout"
+        (let [parsed (parse-response (agent/handle-dispatch {:agent_id "ling-dispatch-error"
+                                                             :prompt "test"}))]
+          (is (= "hivemind-shout" (:via parsed)))
+          (is (= {:adapter "emacs" :reason "failed"}
+                 (select-keys (last (:skipped parsed)) [:adapter :reason])))
+          (is (= "DataScript error" (get-in (last (:skipped parsed)) [:error :message])))))
+      (testing "with the shout undelivered too, no route reached the ling: an error"
+        (reg/clear!)
+        (binding [delivery/*shout* (fn [_ _] {:delivered false :reason :test})]
+          (let [result (agent/handle-dispatch {:agent_id "ling-dispatch-error"
+                                               :prompt "test"})]
+            (is (:isError result))
+            (is (re-find #"Failed to dispatch" (:text result)))))))))
 
 ;; =============================================================================
 ;; Claims Handler Tests
@@ -515,10 +497,12 @@
   (testing "all handlers are registered"
     (is (contains? agent/handlers :spawn))
     (is (contains? agent/handlers :status))
-    (is (contains? agent/handlers :kill))
     (is (contains? agent/handlers :dispatch))
     (is (contains? agent/handlers :claims))
-    (is (contains? agent/handlers :list))))
+    (is (contains? agent/handlers :list)))
+  (testing "kill is declared for hive-agent, not routed by core"
+    (is (not (contains? agent/handlers :kill)))
+    (is (= "hive.agent" (get (verbs/provided-by agent/canonical-handlers) :kill)))))
 
 (deftest test-handlers-are-functions
   (testing "all top-level handlers are dispatchable, or nested handler maps"
@@ -605,90 +589,6 @@
 ;; =============================================================================
 ;; Human-in-the-Loop (HIL) Cross-Project Kill Prevention Tests
 ;; =============================================================================
-
-(deftest test-handle-kill-same-project-succeeds
-  (testing "kill succeeds when caller and target are same project"
-    (add-test-slave! "ling-same-proj" {:depth 1
-                                       :status :idle
-                                       :project-id "my-project"})
-
-    ;; Mock emacsclient for successful kill
-    (with-redefs [ec/eval-elisp-with-timeout (fn [_elisp _timeout]
-                                               {:success true :result "killed"})]
-      ;; Caller passes directory that resolves to same project-id
-      (let [result (agent/handle-kill {:agent_id "ling-same-proj"
-                                       :directory "/path/to/my-project"})
-            parsed (parse-response result)]
-        (is (not (:isError result))
-            (str "Same project kill should succeed, got: " (:text result)))
-        (is (:killed? parsed))))))
-
-(deftest test-handle-kill-different-project-denied
-  (testing "kill denied when target belongs to different project (HIL)"
-    (add-test-slave! "ling-other-proj" {:depth 1
-                                        :status :idle
-                                        :project-id "other-project"})
-
-    ;; Caller's directory resolves to different project
-    (let [result (agent/handle-kill {:agent_id "ling-other-proj"
-                                     :directory "/path/to/my-project"})]
-      (is (:isError result) "Cross-project kill should be denied")
-      ;; Check HIL error message format
-      (is (re-find #"belongs to project 'other-project'" (:text result)))
-      (is (re-find #"not 'my-project'" (:text result)))
-      (is (re-find #"force_cross_project=true" (:text result))))))
-
-(deftest test-handle-kill-different-project-with-force-succeeds
-  (testing "kill succeeds with force_cross_project=true"
-    (add-test-slave! "ling-forced-kill" {:depth 1
-                                         :status :idle
-                                         :project-id "other-project"})
-
-    ;; Mock emacsclient for successful kill
-    (with-redefs [ec/eval-elisp-with-timeout (fn [_elisp _timeout]
-                                               {:success true :result "killed"})]
-      ;; Caller explicitly allows cross-project kill
-      (let [result (agent/handle-kill {:agent_id "ling-forced-kill"
-                                       :directory "/path/to/my-project"
-                                       :force_cross_project true})
-            parsed (parse-response result)]
-        (is (not (:isError result))
-            (str "Forced cross-project kill should succeed, got: " (:text result)))
-        (is (:killed? parsed))))))
-
-(deftest test-handle-kill-coordinator-context-can-kill-anything
-  (testing "kill without directory (coordinator context) can kill any project"
-    (add-test-slave! "ling-any-project" {:depth 1
-                                         :status :idle
-                                         :project-id "some-random-project"})
-
-    ;; Mock emacsclient for successful kill
-    (with-redefs [ec/eval-elisp-with-timeout (fn [_elisp _timeout]
-                                               {:success true :result "killed"})]
-      ;; No directory = coordinator context (no restriction)
-      (let [result (agent/handle-kill {:agent_id "ling-any-project"})
-            parsed (parse-response result)]
-        (is (not (:isError result))
-            (str "Coordinator context should kill anything, got: " (:text result)))
-        (is (:killed? parsed))))))
-
-(deftest test-handle-kill-legacy-ling-can-be-killed-by-anyone
-  (testing "lings without project-id (legacy) can be killed by any caller"
-    ;; Legacy ling has no project-id
-    (add-test-slave! "legacy-ling" {:depth 1
-                                    :status :idle
-                                    :project-id nil})
-
-    ;; Mock emacsclient for successful kill
-    (with-redefs [ec/eval-elisp-with-timeout (fn [_elisp _timeout]
-                                               {:success true :result "killed"})]
-      ;; Caller has project context but target doesn't
-      (let [result (agent/handle-kill {:agent_id "legacy-ling"
-                                       :directory "/path/to/my-project"})
-            parsed (parse-response result)]
-        (is (not (:isError result))
-            (str "Legacy ling kill should succeed, got: " (:text result)))
-        (is (:killed? parsed))))))
 
 (deftest test-tool-schema-includes-hil-params
   (testing "tool inputSchema includes directory and force_cross_project"

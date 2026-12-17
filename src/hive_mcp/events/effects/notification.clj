@@ -15,7 +15,10 @@
    (notif-effects/register-notification-effects!)
    ```"
 
-  (:require [hive-mcp.events.core :as ev]
+  (:require [malli.core :as m]
+            [hive-mcp.events.core :as ev]
+            [hive-mcp.events.schemas :as schemas]
+            [malli.core :as m]
             [hive-mcp.hivemind.core :as hivemind]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.channel.core :as channel]
@@ -28,45 +31,83 @@
 ;; Effect: :shout
 ;; =============================================================================
 
+(def ^:private shout-envelope-keys
+  "ShoutEffectData keys that ADDRESS the shout rather than carry its payload."
+  #{:event-type :agent-id :data})
+
+(def shout-effect-payload-keys
+  "Top-level :shout effect keys that are shout payload (e.g. :message, :task).
+   Derived from ShoutEffectData, so a payload key added to the schema is
+   promoted here with no edit to this namespace."
+  (into []
+        (comp (map first) (remove shout-envelope-keys))
+        (m/children (m/schema schemas/ShoutEffectData))))
+
+(defn shout-effect->shout-data
+  "Pure: the shout! data map for a :shout effect.
+
+   ShoutEffectData allows :message / :task at the top level of the effect
+   (session_complete and crystal wrap put them there). Forwarding :data alone
+   dropped them, and with nothing else to carry the shout was suppressed as
+   empty. Top-level payload keys are merged under :data; an explicit :data
+   entry wins over the top-level one."
+  [effect]
+  (let [promoted (select-keys effect shout-effect-payload-keys)
+        data     (:data effect)]
+    (if (seq promoted)
+      (merge promoted data)
+      data)))
+
+(m/=> shout-effect->shout-data [:=> [:cat [:maybe :map]] [:maybe :map]])
+
 (defn- handle-shout
   "Execute a :shout effect - broadcast to hivemind.
 
    Expected data shape:
    {:agent-id   \"swarm-worker-123\"
     :event-type :progress | :completed | :error | :blocked | :started
-    :data       {:task \"...\" :message \"...\" ...}}
+    :data       {:task \"...\" :message \"...\" ...}
+    :message    \"...\"   ; optional, merged into :data
+    :task       \"...\"}  ; optional, merged into :data
 
    P1 FIX: Fallback chain includes ctx/current-agent-id for in-process agent context."
-  [{:keys [agent-id event-type data]}]
+  [{:keys [agent-id event-type] :as effect}]
   ;; P1 FIX: Check context for in-process agent attribution
-  ;; Uses hive-mcp.agent.context (no circular dep) for thread-local agent-id
+  ;; Uses hive-mcp.context.request (no circular dep) for thread-local agent-id
   (let [get-ctx-agent-id (try
-                           (requiring-resolve 'hive-mcp.agent.context/current-agent-id)
+                           (requiring-resolve 'hive-mcp.context.request/current-agent-id)
                            (catch Exception e (log/trace "[notification] agent-context resolution failed:" (.getMessage e)) nil))
         effective-id (or agent-id
                          (when get-ctx-agent-id (get-ctx-agent-id))
                          (System/getenv "CLAUDE_SWARM_SLAVE_ID")
                          "unknown-agent")]
-    (hivemind/shout! effective-id event-type data)))
+    (hivemind/shout! effective-id event-type (shout-effect->shout-data effect))))
 
 ;; =============================================================================
 ;; Effect: :targeted-shout (File Claim Cascade)
 ;; =============================================================================
 
 (defn- handle-targeted-shout
-  "Execute a :targeted-shout effect - send shout to specific agent.
+  "Execute a :targeted-shout effect - send a DIRECTED shout to one agent.
 
-   Like :shout but explicitly targets a specific agent-id rather than
-   using the current agent from environment. Used for notifying lings
-   about events that affect them (e.g., file availability).
+   Used for notifying a ling about an event that affects it (e.g. a file it
+   waited on became available).
+
+   `hivemind/shout!` takes the SENDER as its first argument and addresses a
+   single peer through `:to` in the data. Passing the target as the first
+   argument made the waiter look like the author, so the note reached the
+   waiter's spawner and never the waiter itself.
 
    Expected data shape:
    {:target-agent-id \"ling-worker-123\"
+    :sender-id       \"ling-worker-7\"   ; optional, defaults to \"coordinator\"
     :event-type      :file-available
     :data            {:file \"...\" ...}}"
-  [{:keys [target-agent-id event-type data]}]
+  [{:keys [target-agent-id sender-id event-type data]}]
   (when target-agent-id
-    (hivemind/shout! target-agent-id event-type data)))
+    (hivemind/shout! (or sender-id "coordinator")
+                     event-type
+                     (assoc data :to target-agent-id))))
 
 ;; =============================================================================
 ;; Effect: :log
@@ -232,3 +273,5 @@
   (ev/reg-fx :emit-system-error handle-emit-system-error)
   (ev/reg-fx :olympus-broadcast handle-olympus-broadcast)
   (log/info "[hive-events.notification] Notification effects registered: :shout :targeted-shout :log :channel-publish :emit-system-error :olympus-broadcast"))
+
+(m/=> register-notification-effects! [:=> [:cat] :nil])

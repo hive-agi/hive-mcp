@@ -36,7 +36,10 @@
             [malli.error :as me]
             [clojure.string :as str]
             [taoensso.timbre :as log]
-            [hive-mcp.addons.core :as addon-core])
+            [hive-mcp.addons.core :as addon-core]
+            [hive-mcp.addons.schema :as schema]
+            [hive-mcp.addons.metrics :as addon-metrics]
+            [hive-mcp.addons.placement :as placement])
   (:import [java.util.jar JarFile]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -96,7 +99,9 @@
    - :addon/dependencies  Set of other addon IDs required
    - :addon/description   Human-readable description
    - :addon/author        Author name or org
-   - :addon/license       License identifier string"
+   - :addon/license       License identifier string
+   - :addon/placement     Why the addon must run where it runs, as a reason
+                          set (hive-mcp.addons.placement/Placement)"
   [:map
    [:addon/id AddonId]
    [:addon/type AddonType]
@@ -109,7 +114,8 @@
    [:addon/dependencies {:optional true :default #{}} [:set AddonId]]
    [:addon/description {:optional true} [:maybe :string]]
    [:addon/author {:optional true} [:maybe :string]]
-   [:addon/license {:optional true} [:maybe :string]]])
+   [:addon/license {:optional true} [:maybe :string]]
+   [:addon/placement {:optional true} placement/Placement]])
 
 ;; =============================================================================
 ;; Validation
@@ -255,7 +261,11 @@
 
    Returns:
      {:ordered [manifest1 manifest2 ...]
-      :cycles  #{} | #{[\"a\" \"b\"]}}  ;; pairs forming cycles"
+      :cycles  #{} | #{[\"a\" \"b\"]}   ;; pairs forming cycles
+      :missing {} | {\"a\" #{\"absent-dep\"}}}  ;; deps with no manifest
+
+   A manifest whose dependency is absent from the classpath stays in
+   :ordered; the absent id is reported under :missing, never as a nil entry."
   [manifests]
   (let [id->manifest (into {} (map (juxt :addon/id identity)) manifests)
         id->deps     (into {} (map (fn [m] [(:addon/id m)
@@ -277,10 +287,18 @@
            order  []
            remain in-degree]
       (if (empty? q)
-        (let [unvisited (into #{} (remove (set (map :addon/id (map id->manifest order))))
-                              (keys id->manifest))]
-          {:ordered (mapv id->manifest order)
-           :cycles  (if (seq unvisited) unvisited #{})})
+        (let [unvisited (into #{} (remove (set order)) (keys id->manifest))
+              ;; A dependency id with no manifest is tracked in `order` (it
+              ;; unblocks its dependents) but has nothing to load. Emitting
+              ;; nil for it once aborted the whole roster downstream.
+              missing   (into {}
+                              (keep (fn [[id deps]]
+                                      (when-let [absent (seq (remove id->manifest deps))]
+                                        [id (set absent)])))
+                              id->deps)]
+          {:ordered (into [] (keep id->manifest) order)
+           :cycles  (if (seq unvisited) unvisited #{})
+           :missing missing})
         (let [id   (peek q)
               q    (pop q)
               ;; Find nodes that depend ON this id (reverse edges)
@@ -485,9 +503,13 @@
   [manifest register-fn! init-addon-fn!]
   (let [addon-id (:addon/id manifest)
         effect   (r/try-effect* :manifest/init-error
-                                (if-let [ctor (resolve-constructor manifest)]
+                                (if-let [ctor (addon-metrics/timed-call
+                                               [:addon/load (addon-metrics/label addon-id) "resolve"]
+                                               #(resolve-constructor manifest))]
                                   (let [config (prepare-config manifest)
-                                        result (ctor config)]
+                                        result (addon-metrics/timed-call
+                                                [:addon/load (addon-metrics/label addon-id) "construct"]
+                                                #(ctor config))]
                                     (if (satisfies? proto/IAddon result)
                                       (do
                                         (register-fn! result)
@@ -506,3 +528,64 @@
       (do (log/warn "Failed to init addon from manifest"
                     {:addon/id addon-id :error (:message effect)})
           {:success? false :addon/id addon-id :errors [(:message effect)]}))))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def Validation
+  "`validate-manifest` answer."
+  [:map [:valid? :boolean] [:errors :any]])
+
+(def ParseResult
+  "`parse-manifest` / `parse-manifest-file` answer. :manifest is the parsed map
+   when valid, nil otherwise; :errors is humanized malli output or a one-entry
+   vector carrying the parse/file error."
+  [:map
+   [:valid? :boolean]
+   [:manifest [:maybe :map]]
+   [:errors :any]
+   [:raw {:optional true} :any]
+   [:path {:optional true} :any]])
+
+(def ManifestSummary
+  "`manifest-summary` answer."
+  [:map
+   [:id :any]
+   [:type :any]
+   [:version :any]
+   [:capabilities [:set :any]]
+   [:dependencies [:set :any]]])
+
+(def LoadOrder
+  "`manifests-load-order` answer."
+  [:map [:ordered [:vector :any]] [:cycles [:set :any]]])
+
+(def ScanResult
+  "`scan-classpath-manifests` answer."
+  [:map [:manifests [:vector :map]] [:errors [:vector :map]]])
+
+(m/=> validate-manifest [:=> [:cat :any] Validation])
+
+(m/=> valid-manifest? [:=> [:cat :any] :boolean])
+
+(m/=> parse-manifest [:=> [:cat :any] ParseResult])
+
+(m/=> parse-manifest-file [:=> [:cat :any] ParseResult])
+
+(m/=> manifest->init-sym [:=> [:cat :map] :symbol])
+
+(m/=> resolve-constructor [:=> [:cat :map] :any])
+
+(m/=> manifest-summary [:=> [:cat :map] ManifestSummary])
+
+(m/=> manifests-load-order [:=> [:cat [:sequential :map]] LoadOrder])
+
+(m/=> strip-env-templates [:=> [:cat :map] :map])
+
+(m/=> prepare-config [:=> [:cat :map] :map])
+
+(m/=> scan-classpath-manifests [:=> [:cat] ScanResult])
+
+(m/=> init-from-manifest!
+      [:=> [:cat :map schema/Invokable schema/Invokable] [:maybe :map]])

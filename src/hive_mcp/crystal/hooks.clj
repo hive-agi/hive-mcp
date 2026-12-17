@@ -15,11 +15,13 @@
             [hive-mcp.channel.core :as channel]   ;; on-kanban-done, on-session-end
             [hive-mcp.hooks.core :as hooks]       ;; register-hooks!
             [hive-mcp.swarm.datascript :as ds]    ;; on-kanban-done
-            [hive-mcp.agent.context :as ctx]      ;; on-session-end
+            [hive-mcp.context.request :as ctx]      ;; on-session-end
             [hive-mcp.dns.result :as result]
             [clojure.string :as str]
             [taoensso.timbre :as log]
-            [hive-mcp.session.current :as session]))
+            [hive-mcp.session.current :as session]
+            [malli.core :as m]
+            [hive-mcp.extensions.record-hooks :as record-hooks]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -27,6 +29,18 @@
 ;; =============================================================================
 ;; Kanban DONE Hook
 ;; =============================================================================
+
+(defn- shown-title
+  "The title of task `id` as the :kanban/history record hooks let it be
+   shown outside the memory store (log lines, the channel broadcast): the
+   hooked row's :title, nil when a hook drops the row or throws."
+  [id title project-id]
+  (try
+    (:title (record-hooks/apply-hooks :kanban/history
+                                      {:task-id id :title title :project-id project-id}))
+    (catch Exception e
+      (log/warn "Kanban DONE hook: history hook refused the title of" id ":" (ex-message e))
+      nil)))
 
 (defn on-kanban-done
   "Hook called when a kanban task moves to DONE.
@@ -37,32 +51,39 @@
 
    The completed-task row is stamped with the writing session's id, so a
    scoped wrap harvests and clears its own rows and leaves a concurrent
-   session's alone. Kanban 20260915164015-7e057e5b."
+   session's alone. Kanban 20260915164015-7e057e5b.
+
+   The title leaves the memory store (log lines, the task-completed
+   broadcast) only as the :kanban/history record hooks show it; a dropped
+   row is announced without one."
   [{:keys [id title project-id _context _priority _started] :as task}]
-  (log/info "Kanban DONE hook triggered for task:" id title "project-id:" project-id)
-  (result/rescue nil
-                 (do (ds/register-completed-task!
-                      id {:title title
-                          :project-id project-id
-                          :session-id (result/rescue nil (session/session-id {:project-id project-id}))})
-                     (log/debug "Registered completed task in DataScript:" id "project-id:" project-id)))
-  (let [progress-note (crystal/task-to-progress-note
-                       (assoc task :completed-at (.toString (java.time.Instant/now))))
-        {:keys [results error]} (persist/persist-wraps!
-                                 [{:pid project-id :entry progress-note}])
-        {note-id :id ok? :success? note-error :error} (first results)]
-    (if ok?
-      (do
-        (log/info "Created progress note for completed task:" id)
-        (when (channel/server-connected?)
-          (channel/broadcast! {:type "task-completed"
-                               :task-id id
-                               :title title
-                               :progress-note-id note-id}))
-        {:success true :progress-note-id note-id :task task})
-      (let [msg (or note-error error "progress-note persist returned no id")]
-        (log/error "Failed to create progress note:" msg)
-        {:success false :error msg :task task}))))
+  (let [shown (shown-title id title project-id)]
+    (log/info "Kanban DONE hook triggered for task:" id shown "project-id:" project-id)
+    (result/rescue nil
+                   (do (ds/register-completed-task!
+                        id {:title title
+                            :project-id project-id
+                            :session-id (result/rescue nil (session/session-id {:project-id project-id}))})
+                       (log/debug "Registered completed task in DataScript:" id "project-id:" project-id)))
+    (let [progress-note (crystal/task-to-progress-note
+                         (assoc task :completed-at (.toString (java.time.Instant/now))))
+          {:keys [results error]} (persist/persist-wraps!
+                                   [{:pid project-id :entry progress-note}])
+          {note-id :id ok? :success? note-error :error} (first results)]
+      (if ok?
+        (do
+          (log/info "Created progress note for completed task:" id)
+          (when (channel/server-connected?)
+            (channel/broadcast! (cond-> {:type "task-completed"
+                                         :task-id id
+                                         :progress-note-id note-id}
+                                  shown (assoc :title shown))))
+          {:success true :progress-note-id note-id :task task})
+        (let [msg (or note-error error "progress-note persist returned no id")]
+          (log/error "Failed to create progress note:" msg)
+          {:success false :error msg :task task})))))
+
+(m/=> on-kanban-done [:=> [:cat [:map [:id {:optional true} :any] [:title {:optional true} :any] [:project-id {:optional true} [:maybe :string]]]] [:or [:map [:success [:= true]] [:progress-note-id :any] [:task :map]] [:map [:success [:= false]] [:error :any] [:task :map]]]])
 
 (defn extract-task-from-kanban-entry
   "Extract task data from a kanban memory entry."
@@ -88,6 +109,8 @@
                :status "done"}
         project-id (assoc :project-id project-id)))))
 
+(m/=> extract-task-from-kanban-entry [:=> [:cat [:maybe [:map [:id {:optional true} :any] [:content {:optional true} :any] [:tags {:optional true} [:maybe [:sequential :any]]]]]] [:map [:id :any] [:title :any] [:context :any] [:priority :any] [:started :any] [:status :any] [:project-id {:optional true} :string]]])
+
 ;; =============================================================================
 ;; Memory Access Hook
 ;; =============================================================================
@@ -105,6 +128,8 @@
         (recall/buffer-recall! entry-id event)))
     {:tracked (count entry-ids)
      :source source}))
+
+(m/=> on-memory-accessed [:=> [:cat [:map [:entry-ids {:optional true} [:maybe [:sequential :any]]] [:source {:optional true} :any] [:session {:optional true} [:maybe :string]] [:project {:optional true} :any]]] [:map [:tracked [:int {:min 0}]] [:source :any]]])
 
 ;; =============================================================================
 ;; Auto-Wrap Session-End Handler
@@ -134,6 +159,8 @@
       (log/info "clear-harvested!: retracted" tasks "tasks and" mvs
                 "movements for session" (:session/id session-ref))
       {:tasks tasks :movements mvs})))
+
+(m/=> clear-harvested! [:=> [:cat [:maybe :map] [:maybe [:map [:harvested-task-ids {:optional true} [:maybe [:sequential :any]]] [:harvested-movement-ids {:optional true} [:maybe [:sequential :any]]]]]] [:or [:map [:tasks [:= 0]] [:movements [:= 0]] [:skipped [:= :unscoped]]] [:map [:tasks :int] [:movements :int]]]])
 
 (defn- on-session-end
   "Handler for session-end event.
@@ -187,6 +214,8 @@
                      (log/debug "Channel hooks registered")))
     (reset! hooks-registered? true)
     {:registered true}))
+
+(m/=> register-hooks! [:=> [:cat :any] [:maybe [:map [:registered [:= true]]]]])
 
 (comment
   ;; When a kanban task completes

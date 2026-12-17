@@ -17,11 +17,13 @@
    4. HIVEMIND — agent shouts"
   (:require [hive-mcp.channel.piggyback :as piggyback]
             [hive-mcp.channel.async-result :as async-buf]
+            [hive-mcp.channel.blocks :as blocks]
             [hive-mcp.extensions.registry :as ext]
             [hive-dsl.context.identity :as ctx-id]
             [clojure.string :as str]
             [taoensso.timbre :as log] [hive-dsl.result :refer [rescue]]
-            [hive-mcp.channel.conversation-inbox :as conv-inbox]))
+            [hive-mcp.channel.conversation-inbox :as conv-inbox]
+            [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -76,6 +78,8 @@
          (if (string? body) body (pr-str body))
          "\n---/" tag "---")))
 
+(m/=> format-block [:=> [:cat :string :any] [:maybe :string]])
+
 (defn drain-all!
   "Drain all 5 piggyback channels for an agent.
 
@@ -111,7 +115,13 @@
                                          (.getMessage e))
                               nil))
 
-           ;; 4. Catchup enrichment blocks
+           ;; 4. Contributed :block/* emitters: the MCP lane's render and
+           ;; budget (blocks/render-on-lane), keyed by this ling's own id.
+           extra-blocks (blocks/render-on-lane :headless
+                                               {:caller-id caller-id
+                                                :cues (:tokens ctx)})
+
+           ;; 5. Catchup enrichment blocks
            catchup-blocks (drain-catchup-piggyback caller-id)
 
            ;; 5. Hivemind (project-scoped cursor, session-scoped global cursor)
@@ -132,6 +142,9 @@
 
                     inbox-drain
                     (conj (format-block "INBOX" (pr-str inbox-drain)))
+
+                    (seq extra-blocks)
+                    (into (for [[tag body] extra-blocks] (format-block tag body)))
 
                     (seq catchup-blocks)
                     (into (for [[tag body] catchup-blocks]
@@ -154,3 +167,7 @@
      (catch Exception e
        (log/warn "piggyback-tap: drain-all! failed:" (.getMessage e))
        nil))))
+
+(m/=> drain-all! [:function
+                  [:=> [:cat :string [:maybe :string]] [:maybe [:string {:min 1}]]]
+                  [:=> [:cat :string [:maybe :string] [:maybe :map]] [:maybe [:string {:min 1}]]]])

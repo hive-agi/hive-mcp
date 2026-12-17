@@ -1,0 +1,14 @@
+{:elisp-list
+ {"s1"
+  {:name "n",
+   :presets nil,
+   :cwd nil,
+   :project-id nil,
+   :status "idle",
+   :age-minutes nil}},
+ :other {},
+ :broadcast
+ {:isError true,
+  :keys (:delivered-count :error :failed :message :recipient-ids :via)},
+ :presets [],
+ :status {:isError false, :keys (:by-status :count :slaves-detail :via)}}

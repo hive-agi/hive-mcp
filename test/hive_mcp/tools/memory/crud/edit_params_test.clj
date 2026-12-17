@@ -5,7 +5,8 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.string :as str]
             [hive-mcp.protocols.memory :as proto]
-            [hive-mcp.tools.memory.crud.edit :as edit]))
+            [hive-mcp.tools.memory.crud.edit :as edit]
+            [hive-mcp.test-support.registry-isolation :as isolation]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -38,13 +39,10 @@
 
 (defn- isolated-registry
   [f]
-  (let [saved (proto/registered-stores)]
-    (proto/reset-registry!)
-    (try
-      (f)
-      (finally
-        (proto/reset-registry!)
-        (doseq [[k s] saved] (proto/register-store! k s))))))
+  (isolation/with-restored-store-registry
+    (fn []
+      (isolation/restore-stores! {})
+      (f))))
 
 (use-fixtures :each isolated-registry)
 
@@ -80,6 +78,19 @@
     (is (= "alpha BETA gamma" (content-of store "m-1")))
     (is (= (proto/content-hash "alpha BETA gamma")
            (:content-hash (second (first @(:writes store))))))))
+
+(deftest find-replace-leaves-duration-and-expires-alone
+  (testing "a content edit on a permanent axiom writes no duration or expires"
+    (let [store    (stub-store {:id "ax-1" :type "axiom" :content "alpha beta"
+                                :duration :permanent :expires nil})
+          response (edit-with store {:id "ax-1" :find "beta" :replace "BETA"})
+          written  (second (first @(:writes store)))]
+      (is (not (:isError response)))
+      (is (not (str/includes? (:text response) "duration")))
+      (is (not (str/includes? (:text response) "expires")))
+      (is (= #{:content :content-hash :updated} (set (keys written))))
+      (is (= :permanent (:duration (get @(:entries store) "ax-1"))))
+      (is (nil? (:expires (get @(:entries store) "ax-1")))))))
 
 (deftest edit-find-replace-is-literal
   (testing "regex metacharacters and $ in find/replace are taken verbatim"

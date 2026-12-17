@@ -1,13 +1,16 @@
 (ns hive-mcp.tools.kg.commands
   "KG write/mutate command handlers for edge creation, promotion, and grounding."
-  (:require [hive-mcp.tools.core :refer [mcp-json mcp-error]]
+  (:require [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
             [hive-mcp.tools.kg.queries :as q]
             [hive-mcp.tools.kg.synthetics :as synthetics]
             [hive-mcp.knowledge-graph.connection :as conn]
             [hive-mcp.knowledge-graph.edges :as edges]
             [hive-mcp.knowledge-graph.grounding :as grounding]
             [hive-mcp.knowledge-graph.schema :as schema]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [hive-mcp.context.request :as ctx]
+            [malli.core :as m]
+            [hive-mcp.tools.kg.schema :as ks]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -55,6 +58,15 @@
       (conn/flush-pending!)
       result)))
 
+(m/=> with-kg-flush [:=> [:cat ks/Handler] ks/Handler])
+
+(defn- edge-created-by
+  "The `created-by` an edge written by this request carries: the request's
+   attribution (hive-mcp.context.request/attribution) when the transport stamped
+   a caller id, else the `created_by` argument as given."
+  [created_by]
+  (ctx/attribution-created-by (ctx/current-attribution nil) created_by))
+
 (defn- add-edge*
   "Create a relationship between two knowledge nodes. Raw impl — the public
    handle-kg-add-edge wraps this with with-kg-flush for durable-on-return."
@@ -62,19 +74,24 @@
   (log/info "kg_add_edge" {:from from :to to :relation relation})
   (try
     ;; Validate inputs
-    (or (q/validate-node-id from "from")
-        (q/validate-node-id to "to")
-        (validate-relation relation)
+    (or (q/refuse-node-id from "from")
+        (q/refuse-node-id to "to")
+        (some-> (validate-relation relation) :error mcp-error)
         ;; Execute
         (let [relation-kw (if (keyword? relation) relation (keyword relation))
+              created-by (edge-created-by created_by)
               opts (cond-> {:from from
                             :to to
                             :relation relation-kw}
                      scope (assoc :scope scope)
                      confidence (assoc :confidence confidence)
-                     created_by (assoc :created-by created_by)
+                     created-by (assoc :created-by created-by)
                      predicate (assoc :predicate predicate))
-              edge-id (edges/add-edge! opts)]
+              ;; Synchronous: the queued path reports success before the write
+              ;; and drops it when the transact fails (2026-10-04: 2631 edges
+              ;; lost while this tool said "Created edge"). A failed write now
+              ;; throws into the catch below and the caller gets an error.
+              edge-id (edges/add-edge! opts conn/transact-sync!)]
           (mcp-json {:success true
                      :edge-id edge-id
                      :message (str "Created edge " edge-id)})))
@@ -94,13 +111,14 @@
   "Project one batch op onto an add-edges! spec. MCP sends snake_case and
    string relations; the write layer wants kebab-case and keywords."
   [{:keys [from to relation scope confidence created_by predicate]}]
-  (cond-> {:from from
-           :to   to
-           :relation (if (keyword? relation) relation (keyword relation))}
-    scope       (assoc :scope scope)
-    confidence  (assoc :confidence confidence)
-    created_by  (assoc :created-by created_by)
-    predicate   (assoc :predicate predicate)))
+  (let [created-by (edge-created-by created_by)]
+    (cond-> {:from from
+             :to   to
+             :relation (if (keyword? relation) relation (keyword relation))}
+      scope       (assoc :scope scope)
+      confidence  (assoc :confidence confidence)
+      created-by  (assoc :created-by created-by)
+      predicate   (assoc :predicate predicate))))
 
 (defn- classify-op
   "Return [:ok spec] or [:error message] for one op, without transacting."
@@ -116,44 +134,66 @@
           [:ok spec]
           (catch Exception e [:error (.getMessage e)])))))
 
-(defn handle-kg-add-edges
-  "Create every edge in :operations in ONE transaction, then flush ONCE.
+(defn batch-envelope
+  "Pair `classified` ops ([:ok spec] | [:error msg]) with the bulk write outcome
+   `written`: {:ids [edge-id ...]} on success, {:error msg} on failure.
 
-   The generic batch runner dispatches each op to handle-kg-add-edge, so an
-   N-edge batch paid N datahike transactions AND N flush-pending! barriers —
-   measured as a write storm during corpus synthesis, where a single ingest
-   issues thousands of edges. Validation is per-op so one bad spec is reported
-   against itself rather than failing the batch.
+   Returns {:results [...] :summary {:total :success :failed}}, plus
+   :write_error when the bulk write failed. A valid op is reported as a success
+   only when the write returned an id for it."
+  [classified {:keys [ids error]}]
+  (let [remaining (volatile! (seq ids))
+        results   (mapv (fn [[k v]]
+                          (if (= k :error)
+                            {:success false :command "edge" :error v}
+                            (if-let [id (first @remaining)]
+                              (do (vswap! remaining next)
+                                  {:success true :command "edge"
+                                   :result {:success true :edge-id id}})
+                              {:success false :command "edge"
+                               :error (str "bulk edge write failed"
+                                           (when error (str ": " error)))})))
+                        classified)
+        succeeded (count (filter :success results))]
+    (cond-> {:results results
+             :summary {:total   (count classified)
+                       :success succeeded
+                       :failed  (- (count classified) succeeded)}}
+      error (assoc :write_error error))))
 
-   Returns the same {:results :summary} envelope as the generic batch path."
-  [{:keys [operations]}]
+(m/=> batch-envelope [:=> [:cat [:sequential ks/ClassifiedOp] ks/BulkWrite] ks/BatchEnvelope])
+
+(defn add-edges-with
+  "Create every valid edge in :operations in ONE transaction through
+   `transact-fn`, reporting per-op outcomes as an MCP response. A transaction
+   that throws makes every valid op a failure and sets :write_error."
+  [transact-fn {:keys [operations]}]
   (if (empty? operations)
     (mcp-error "operations is required (array of {command, ...} objects) for batch-edge")
     (let [classified (mapv classify-op operations)
           valid      (into [] (keep (fn [[k v]] (when (= k :ok) v)) classified))
-          edge-ids   (try (edges/add-edges! valid)
+          written    (try {:ids (edges/add-edges! valid transact-fn)}
                           (catch Exception e
                             (log/error e "kg batch-edge bulk write failed")
-                            nil))
-          _          (conn/flush-pending!)
-          ids        (volatile! (seq edge-ids))
-          results    (mapv (fn [[k v]]
-                             (if (= k :error)
-                               {:success false :command "edge" :error v}
-                               (if-let [id (first @ids)]
-                                 (do (vswap! ids next)
-                                     {:success true :command "edge"
-                                      :result {:success true :edge-id id}})
-                                 {:success false :command "edge"
-                                  :error "bulk edge write failed"})))
-                           classified)
-          succeeded  (count (filter :success results))]
+                            {:error (or (.getMessage e) (.getName (class e)))}))
+          envelope   (batch-envelope classified written)]
       (log/info "kg_batch_add_edges"
-                {:ops (count operations) :written succeeded :transactions 1})
-      (mcp-json {:results results
-                 :summary {:total (count operations)
-                           :success succeeded
-                           :failed (- (count operations) succeeded)}}))))
+                {:ops (count operations) :written (get-in envelope [:summary :success])
+                 :transactions 1})
+      (mcp-json envelope))))
+
+(m/=> add-edges-with [:=> [:cat ks/TransactFn ks/AddEdgesParams] core/McpResponse])
+
+(defn handle-kg-add-edges
+  "Create every edge in :operations in ONE synchronous transaction.
+
+   Validation is per-op so one bad spec is reported against itself. The write
+   is synchronous, so a reported success is durable and a failed write is
+   reported against every valid op. Returns {:results :summary}."
+  [params]
+  (add-edges-with conn/transact-sync! params))
+
+(m/=> handle-kg-add-edges [:=> [:cat ks/AddEdgesParams] core/McpResponse])
 
 (defn- promote*
   "Promote knowledge edge to a broader scope, preserving the original. Raw impl
@@ -235,7 +275,7 @@
   [{:keys [entry_id force]}]
   (log/info "kg_reground" {:entry-id entry_id :force force})
   (try
-    (or (q/validate-node-id entry_id "entry_id")
+    (or (q/refuse-node-id entry_id "entry_id")
         (let [result (grounding/reground-entry! entry_id)]
           (mcp-json {:success true
                      :status (name (:status result))
@@ -246,6 +286,8 @@
     (catch Exception e
       (log/error e "kg_reground failed")
       (mcp-error (str "Re-grounding failed: " (.getMessage e))))))
+
+(m/=> handle-kg-reground [:=> [:cat ks/RegroundParams] ks/KgResponse])
 
 (def handle-kg-cleanup-synthetics
   "Delete or demote synthetic-pattern nodes whose targets are mostly
@@ -274,6 +316,8 @@
     (catch Exception e
       (log/error e "kg_backfill_grounding failed")
       (mcp-error (str "Backfill grounding failed: " (.getMessage e))))))
+
+(m/=> handle-kg-backfill-grounding [:=> [:cat ks/BackfillParams] core/McpResponse])
 
 (def command-tools
   "Tool definitions for KG write/mutate operations."

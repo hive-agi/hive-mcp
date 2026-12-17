@@ -7,7 +7,9 @@
    - :ling/ready-for-wrap - Auto-wrap hook on ling completion"
 
   (:require [hive-mcp.events.core :as ev]
-            [hive-mcp.events.interceptors :as interceptors]))
+            [hive-mcp.events.interceptors :as interceptors]
+            [malli.core :as m]
+            [hive-mcp.events.handlers.schema :as hs]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -29,23 +31,40 @@
     :cwd       \"/path/to/project\"
     :depth     1}
 
+   :depth is the lineage depth the spawn computed (a coordinator is 0). It
+   is recorded only when given: no default is invented here, since a wrong
+   depth silently defeats the grant's max-depth bound.
+
    Produces effects:
    - :log         - Log spawn message
    - :ds-transact - Register ling in DataScript"
   [_coeffects [_ {:keys [slave-id name presets cwd depth]}]]
-  (let [effective-id (or slave-id name "unknown-ling")
-        effective-depth (or depth 1)]
+  (let [effective-id (or slave-id name "unknown-ling")]
     {:log {:level :info
            :message (str "Ling started: " effective-id
                          (when (seq presets) (str " presets=" presets)))}
-     :ds-transact [{:slave/id effective-id
-                    :slave/name (or name effective-id)
-                    :slave/status :starting
-                    :slave/depth effective-depth
-                    :slave/tasks-completed 0
-                    :slave/created-at (java.util.Date.)
-                    :slave/presets (vec (or presets []))
-                    :slave/cwd cwd}]}))
+     :ds-transact [(cond-> {:slave/id effective-id
+                            :slave/name (or name effective-id)
+                            :slave/status :starting
+                            :slave/tasks-completed 0
+                            :slave/created-at (java.util.Date.)
+                            :slave/presets (vec (or presets []))
+                            :slave/cwd cwd}
+                     (some? depth) (assoc :slave/depth depth))]}))
+
+(m/=> handle-ling-started
+      [:=> hs/HandlerArgs
+       [:map
+        [:log hs/LogEffect]
+        [:ds-transact [:vector [:map
+                                [:slave/id :any]
+                                [:slave/name :any]
+                                [:slave/status [:= :starting]]
+                                [:slave/depth {:optional true} :int]
+                                [:slave/tasks-completed [:= 0]]
+                                [:slave/created-at inst?]
+                                [:slave/presets [:vector :any]]
+                                [:slave/cwd :any]]]]]])
 
 ;; =============================================================================
 ;; Handler: :ling/completed (EVENTS-03)
@@ -79,6 +98,13 @@
       {:log {:level :warn
              :message "Ling completed event with no slave-id or agent-id — dropped"}})))
 
+(m/=> handle-ling-completed
+      [:=> hs/HandlerArgs
+       [:map
+        [:log hs/LogEffect]
+        [:dispatch {:optional true}
+         [:tuple [:= :session/end] [:map [:slave-id :any] [:reason :any]]]]]])
+
 ;; =============================================================================
 ;; Handler: :ling/ready-for-wrap
 ;; =============================================================================
@@ -111,6 +137,18 @@
       {:log {:level :warn
              :message "Ready-for-wrap event with no slave-id or agent-id — dropped"}})))
 
+(m/=> handle-ling-ready-for-wrap
+      [:=> hs/HandlerArgs
+       [:map
+        [:log hs/LogEffect]
+        [:dispatch {:optional true}
+         [:tuple [:= :session/wrap]
+          [:map
+           [:session-id :any]
+           [:slave-id :any]
+           [:triggered-by [:= "auto-wrap"]]
+           [:reason :any]]]]]])
+
 ;; =============================================================================
 ;; Registration
 ;; =============================================================================
@@ -129,3 +167,5 @@
   (ev/reg-event :ling/ready-for-wrap
                 [interceptors/debug]
                 handle-ling-ready-for-wrap))
+
+(m/=> register-handlers! [:=> [:cat] hs/HandlerRegistry])

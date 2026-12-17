@@ -10,10 +10,13 @@
    - get-node-context: Full context for node display
    - batch-get-node-contexts: Batch version for N+1 elimination"
 
-  (:require [clojure.set :as set]
+  (:require [malli.core :as m]
+            [clojure.set :as set]
             [hive-mcp.knowledge-graph.edges :as edges]
+            [hive-mcp.knowledge-graph.edges.scoped :as scoped]
             [hive-mcp.knowledge-graph.scope :as scope]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [hive-mcp.knowledge-graph.protocols :as reader]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -35,15 +38,9 @@
 ;;; Helper Functions
 ;;; =============================================================================
 
-(defn- edge-matches-scope?
-  "Check if edge is visible from given scope.
-   If no scope provided, all edges match."
-  [edge scope-set]
-  (if (nil? scope-set)
-    true
-    (let [edge-scope (:kg-edge/scope edge)]
-      (or (nil? edge-scope)  ;; Edges without scope are visible everywhere
-          (contains? scope-set edge-scope)))))
+(def ^:private edge-matches-scope?
+  "Edge visible from scope-set (nil = all); see edges.scoped/visible?."
+  scoped/visible?)
 
 (defn- edge-matches-relations?
   "Check if edge relation is in the allowed set.
@@ -81,74 +78,51 @@
 ;;; =============================================================================
 
 (defn traverse
-  "Walk graph from a starting node using breadth-first search.
-
-   Arguments:
-     start-node-id - Node ID to start traversal from
-     opts - Map with optional keys:
-            :direction  - :outgoing (default), :incoming, or :both
-            :relations  - Set of relation types to follow (default: all)
-            :max-depth  - Maximum traversal depth (default: 3)
-            :scope      - Limit to edges within visible scopes
-
-   Returns:
-     Sequence of {:node-id <id>
-                  :edge <edge-map>
-                  :depth <n>
-                  :path [<node-ids from start>]}
-
-   Example:
-     (traverse \"memory-123\" {:direction :outgoing
-                               :relations #{:implements :depends-on}
-                               :max-depth 2
-                               :scope \"hive-mcp:agora\"})"
+  "Breadth-first traversal with at most 128 frontier nodes per batch.
+   Options: :direction (:outgoing, :incoming, :both), :relations (set),
+   :max-depth (default 3), :scope (visible scopes), :edge-reader (IEdgeReader).
+   Returns {:node-id :edge :depth :path} rows. No cross-request cache."
   [start-node-id opts]
   {:pre [(string? start-node-id)]}
-  (let [{:keys [direction relations max-depth scope]
+  (let [{:keys [direction relations max-depth scope edge-reader]
          :or {direction :outgoing
-              max-depth default-max-depth}} opts
+              max-depth default-max-depth
+              edge-reader edges/default-reader}} opts
         scope-set (when scope (scope/visible-scope-tags scope))]
-    (log/debug "Traversing from:" start-node-id
-               "direction:" direction
-               "max-depth:" max-depth
-               "relations:" relations
-               "scope:" scope)
-    (loop [queue [[start-node-id 0 [start-node-id]]]  ;; [node-id, depth, path]
+    (loop [queue [[start-node-id 0 [start-node-id]]]
            visited #{start-node-id}
            results []]
-      (if (empty? queue)
+      (if (or (empty? queue) (>= (second (first queue)) max-depth))
         results
-        (let [[current-node depth path] (first queue)
-              remaining-queue (rest queue)]
-          (if (>= depth max-depth)
-            ;; At max depth, skip expanding neighbors
-            (recur remaining-queue visited results)
-            ;; Get adjacent edges and filter
-            (let [adjacent-edges (get-adjacent-edges current-node direction)
-                  matching-edges (->> adjacent-edges
+        (let [depth (second (first queue))
+              ;; Never prefetch the next depth or an unbounded frontier.
+              chunk (vec (take 128 (take-while #(= depth (second %)) queue)))
+              ids (mapv first chunk)
+              outgoing (when (#{:outgoing :both} direction)
+                         (reader/batch-get-edges-from edge-reader ids))
+              incoming (when (#{:incoming :both} direction)
+                         (reader/batch-get-edges-to edge-reader ids))
+              [visited results added]
+              (reduce
+               (fn [[seen rows added] [node depth path]]
+                 (let [adjacent (case direction
+                                  :outgoing (get outgoing node)
+                                  :incoming (get incoming node)
+                                  :both (concat (get outgoing node) (get incoming node)))
+                       neighbors (->> adjacent
                                       (filter #(edge-matches-scope? % scope-set))
-                                      (filter #(edge-matches-relations? % relations)))
-                  ;; Extract unvisited neighbors
-                  new-neighbors (->> matching-edges
-                                     (map #(vector (edge->neighbor % current-node) %))
-                                     (filter #(not (contains? visited (first %)))))
-                  ;; Build result entries for new neighbors
-                  new-results (mapv (fn [[neighbor-id edge]]
-                                      {:node-id neighbor-id
-                                       :edge edge
-                                       :depth (inc depth)
-                                       :path (conj path neighbor-id)})
-                                    new-neighbors)
-                  ;; Build queue entries for new neighbors
-                  new-queue-entries (mapv (fn [[neighbor-id _]]
-                                            [neighbor-id
-                                             (inc depth)
-                                             (conj path neighbor-id)])
-                                          new-neighbors)
-                  new-visited (into visited (map first new-neighbors))]
-              (recur (into (vec remaining-queue) new-queue-entries)
-                     new-visited
-                     (into results new-results)))))))))
+                                      (filter #(edge-matches-relations? % relations))
+                                      (map #(vector (edge->neighbor % node) %))
+                                      (remove #(contains? seen (first %)))
+                                      vec)]
+                   [(into seen (map first neighbors))
+                    (into rows (map (fn [[id edge]]
+                                      {:node-id id :edge edge :depth (inc depth)
+                                       :path (conj path id)}) neighbors))
+                    (into added (map (fn [[id _]] [id (inc depth) (conj path id)]) neighbors))]))
+               [visited results []] chunk)]
+          (recur (into (vec (drop (count chunk) queue)) added)
+                 visited results))))))
 
 ;;; =============================================================================
 ;;; Shortest Path (BFS)
@@ -277,27 +251,37 @@
 
    Arguments:
      scope - Scope string (e.g., 'hive-mcp:agora')
+     opts  - Optional map:
+             :node-id   - only the neighborhood of this node: edges reachable
+                          from it (either direction) through visible edges
+             :max-depth - hop bound for :node-id (default 3)
+
+   Reads the scope index (edges.scoped/visible-edges) or, with :node-id,
+   walks per-node index lookups hop by hop (edges.scoped/neighborhood-edges);
+   neither pulls an edge that is not returned.
 
    Returns:
      {:nodes [<unique node IDs>]
       :edges [<edge maps>]
       :node-count n
       :edge-count n}"
-  [scope]
-  {:pre [(or (nil? scope) (string? scope))]}
-  (let [scope-set (scope/visible-scope-tags scope)
-        all-edges (edges/get-all-edges)
-        visible-edges (filter #(edge-matches-scope? % scope-set) all-edges)
-        ;; Extract unique nodes from edges
-        nodes-from-edges (set (concat (map :kg-edge/from visible-edges)
-                                      (map :kg-edge/to visible-edges)))]
-    (log/debug "Subgraph for scope:" scope
-               "- edges:" (count visible-edges)
-               "- nodes:" (count nodes-from-edges))
-    {:nodes (vec nodes-from-edges)
-     :edges visible-edges
-     :node-count (count nodes-from-edges)
-     :edge-count (count visible-edges)}))
+  ([scope] (subgraph scope nil))
+  ([scope {:keys [node-id max-depth] :or {max-depth default-max-depth}}]
+   {:pre [(or (nil? scope) (string? scope))]}
+   (let [scope-set (set (scope/visible-scope-tags scope))
+         visible-edges (if node-id
+                         (scoped/neighborhood-edges node-id {:scope-set scope-set
+                                                             :max-depth max-depth})
+                         (scoped/visible-edges scope-set))
+         nodes-from-edges (set (concat (map :kg-edge/from visible-edges)
+                                       (map :kg-edge/to visible-edges)))]
+     (log/debug "Subgraph for scope:" scope
+                "- edges:" (count visible-edges)
+                "- nodes:" (count nodes-from-edges))
+     {:nodes (vec nodes-from-edges)
+      :edges visible-edges
+      :node-count (count nodes-from-edges)
+      :edge-count (count visible-edges)})))
 
 ;;; =============================================================================
 ;;; Contradiction Detection
@@ -465,13 +449,25 @@
    This function only finds nodes that appear in edges but have no other connections.
    For full orphan detection, integrate with Chroma memory query.
 
+   Degrees come from index-only aggregates over :kg-edge/from and
+   :kg-edge/to (edges.scoped/node-occurrences); no edge is pulled.
+
    Returns:
      Set of node IDs that appear only once in the graph (potential orphans)"
   []
-  (let [all-edges (edges/get-all-edges)
-        node-occurrences (frequencies
-                          (concat (map :kg-edge/from all-edges)
-                                  (map :kg-edge/to all-edges)))]
-    ;; Nodes with only one occurrence might be leaf nodes
-    ;; True orphan detection requires memory integration
-    (set (keys (filter #(= 1 (val %)) node-occurrences)))))
+  (into #{}
+        (keep (fn [[node-id n]] (when (= 1 n) node-id)))
+        (scoped/node-occurrences)))
+
+(m/=> traverse [:=> [:cat :string :map] [:sequential [:map [:node-id :string] [:edge :map] [:depth [:int {:min 0}]] [:path [:vector :string]]]]])
+(m/=> find-path [:=> [:cat :string :string :map] [:maybe [:map [:path [:vector :string]] [:edges [:vector :map]] [:length [:int {:min 0}]]]]])
+(m/=> impact-analysis [:function [:=> [:cat :string] [:map [:direct [:sequential :string]] [:transitive [:sequential :string]] [:total-count [:int {:min 0}]] [:by-relation :map]]] [:=> [:cat :string [:maybe :map]] [:map [:direct [:sequential :string]] [:transitive [:sequential :string]] [:total-count [:int {:min 0}]] [:by-relation :map]]]])
+(m/=> subgraph [:function
+                [:=> [:cat [:maybe :string]] [:map [:nodes [:sequential :string]] [:edges [:sequential :map]] [:node-count [:int {:min 0}]] [:edge-count [:int {:min 0}]]]]
+                [:=> [:cat [:maybe :string] [:maybe [:map [:node-id {:optional true} [:maybe :string]] [:max-depth {:optional true} nat-int?]]]]
+                 [:map [:nodes [:sequential :string]] [:edges [:sequential :map]] [:node-count [:int {:min 0}]] [:edge-count [:int {:min 0}]]]]])
+(m/=> find-contradictions [:function [:=> [:cat] [:sequential [:map [:node-a :string] [:node-b :string] [:edge :map]]]] [:=> [:cat [:maybe :string]] [:sequential [:map [:node-a :string] [:node-b :string] [:edge :map]]]]])
+(m/=> get-node-context [:=> [:cat :string] [:map [:node-id :string] [:incoming :map] [:outgoing :map] [:confidence [:maybe :map]] [:scopes [:sequential :string]]]])
+(m/=> batch-get-node-contexts [:=> [:cat [:sequential :string]] [:map-of :string :map]])
+(m/=> find-connected-nodes [:function [:=> [:cat :string] [:set :string]] [:=> [:cat :string [:maybe :map]] [:set :string]]])
+(m/=> find-orphan-nodes [:=> [:cat] [:set :string]])

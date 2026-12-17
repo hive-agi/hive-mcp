@@ -35,6 +35,239 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ## [Unreleased]
 
+### Changed
+
+- Release 1.20.5: VERSION bump so the release-inputs version gate passes for
+  the staging to main promotion that carries main's sync merge.
+- The catchup drain's floor-lane compaction left core. `drain-projection`
+  now consults `hive-spi.projection.ports` (hive-spi 1.4.17) and sends a floor
+  entry WHOLE when no projection is installed; the prompting addon installs
+  one. `hive-mcp.channel.axiom-projection` (compaction and the unused
+  LLMLingua-2 tags) is removed from core.
+
+### Fixed
+
+- `git stage`/`commit`/`batch-commit` when the Emacs bridge is down or racing.
+  A fast "bridge entrypoints failed to load" (a load race) is retried once on
+  the editor before the op fails over to the git CLI; a slow one, an open
+  circuit or a missing vessel go straight to the CLI. Every bridge error now
+  says whether the bridge is retryable, down or timed out, names the next
+  step, and no longer tells the caller to use plain git. `stage` never answers
+  a bare nil: paths the editor left unstaged are staged on the CLI and the
+  answer names them. An explicit `files` path removed from the worktree but
+  tracked in git is staged as a deletion instead of `:magit/path-not-found`.
+  (frictions 20261110132904-06e01a4f 20261110133549-604564c6
+  20261110133832-0c081375 20261110123738-56bf2ca2 20261110132809-56c88df0)
+- `git stage`/`commit` never touch a path the caller did not name (review
+  20261111112014-721856fa). Paths are literal (`--literal-pathspecs` on every
+  git run), so `pages/[id].tsx` or `*.txt` no longer match other files, and
+  they resolve against the repository root, so an absolute path or a `./`
+  path from a subdirectory names the right file. A path that exists on disk
+  is never staged as a deletion; a dangling symlink is a link, not a deleted
+  file; a deleted directory stages with `rm -r`. The index is snapshotted
+  before staging and put back on any refusal, and a stage that changed an
+  entry the caller did not name is refused (`:magit/scope-violation`).
+  `stage` reads its answer back from the index: a path that names nothing,
+  an ignored path, or a path with no change is reported as such, never as
+  "Staged". Bridge errors claim a retry only when one ran, and call a bridge
+  that failed twice "down"; a bridge seen down is skipped for 30 s instead of
+  costing each op the full handshake budget.
+- `git push` goes to `<remote>/<current-branch>` with an explicit refspec, never to
+  a differently named upstream (a worktree cut from `origin/staging`);
+  `set_upstream=true` re-points tracking at `<remote>/<current-branch>`.
+- `git push|pull|fetch` run on the git CLI and never need Emacs; every other `git`
+  verb fails over to the git CLI when the Emacs bridge does not load, no vessel is
+  registered (tmux coordinators), or, for reads and staging, emacsclient times out.
+  A commit that timed out in the editor is not re-run. Fetching every remote
+  tolerates one unreachable remote.
+
+## [1.9.1] - 2026-10-02
+
+### Changed
+
+- **Many agents catching up on one project share the work.** Catchup now
+  caches the kanban summary, addon status (carto status) and its
+  context-store refs per project. A burst of concurrent catchups computes
+  each one once, and later callers get the cached value. This was 2-3.5 s
+  per agent for each of the kanban summary and the carto status. A
+  kanban-tagged memory write clears the kanban entry at once. Catchup
+  blocks opt in through an optional `:block/cache` key.
+
+### Fixed
+
+- **Spawned lings start again.** Tool schemas sent to the model provider
+  now use only legal property keys. Under 1.9.0, carto params ending in
+  `?` made every new ling fail with a 400 error.
+- **`agent spawn` accepts `grant` as a JSON string.** Before, it crashed
+  with a ClassCastException. Anything other than a JSON object is refused
+  with a message.
+
+## [1.9.0] - 2026-10-02
+
+### Added
+
+- **A coordinator can limit what a spawned child may do.** `agent spawn`
+  takes a `grant` naming the tools, commands and scopes the child may use. A
+  child can only be given a subset of what its parent holds; a request wider
+  than the parent is refused whole, never silently trimmed. With no `grant`,
+  the child inherits its parent's. Calls the grant does not permit are refused
+  at dispatch, and asking upward (`hivemind ask`) always stays open.
+- **Spawned children carry a signed credential.** Each child receives a
+  credential at spawn, and the server verifies it on every request. This
+  release runs in observe mode: a missing or invalid credential is recorded,
+  not refused, so lings spawned before the upgrade keep working.
+- **Memory attribution carries the session id.** Memory, knowledge-graph and
+  other writes are tagged with the verified caller, or the session id when
+  none is verified (`agent-session:<id>`, plus `agent-verified` when the
+  credential checked out). The existing `agent:<role>` tag is kept, so
+  current queries keep working.
+
+### Fixed
+
+- **Clients connected through bb-mcp see the full command list.** Commands
+  and parameters that addons add to a tool are now advertised to external
+  clients as well, not only to the server's own tool table.
+- **A refused ling no longer waits on a cycle it cannot leave.** Before a
+  ling is parked waiting for a claim, the server checks whether that wait would
+  close a deadlock and refuses it up front instead.
+
+## [1.8.1] - 2026-10-01
+
+### Fixed
+
+- **A coordinator session answers as its own id.** `session whoami`,
+  `hivemind shout` and `hivemind ask` resolve a blank agent id, or the bare
+  `coordinator` role, to the caller id the transport stamped on the request
+  (`coordinator:<session>`). Two coordinator sessions on one server no longer
+  share the name `coordinator`. A ling keeps its own id, and a caller with no
+  session stamp keeps the role.
+
+## [1.8.0] - 2026-09-30
+
+### Added
+
+- **The default ling spawn mode is operator config.** A ling spawned without
+  `spawn_mode` (`agent spawn`, forge strikes, the orchestrator) uses
+  `[:ling :default-spawn-mode]` from `config.edn`, else the
+  `HIVE_LING_DEFAULT_SPAWN_MODE` env var, else `:headless`. Any registered mode
+  is accepted (`:claude` restores the previous behaviour); an unregistered one
+  is refused at spawn. Forge keeps its own `[:forge :spawn-mode]` override.
+
+### Changed
+
+- **Lings default to headless.** The shipped default spawn mode was `:claude`
+  (a Claude Code TUI in a terminal addon); it is now `:headless`, whose backend
+  the headless registry resolves. Set `[:ling :default-spawn-mode] :claude` to
+  keep terminal lings.
+- **Breaking for addons: the MCP root refuses a tool it cannot describe.**
+  Every tool registered at the root (`register-tool!`, and every tool the
+  server assembles) must satisfy `hive-addon.tool-contract/RootToolDef`:
+  non-blank `:name` and `:description`, and an `:inputSchema` of type
+  `"object"` with at least one property. A client without source access can
+  only operate a tool through its schema. A violating tool throws
+  `{:type :hive-addon/root-tool-contract}` and is not registered, so an addon
+  contributing one fails to mount. Addons check themselves with
+  `hive-addon.tool-contract.test/deftest-root-tools` or the
+  `hive-addon.tool-contract.check` CLI. A dormant addon's surface must declare
+  each tool's `:inputSchema`. Requires hive-addon 1.1.0.
+
+## [1.7.0] - 2026-09-27
+
+### Added
+
+- **Sealed memory (with the hive-knowledge addon).** Memories, kanban tasks
+  and session wraps can be encrypted at rest. The addon wraps every memory
+  store slot in switchable seal layers:
+  - a **work** tier, transparent while its keyring is unlocked, which refuses
+    writes while locked;
+  - a **vault** tier, opened only with an operator's consent and a stated
+    reason;
+  - per-session **enclaves**.
+
+  Search and the KG keep working over sealed entries. The `memory` tool gains
+  these commands: `seal-status`, `seal-mode`, `seal`, `unseal`, `work-init`,
+  `work-unlock`, `work-lock`, `work-install`, `work-uninstall`,
+  `work-seal-existing`, `rekey`, the `enclave-*` commands and the
+  `work-handoff-*` commands. They are additive; existing arguments are
+  unchanged.
+
+  The work tier is opt-in: `memory seal-mode action=set layers="work=on"`
+  for the running process, or `:services.seal.work-enabled? true` in
+  `config.edn` to keep it on across restarts. Ids, type, tags and timestamps
+  stay plaintext, embeddings are computed from plaintext, and KG edges are
+  not sealed.
+
+### Fixed
+
+- **An open KG-slot breaker no longer floods the log.** Each read blocked by
+  an open circuit breaker logged an ERROR; it now logs at DEBUG. The breaker
+  opening is still logged once as an ERROR.
+- **`transcript` reads hive-agent's Datalevin stores.** `list`, `query`,
+  `tail` and `since` read the per-agent stores hive-agent writes.
+- **`transcript tail` and `since` accept `n` and `turn` as strings.**
+
+### Known issues
+
+- **`migrate-kanban` bypasses sealing.** It writes to Qdrant through the raw
+  client (`hive-mcp.tools.migrate.kanban.qdrant/QdrantEntryWriter`), so rows
+  it migrates are stored in plaintext even when the work tier is on.
+
+## [1.6.4] - 2026-09-26
+
+### Added
+
+- **Claims are acquired all-or-nothing and negotiated.** A ling acquiring a
+  file set either gets every file or none; a file held by a live foreign ling
+  is refused under the claim lock instead of being stolen. On refusal the
+  ling parks on the wait queue and the holder receives a yield request
+  (deduplicated), so contention is resolved by asking, not by overwriting.
+
+### Fixed
+
+- **Claims are released with their task, and the waiter is woken directly.**
+  The wake-up is a directed message from the releasing ling to the waiting
+  one, and a parked ling is dequeued when it is woken. Previously the
+  message was stored under the waiter's own key and never reached it.
+- **Concurrent shouts no longer lose messages.** `shout!*` appended with a
+  read-then-write pair; two senders could overwrite each other. It now uses
+  a single atomic swap.
+- **An uncorrelated conversation respond is delivered, not dropped.** An
+  answer that arrives before its ask is registered reaches the asker.
+
+### Changed
+
+- Third-party dependencies upgraded at patch level; hive-agi internal
+  coordinates synced.
+
+## [1.6.3] - 2026-09-25
+
+### Added
+
+- **The MCP caller id is in the request context.** `wrap-handler-context`
+  binds the transport's `_caller_id` as `:caller-id` and
+  `ctx/current-caller-id` reads it, so code below a tool handler can tell two
+  plain sessions apart. The async pool conveys the binding.
+
+### Changed
+
+- **Delivery fanout runs on the IO executor.** Per-channel presence checks and
+  writes moved off `clojure.core/future` onto virtual threads, so a timed-out
+  `deliver!` parks instead of pinning a platform thread. hive-weave 0.4.0.
+
+### Fixed
+
+- **A saturated async pool refuses instead of stalling the request.** The
+  `mcp-async` pool no longer runs `CallerRunsPolicy`; past capacity the caller
+  gets a fast, retryable error, and the registry row and journalled submission
+  are closed rather than left dangling.
+- **`hive-mcp-foss` connects on a fresh machine.** The launcher writes only to
+  stderr (stdout is the JSON-RPC channel), pre-creates the lsp-sidecar's bind
+  mount sources as the user so Docker cannot make `~/.gitconfig` a root-owned
+  directory, and merges `local.deps.edn` over `starter.deps.edn`.
+- **An unbuildable classpath degrades the LSP sidecar scan instead of failing
+  it.** On a classpath lookup failure the dump retries with the project's own
+  source paths and marks the result `:degraded :classpath-unavailable`.
+
 ## [1.6.2] - 2026-09-21
 
 ### Added

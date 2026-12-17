@@ -147,6 +147,14 @@
       (is (contains? full :disc/path))
       (is (contains? full :disc/content-hash)))))
 
+(deftest full-schema-declares-the-sealed-edge-attributes-test
+  (testing "every store opens with :kg-sealed/*: DataScript and Datalevin fix their schema at open"
+    (let [full (schema/full-schema)]
+      (is (= {:db/unique :db.unique/identity :db/noHistory true}
+             (select-keys (:kg-sealed/tombstone full) [:db/unique :db/noHistory])))
+      (is (true? (:db/noHistory (:kg-sealed/blob full))))
+      (is (not (contains? (:kg-sealed/blob full) :db/unique))))))
+
 ;; =============================================================================
 ;; Relation Type Registry Tests
 ;; =============================================================================
@@ -161,8 +169,13 @@
     (is (contains? (schema/relation-types) :implements))
     (is (contains? (schema/relation-types) :depends-on)))
   (testing "register-relation-type! adds to relation-types"
-    (schema/register-relation-type! :test-relation)
-    (is (contains? (schema/relation-types) :test-relation))))
+    (let [exts   @#'schema/relation-type-extensions
+          before @exts]
+      (try
+        (schema/register-relation-type! :test-relation)
+        (is (contains? (schema/relation-types) :test-relation))
+        (finally
+          (reset! exts before))))))
 
 (deftest relates-and-normalize-predicate-test
   (testing ":relates is a core relation (open semantic lane)"

@@ -8,7 +8,9 @@
    deps."
   (:require [clojure.test :refer [deftest is use-fixtures]]
             [hive-mcp.protocols.memory :as proto]
-            [hive-mcp.tools.kanban.migration :as mig]))
+            [hive-mcp.tools.kanban.migration :as mig]
+            [hive-mcp.test-support.registry-isolation :as registry-isolation]
+            [hive-test.golden :refer [deftest-golden]]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -82,19 +84,24 @@
    {:id "decoy" :type "note" :tags ["kanban" "research"]
     :content {:task-type "research" :title "fake" :body "just notes"}}])
 
-(use-fixtures :each
-  (fn [f]
-    (let [snapshot (proto/registered-stores)]
+(defn- empty-slots-fixture
+  "Run F with :default and :kanban empty. Refuses a running addon server
+   before any write and puts the exact prior slot map back in one atomic swap
+   (no slot-by-slot unregister/register, no global reset)."
+  [f]
+  (registry-isolation/with-restored-store-registry
+    (fn []
       (proto/unregister-store! :default)
       (proto/unregister-store! :kanban)
-      (try
-        (f)
-        (finally
-          (proto/unregister-store! :default)
-          (proto/unregister-store! :kanban)
-          (doseq [[k store] snapshot]
-            (when (#{:default :kanban} k)
-              (proto/register-store! k store))))))))
+      (f))))
+
+(use-fixtures :each empty-slots-fixture)
+
+(deftest empty-slots-fixture-cannot-clobber-a-live-registry
+  ;; Test isolation (card 20260629165759-7b9fd43c): the fixture restored the
+  ;; prior stores slot by slot and never refused a running addon server.
+  (is (= registry-isolation/isolated-fixture-report
+         (registry-isolation/fixture-isolation-report empty-slots-fixture))))
 
 ;; =============================================================================
 ;; Tests
@@ -161,3 +168,19 @@
     (is (true? (:default-registered? s)))
     (is (false? (:kanban-registered? s)))
     (is (= 3 (:source-count s)))))
+
+;; Golden over the whole pipeline with both slots satisfied by the stubs:
+;; status before, a dry run, the live run, what landed, and a full verify.
+(deftest-golden migration-pipeline-over-stub-slots
+  "test/golden/tools/kanban/migration-pipeline.edn"
+  (let [target-state (atom {})]
+    (proto/register-store! :default (source-stub fixture-entries))
+    (let [no-target (mig/status)]
+      (proto/register-store! :kanban (target-stub target-state))
+      {:status-no-target no-target
+       :extracted        (mapv :id (mig/extract-kanban-from-default-store))
+       :dry-run          (mig/migrate-to-kanban! {:dry-run? true})
+       :live             (mig/migrate-to-kanban! {:batch-size 2})
+       :landed           (sort (keys @target-state))
+       :verify           (update (mig/verify {:sample-size 10}) :missing sort)
+       :status-after     (mig/status)})))

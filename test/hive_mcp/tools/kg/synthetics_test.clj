@@ -16,7 +16,10 @@
             [hive-mcp.knowledge-graph.schema :as schema]
             [hive-mcp.knowledge-graph.store.fixtures :as fixtures]
             [hive-mcp.protocols.memory :as mem-proto]
-            [hive-mcp.tools.kg.synthetics :as synthetics]))
+            [hive-mcp.tools.kg.synthetics :as synthetics]
+            [hive-test.trifecta :refer [deftrifecta]]
+            [clojure.test.check.generators :as gen]
+            [hive-mcp.test-support.registry-isolation :as isolation]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -48,17 +51,42 @@
 
 (def ^:dynamic *live-ids* nil)
 
+(defn safe-test-registry?
+  "Refuse to run this mutating fixture inside an active addon server."
+  [status]
+  (isolation/safe-test-registry? status))
+
+
+(deftrifecta live-registry-refusal
+  safe-test-registry?
+  {:golden-path "test/golden/hive-mcp/kg/live-registry-refusal.edn"
+   :cases {:empty {:total 0 :active 0 :registered 0 :error 0}
+           :registered-only {:total 2 :active 0 :registered 2 :error 0}
+           :running {:total 1 :active 1 :registered 0 :error 0}
+           :errored {:total 1 :active 0 :registered 0 :error 1}}
+   :gen (gen/fmap (fn [n] {:total n :active n :registered 0 :error 0}) (gen/choose 0 20))
+   :pred (fn [result] (boolean? result))
+   :property-type :pred
+   :num-tests 50
+   :mutations [["always-safe" (fn [_] true)]]})
+
+(defn guard-live-addons-fixture
+  "Fail before any KG or memory fixture can replace a shared store."
+  [f]
+  (isolation/guard-live-registry-fixture f))
+
+
 (defn stub-store-fixture
   "Install a StubMemoryStore whose live-ids can be rebound per test."
   [f]
   (let [live (atom #{})
         store (->StubMemoryStore live)]
-    (mem-proto/set-store! store)
-    (binding [*live-ids* live]
-      (try
-        (f)
-        (finally
-          (mem-proto/reset-registry!))))))
+    (isolation/with-isolated-store-registry
+     (fn []
+       (mem-proto/set-store! store)
+       (binding [*live-ids* live]
+         (f))))))
+
 
 (defn- set-live! [ids]
   (reset! *live-ids* (set ids)))
@@ -73,6 +101,7 @@
   (f))
 
 (use-fixtures :each
+  guard-live-addons-fixture
   fixtures/datascript-fixture
   register-relations-fixture
   stub-store-fixture)
@@ -420,7 +449,7 @@
   (testing "When no memory store is registered, cleanup refuses to classify
             rather than treating every target as dead"
     ;; Temporarily remove the stub
-    (mem-proto/reset-registry!)
+    (mem-proto/unregister-store! :default)
     (let [targets (repeatedly 3 raw-id)
           sid (wire-synth! targets)]
       (let [result (synthetics/cleanup-synthetics!)]
@@ -429,3 +458,89 @@
         (is (= 1 (:errors result)))
         (is (string? (:error result)))
         (is (= 3 (count (edges/get-edges-from sid))) "nothing is mutated on refusal")))))
+
+;; =============================================================================
+;; Orphaned-record class ([SYNTH-GC-BLIND], card 20260830173550-3d6c1593)
+;; =============================================================================
+
+(defn- register-record!
+  "Give synth-id a :kg-synthetic/id node record."
+  [sid]
+  (conn/transact! [{:kg-synthetic/id sid}])
+  (conn/flush-pending!)
+  sid)
+
+(deftest orphan-with-live-targets-is-collected-test
+  (testing "an orphan whose targets are all alive is collected, not scored healthy"
+    (let [live     (repeatedly 3 raw-id)
+          orphan   (wire-synth! live)
+          healthy  (register-record! (wire-synth! live))]
+      (set-live! live)
+      (let [r (synthetics/cleanup-synthetics!)]
+        (is (= 1 (:orphaned r)))
+        (is (= 1 (:preserved r)))
+        (is (= [] (:blind r)) "record layer observable, nothing blind")
+        (is (= {:sources 2 :orphans 1 :registered 1 :projection-edges 6}
+               (:universe r)))
+        (is (empty? (edges/get-edges-from orphan)))
+        (is (= 3 (count (edges/get-edges-from healthy))))))))
+
+(deftest orphans-decided-without-memory-store-test
+  (testing "orphans need no liveness read, so they are collected with no store;
+            the registered class is reported blind"
+    (mem-proto/unregister-store! :default)
+    (let [orphan (wire-synth! (repeatedly 2 raw-id))
+          reg    (register-record! (wire-synth! (repeatedly 2 raw-id)))
+          r      (synthetics/cleanup-synthetics!)]
+      (is (= 1 (:orphaned r)))
+      (is (= 1 (:scanned r)))
+      (is (some #(= :liveness (:class %)) (:blind r)))
+      (is (empty? (edges/get-edges-from orphan)))
+      (is (= 2 (count (edges/get-edges-from reg)))))))
+
+(deftest no-records-at-all-is-blind-not-orphaned-test
+  (testing "zero records while synth- sources exist cannot be told from an
+            unloaded record layer: nothing is reaped as orphan, class is blind"
+    (let [live (repeatedly 3 raw-id)
+          sid  (wire-synth! live)]
+      (set-live! live)
+      (let [r (synthetics/cleanup-synthetics!)]
+        (is (= 0 (:orphaned r)))
+        (is (= 1 (:preserved r)))
+        (is (some #(= :orphaned-record (:class %)) (:blind r)))
+        (is (= 3 (count (edges/get-edges-from sid))))))))
+
+(deftest edge-budget-bounds-deletion-test
+  (testing "deletion stops at the edge budget; the partial orphan keeps its
+            record-less status and is finished next call"
+    (let [live (repeatedly 2 raw-id)]
+      (set-live! live)
+      (register-record! (wire-synth! live)))
+    (let [orphan (wire-synth! (repeatedly 7 raw-id))
+          r1     (synthetics/cleanup-synthetics! {:edge-budget 3 :chunk-size 2})]
+      (is (= 1 (count (:partial r1))))
+      (is (= 4 (count (edges/get-edges-from orphan))))
+      (let [r2 (synthetics/cleanup-synthetics! {:edge-budget 100})]
+        (is (empty? (:partial r2)))
+        (is (empty? (edges/get-edges-from orphan)))))))
+
+(deftest continue-guard-stops-deletion-test
+  (testing ":continue? returning a reason stops before the next chunk"
+    (register-record! (wire-synth! (repeatedly 2 raw-id)))
+    (let [orphan (wire-synth! (repeatedly 4 raw-id))
+          r      (synthetics/cleanup-synthetics! {:continue? (constantly :heap-pressure)})]
+      (is (= :heap-pressure (:stopped (first (:partial r)))))
+      (is (= 4 (count (edges/get-edges-from orphan)))))))
+
+(deftest collected-record-is-retracted-test
+  (testing "a pruned registered synthetic loses its record too, no inverse ghost"
+    (let [sid (register-record! (wire-synth! (repeatedly 3 raw-id)))]
+      (set-live! [])
+      (synthetics/cleanup-synthetics!)
+      (is (not (contains? (synthetics/synthetic-record-ids) sid))))))
+
+(deftest cursor-rotates-coverage-test
+  (testing "rotate-after walks past the cursor and wraps"
+    (is (= ["c" "d" "a" "b"] (synthetics/rotate-after ["a" "b" "c" "d"] "b")))
+    (is (= ["a" "b"] (synthetics/rotate-after ["a" "b"] nil)))
+    (is (= ["a" "b"] (synthetics/rotate-after ["a" "b"] "z")))))

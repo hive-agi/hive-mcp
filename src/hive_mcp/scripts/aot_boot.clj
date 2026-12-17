@@ -9,7 +9,8 @@
 
    Rationale lives in hive memory (KG-linked), not here."
   (:require [clojure.java.io :as io]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -38,6 +39,8 @@
         specs    (:specs (discover))]
     (into [] (comp (map :addon/init-ns) (map symbol))
           (:ordered (solve specs)))))
+
+(m/=> ctor-namespaces [:=> [:cat] [:vector :symbol]])
 
 (defn- newest-source-mtime
   "Newest mtime across every source root on the classpath, so a boot can tell
@@ -91,3 +94,8 @@
     (when clean? (write-stamp! results))
     (shutdown-agents)
     (System/exit (if clean? 0 1))))
+
+;; -X entry: clojure.exec hands it the exec-args map (nil when none). It ends
+;; in System/exit, so no value ever comes back; :nil is the output type of a
+;; call that does not return.
+(m/=> compile-boot-closure! [:=> [:cat [:maybe :map]] :nil])

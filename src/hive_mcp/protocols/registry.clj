@@ -6,7 +6,9 @@
    a configurable empty-policy applied by `current` when nothing is installed
    (throw, or construct a fallback, or seed a default), and an optional
    teardown run on `clear!`. Consumers wrap a Slot in trivial name-preserving
-   delegations, so existing call sites are untouched.")
+   delegations, so existing call sites are untouched."
+  (:require [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -50,7 +52,7 @@
   (clear! [_]
     (when-let [impl @state]
       (when teardown
-        (try (teardown impl) (catch Exception _))))
+        (swallow/attempt-ex (teardown impl))))
     (reset! state nil)
     nil))
 
@@ -64,6 +66,21 @@
   [{:keys [validate on-empty teardown initial]}]
   (->SingleSlot (atom initial) validate on-empty teardown))
 
+(def SlotConfig
+  "The config map `single-slot` reads; nil reads as {}."
+  [:maybe [:map
+           [:validate {:optional true} [:maybe ifn?]]
+           [:on-empty {:optional true} [:maybe ifn?]]
+           [:teardown {:optional true} [:maybe ifn?]]
+           [:initial {:optional true} :any]]])
+
+(def SlotValue
+  "A SingleSlot built by `single-slot`."
+  [:fn {:gen/schema :nil :gen/fmap (fn [_] (single-slot {}))}
+   #(instance? SingleSlot %)])
+
+(m/=> single-slot [:=> [:cat SlotConfig] SlotValue])
+
 (defn watch-slot!
   "Run `(f old-impl new-impl)` when `slot`'s installed impl transitions."
   [slot key f]
@@ -75,6 +92,24 @@
   [slot key]
   (remove-watch (:state slot) key)
   slot)
+
+(def MapRef
+  "A deref-able holder of a keyed map: the plain `(atom {})` registries that
+   sit beside the slot types."
+  [:fn {:gen/elements [(atom {})]} #(instance? clojure.lang.IDeref %)])
+
+(defn atom-get
+  "The value under `k` in the map held by `map-ref`, or `default` (nil when
+   omitted). The one read behind every plain atom-backed registry lookup."
+  ([map-ref k] (atom-get map-ref k nil))
+  ([map-ref k default] (get @map-ref k default)))
+
+(m/=> atom-get
+      [:function
+       [:=> [:cat MapRef :any] :any]
+       [:=> [:cat MapRef :any :any] :any]])
+
+
 
 ;;; ============================================================================
 ;;; IRegistry — a keyed multi-impl registry
@@ -133,3 +168,33 @@
      :initial     seed map (default {})."
   [{:keys [validate on-missing initial]}]
   (->MultiSlot (atom (or initial {})) validate on-missing))
+
+(def MultiSlotConfig
+  "The config map `multi-slot` reads; nil reads as {}."
+  [:maybe [:map
+           [:validate {:optional true} [:maybe ifn?]]
+           [:on-missing {:optional true} [:maybe ifn?]]
+           [:initial {:optional true} [:maybe [:map-of :any :any]]]]])
+
+(def RegistryValue
+  "A MultiSlot built by `multi-slot`."
+  [:fn {:gen/schema :nil :gen/fmap (fn [_] (multi-slot {}))}
+   #(instance? MultiSlot %)])
+
+(def WatchedSlot
+  "Any slot `watch-slot!` can watch: a SingleSlot or a MultiSlot, both of
+   which keep their impls in a :state atom."
+  [:or SlotValue RegistryValue])
+
+(defn reg-has?
+  "True when `registry` (an IRegistry) holds an entry under `k`."
+  [registry k]
+  (contains? (reg-snapshot registry) k))
+
+(m/=> reg-has? [:=> [:cat RegistryValue :any] :boolean])
+
+(m/=> multi-slot [:=> [:cat MultiSlotConfig] RegistryValue])
+
+(m/=> watch-slot! [:=> [:cat WatchedSlot :any ifn?] WatchedSlot])
+
+(m/=> unwatch-slot! [:=> [:cat WatchedSlot :any] WatchedSlot])

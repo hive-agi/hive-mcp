@@ -8,7 +8,8 @@
             [hive-mcp.channel.drain-rank :as rank]
             [hive-mcp.channel.drain-telemetry :as telemetry]
             [clojure.string :as str]
-            [hive-mcp.channel.drain-projection :as proj]))
+            [hive-mcp.channel.drain-projection :as proj]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -44,6 +45,31 @@
       (and access (pos? access)) (assoc :A access)
       (not (zero? net)) (assoc :F net))))
 
+(def CallerId
+  "Caller identity as the route layer passes it (string or keyword). nil is
+   accepted: ctx-id/parse-caller-id falls back to the default caller."
+  [:maybe [:or :string :keyword]])
+
+(def DrainCtx
+  "Optional drain ctx: task tokens, pins, floor cap and wire policy override."
+  [:maybe [:map
+           [:tokens {:optional true} [:maybe [:or [:set :string] [:sequential :string]]]]
+           [:pins {:optional true} :any]
+           [:floor-cap {:optional true} [:maybe :int]]
+           [:policy {:optional true} :any]]])
+
+(def DrainResult
+  "One drained batch plus the buffer position after it."
+  [:map
+   [:batch [:vector :map]]
+   [:remaining [:int {:min 0}]]
+   [:total [:int {:min 0}]]
+   [:delivered [:int {:min 0}]]
+   [:seq pos-int?]
+   [:done {:optional true} [:= true]]
+   [:context-refs {:optional true} :any]
+   [:pull {:optional true} :any]])
+
 (defn enqueue!
   "Enqueue entries into the memory piggyback buffer.
 
@@ -54,10 +80,17 @@
 
    Supplying context-refs marks them undelivered so the next drain carries them.
 
+   opts may carry :private? true when the enqueuer's view of memory is private
+   to it. The flag is STICKY on the buffer: once private, the buffer stays
+   private even after a later non-private enqueue, and `adopt-buffer!` will
+   never hand it to another caller.
+
    Session-scoped: keyed by caller-id only (no project dimension)."
   ([caller-id entries]
    (enqueue! caller-id entries nil))
   ([caller-id entries context-refs]
+   (enqueue! caller-id entries context-refs nil))
+  ([caller-id entries context-refs opts]
    (let [buffer-key (ctx-id/caller-id-key (ctx-id/parse-caller-id caller-id))
          existing   (bget buffers buffer-key)
          formatted  (mapv format-entry entries)
@@ -66,23 +99,219 @@
          fresh      (filterv #(not (and (:id %) (contains? known (:id %)))) formatted)
          merged     (into prior fresh)
          cursor     (min (:cursor existing 0) (count merged))
-         refs       (or context-refs (:context-refs existing))]
+         refs       (or context-refs (:context-refs existing))
+         refs-delivered? (if (some? context-refs)
+                           false (boolean (:refs-delivered? existing)))]
      (bput! buffers buffer-key
             (cond-> {:entries merged
-                     :cursor  cursor
-                     :done    (empty? (drop cursor merged))
+                     :cursor cursor
+                     :done (and (empty? (drop cursor merged))
+                                (or (nil? refs) refs-delivered?))
                      :seq-num (:seq-num existing 0)
-                     :sent    (set (:sent existing))}
+                     :sent (set (:sent existing))
+                     :private? (boolean (or (:private? opts) (:private? existing)))}
               (some? refs)
-              (assoc :context-refs refs
-                     :refs-delivered? (if (some? context-refs)
-                                        false
-                                        (boolean (:refs-delivered? existing))))))
+              (assoc :context-refs refs :refs-delivered? refs-delivered?)))
      (log/info "memory-piggyback: enqueued" (count fresh) "new of" (count formatted)
                "offered for" buffer-key
                "- buffer now" (count merged) "entries, cursor" cursor
                (when (seq (:sent existing)) (str ", " (count (:sent existing)) " already delivered"))
                (when context-refs (str ", " (count context-refs) " context-refs"))))))
+
+(m/=> enqueue! [:function
+                [:=> [:cat CallerId [:maybe [:sequential :map]]] :nil]
+                [:=> [:cat CallerId [:maybe [:sequential :map]] :any] :nil]
+                [:=> [:cat CallerId [:maybe [:sequential :map]] :any [:maybe :map]] :nil]])
+
+;; -----------------------------------------------------------------------------
+;; drain! stages (CPPB): collect -> promote -> pipeline -> boundary
+;; -----------------------------------------------------------------------------
+
+(def ^:private DrainCollected
+  "Collect stage output: the projected buffer and the candidate batch."
+  [:map
+   [:entries [:sequential :map]]
+   [:total [:int {:min 0}]]
+   [:pending [:maybe [:sequential :map]]]
+   [:ranked [:maybe :map]]
+   [:candidate [:sequential :map]]])
+
+(def ^:private DrainPlan
+  "Fixed facts of one drain: buffer position, next seq, refs and budget."
+  [:map
+   [:cursor [:int {:min 0}]]
+   [:total [:int {:min 0}]]
+   [:new-seq pos-int?]
+   [:context-refs :any]
+   [:budget [:int {:min 0}]]
+   [:strict? :boolean]])
+
+(def ^:private DrainStep
+  "Promote stage output: what this drain delivers and where it leaves the buffer."
+  [:map
+   [:plan DrainPlan]
+   [:batch [:vector :map]]
+   [:send-refs? :boolean]
+   [:new-cursor [:int {:min 0}]]
+   [:done? :boolean]
+   [:offers [:maybe :map]]])
+
+(defn- fifo-candidates
+  "Collect (FIFO lane): entries from `cursor` while their running pr-str size
+   stays within `budget`. A first entry over budget is still taken unless
+   `strict?`, so a non-strict drain always makes progress."
+  [entries cursor budget strict?]
+  (let [total (count entries)]
+    (loop [batch [] chars 0 idx cursor]
+      (if (>= idx total)
+        batch
+        (let [entry (nth entries idx)
+              new-chars (+ chars (count (pr-str entry)))]
+          (if (and (> new-chars budget) (or strict? (seq batch)))
+            batch
+            (recur (conj batch entry) new-chars (inc idx))))))))
+
+(m/=> fifo-candidates
+      [:=> [:cat [:sequential :map] [:int {:min 0}] [:int {:min 0}] :boolean]
+       [:vector :map]])
+
+(defn- collect-drain
+  "Collect: resolve the wire policy, project the buffer, and pick the candidate
+   batch. A non-empty (:tokens ctx) ranks the undrained tail two-lane via
+   drain-rank/select-batch and reorders it; otherwise the batch is FIFO."
+  [buf ctx budget strict?]
+  (let [{:keys [cursor offers]} buf
+        policy  (proj/resolve-policy (:policy ctx))
+        entries (proj/project (:entries buf) {:policy policy :pins (:pins ctx)})
+        total   (count entries)
+        tokens  (:tokens ctx)
+        pending (when (seq tokens) (subvec (vec entries) (min cursor total)))
+        ranked  (when (seq pending)
+                  (rank/select-batch pending {:tokens tokens :offers offers
+                                              :pins (:pins ctx)
+                                              :floor-cap (:floor-cap ctx)
+                                              :char-budget budget :strict-budget? strict?}))]
+    {:entries   (if ranked
+                  (into (subvec (vec entries) 0 (min cursor total)) (:ordered ranked))
+                  entries)
+     :total     total
+     :pending   pending
+     :ranked    ranked
+     :candidate (if ranked
+                  (:batch ranked)
+                  (fifo-candidates entries cursor budget strict?))}))
+
+(m/=> collect-drain [:=> [:cat :map DrainCtx [:int {:min 0}] :boolean] DrainCollected])
+
+(defn- drain-result
+  "Pure: the wire result for delivering `batch` under `plan`, carrying the
+   context-refs when `refs?` and the pull instruction when the batch holds
+   pointers."
+  [{:keys [cursor total new-seq context-refs]} batch refs?]
+  (let [new-cursor (+ cursor (count batch))
+        hint (proj/pull-hint batch)]
+    (cond-> {:batch batch :remaining (- total new-cursor)
+             :total total :delivered new-cursor :seq new-seq}
+      (>= new-cursor total) (assoc :done true)
+      refs? (assoc :context-refs context-refs)
+      hint (assoc :pull hint))))
+
+(m/=> drain-result [:=> [:cat DrainPlan [:vector :map] :boolean] DrainResult])
+
+(defn- fits-budget?
+  "True when the serialized result for `batch` (refs, pull hint, metadata and
+   the 30 chars of MEMORY delimiters included) fits the plan's budget. A
+   non-strict drain always fits."
+  [plan batch refs?]
+  (or (not (:strict? plan))
+      (<= (+ 30 (count (pr-str (drain-result plan batch refs?)))) (:budget plan))))
+
+(m/=> fits-budget? [:=> [:cat DrainPlan [:vector :map] :boolean] :boolean])
+
+(defn- fit-batch
+  "The longest prefix of `candidate` whose result fits a strict budget; the
+   whole candidate when the budget is not strict."
+  [plan candidate refs?]
+  (if (:strict? plan)
+    (loop [remaining candidate acc []]
+      (if (and (seq remaining) (fits-budget? plan (conj acc (first remaining)) refs?))
+        (recur (rest remaining) (conj acc (first remaining)))
+        acc))
+    candidate))
+
+(m/=> fit-batch [:=> [:cat DrainPlan [:sequential :map] :boolean] [:vector :map]])
+
+(defn- age-offers
+  "Every entry of `pending` offered but not taken in `batch` ages by one."
+  [offers pending batch]
+  (let [taken (into #{} (keep :id) batch)]
+    (reduce (fn [m e]
+              (let [eid (:id e)]
+                (if (and eid (not (contains? taken eid)))
+                  (update m eid (fnil inc 0))
+                  m)))
+            (or offers {})
+            pending)))
+
+(m/=> age-offers [:=> [:cat [:maybe :map] [:sequential :map] [:vector :map]] :map])
+
+(defn- promote-drain
+  "Promote: settle the batch, whether the context-refs ride along, whether the
+   buffer is exhausted, and the aged offers. Refs have priority over entries
+   but are only sent when they really fit; an oversized ref waits."
+  [buf collected budget strict?]
+  (let [{:keys [cursor seq-num context-refs refs-delivered? offers]} buf
+        {:keys [total pending ranked candidate]} collected
+        plan {:cursor cursor :total total :new-seq (inc seq-num)
+              :context-refs context-refs :budget budget :strict? strict?}
+        refs-pending? (and (some? context-refs) (not refs-delivered?))
+        send-refs? (boolean (and refs-pending? (fits-budget? plan [] true)))
+        batch (fit-batch plan candidate send-refs?)
+        new-cursor (+ cursor (count batch))]
+    {:plan       plan
+     :batch      batch
+     :send-refs? send-refs?
+     :new-cursor new-cursor
+     :done?      (boolean (and (>= new-cursor total) (or (not refs-pending?) send-refs?)))
+     :offers     (if ranked (age-offers offers pending batch) offers)}))
+
+(m/=> promote-drain [:=> [:cat :map DrainCollected [:int {:min 0}] :boolean] DrainStep])
+
+(defn- next-buffer
+  "Pipeline: the buffer written back after `step`. On exhaustion it collapses
+   to a content-free tombstone keeping the delivered ids under :sent."
+  [buf collected step]
+  (let [{:keys [sent context-refs refs-delivered?]} buf
+        {:keys [plan new-cursor done? send-refs? offers]} step
+        new-seq (:new-seq plan)]
+    (cond-> (if done?
+              {:entries [] :cursor 0 :done true :seq-num new-seq
+               :sent (into (set sent) (keep :id) (:entries collected))}
+              {:entries (:entries collected) :cursor new-cursor :done false
+               :seq-num new-seq :sent (set sent)})
+      (some? context-refs)
+      (assoc :context-refs context-refs
+             :refs-delivered? (or (boolean refs-delivered?) send-refs?))
+      (:private? buf) (assoc :private? true)
+      (some? offers) (assoc :offers offers))))
+
+(m/=> next-buffer [:=> [:cat :map DrainCollected DrainStep] :map])
+
+(defn- commit-drain!
+  "Boundary: fold the drain into drain-telemetry, write the next buffer back
+   and answer the wire result."
+  [buffer-key buf collected step]
+  (let [{:keys [plan batch send-refs?]} step
+        taken (into #{} (keep :id) batch)]
+    (telemetry/record! {:seq-num (:new-seq plan) :batch batch
+                        :delivered-ids (into [] (keep :id) batch)
+                        :offered-ids (when (:ranked collected)
+                                       (into [] (comp (keep :id) (remove taken))
+                                             (:pending collected)))})
+    (bput! buffers buffer-key (next-buffer buf collected step))
+    (drain-result plan batch send-refs?)))
+
+(m/=> commit-drain! [:=> [:cat :any :map DrainCollected DrainStep] DrainResult])
 
 (defn drain!
   "Drain next batch of entries within char budget for a caller session.
@@ -109,95 +338,25 @@
    carries pointers the result gains :pull, the instruction for turning them
    back into entries.
 
-   Every drain folds its offered / delivered ids into `drain-telemetry`."
+   Every drain folds its offered / delivered ids into `drain-telemetry`.
+
+   Stages: `collect-drain` -> `promote-drain` -> `next-buffer` ->
+   `commit-drain!` (the only effectful one)."
   ([caller-id] (drain! caller-id nil))
   ([caller-id ctx]
-   (let [buffer-key (ctx-id/caller-id-key (ctx-id/parse-caller-id caller-id))
-         buf (bget buffers buffer-key)]
+   (let [budget (max 0 (min drain-char-budget (or (:char-budget ctx) drain-char-budget)))
+         strict? (some? (:char-budget ctx))
+         buffer-key (ctx-id/caller-id-key (ctx-id/parse-caller-id caller-id))
+         buf (when (pos? budget) (bget buffers buffer-key))]
      (when (and buf (not (:done buf)))
-       (let [{:keys [cursor seq-num context-refs refs-delivered? sent offers]} buf
-             policy (proj/resolve-policy (:policy ctx))
-             entries (proj/project (:entries buf) {:policy policy
-                                                   :pins (:pins ctx)})
-             total (count entries)
-             tokens (:tokens ctx)
-             pending (when (seq tokens)
-                       (subvec (vec entries) (min cursor total)))
-             ranked (when (seq pending)
-                      (rank/select-batch pending {:tokens tokens
-                                                  :offers offers
-                                                  :pins (:pins ctx)
-                                                  :floor-cap (:floor-cap ctx)
-                                                  :char-budget drain-char-budget}))
-             entries* (if ranked
-                        (into (subvec (vec entries) 0 (min cursor total))
-                              (:ordered ranked))
-                        entries)
-             [batch new-cursor]
-             (if ranked
-               [(:batch ranked) (+ cursor (:taken ranked))]
-               (loop [batch []
-                      chars 0
-                      idx cursor]
-                 (if (>= idx total)
-                   [batch idx]
-                   (let [entry (nth entries idx)
-                         entry-str (pr-str entry)
-                         entry-chars (count entry-str)
-                         new-chars (+ chars entry-chars)]
-                     (if (and (seq batch) (> new-chars drain-char-budget))
-                       [batch idx]
-                       (recur (conj batch entry)
-                              new-chars
-                              (inc idx)))))))
-             is-done (>= new-cursor total)
-             new-seq (inc seq-num)
-             delivered new-cursor
-             remaining (- total new-cursor)
-             send-refs? (and (some? context-refs) (not refs-delivered?))
-             taken-ids (when ranked (into #{} (keep :id) (:batch ranked)))
-             next-offers (if ranked
-                           (reduce (fn [m e]
-                                     (let [eid (:id e)]
-                                       (if (and eid (not (contains? taken-ids eid)))
-                                         (update m eid (fnil inc 0))
-                                         m)))
-                                   (or offers {})
-                                   pending)
-                           offers)
-             hint (proj/pull-hint batch)]
-         (telemetry/record!
-          {:seq-num new-seq
-           :batch batch
-           :delivered-ids (into [] (keep :id) batch)
-           :offered-ids (when ranked
-                          (into [] (comp (keep :id) (remove taken-ids)) pending))})
-         (bput! buffers buffer-key
-                (cond-> (if is-done
-                          {:entries []
-                           :cursor  0
-                           :done    true
-                           :seq-num new-seq
-                           :sent    (into (set sent) (keep :id) entries*)}
-                          {:entries entries*
-                           :cursor  new-cursor
-                           :done    false
-                           :seq-num new-seq
-                           :sent    (set sent)})
-                  (some? context-refs)
-                  (assoc :context-refs context-refs
-                         :refs-delivered? (or (boolean refs-delivered?) send-refs?))
+       (let [collected (collect-drain buf ctx budget strict?)
+             step (promote-drain buf collected budget strict?)]
+         (when (or (seq (:batch step)) (:send-refs? step))
+           (commit-drain! buffer-key buf collected step)))))))
 
-                  (some? next-offers)
-                  (assoc :offers next-offers)))
-         (cond-> {:batch batch
-                  :remaining remaining
-                  :total total
-                  :delivered delivered
-                  :seq new-seq}
-           is-done (assoc :done true)
-           send-refs? (assoc :context-refs context-refs)
-           hint (assoc :pull hint)))))))
+(m/=> drain! [:function
+              [:=> [:cat CallerId] [:maybe DrainResult]]
+              [:=> [:cat CallerId DrainCtx] [:maybe DrainResult]]])
 
 (defn has-pending?
   "Check if a caller session has undrained memory entries."
@@ -206,11 +365,15 @@
         buf (bget buffers buffer-key)]
     (and (some? buf) (not (:done buf)))))
 
+(m/=> has-pending? [:=> [:cat CallerId] :boolean])
+
 (defn clear-buffer!
   "Clear buffer for a specific caller session. For testing."
   [caller-id]
   (let [buffer-key (ctx-id/caller-id-key (ctx-id/parse-caller-id caller-id))]
     (bounded-swap! buffers dissoc buffer-key)))
+
+(m/=> clear-buffer! [:=> [:cat CallerId] :any])
 
 (defn reset-all!
   "Reset all buffers. For testing.
@@ -222,11 +385,15 @@
    "channel.memory-piggyback/reset-all! blocked"
    (bclear! buffers)))
 
+(m/=> reset-all! [:=> [:cat] :any])
+
 (defn adopt-buffer!
   "Adopt an orphaned buffer from a previous coordinator instance.
    When a coordinator restarts (new instance-id), the old buffer is orphaned.
    This function finds a matching buffer from any coordinator instance
    and re-keys it to the new caller.
+
+   Never adopts a buffer flagged :private?.
 
    Session-scoped: matches by caller prefix only, no project dimension.
 
@@ -239,6 +406,7 @@
                              (let [buf (:data entry)]
                                (and (not= aid new-key)
                                     (clojure.string/starts-with? (str aid) "coordinator:")
+                                    (not (:private? buf))
                                     (not (:done buf))))))
                    first)]
     (when-let [[donor-key donor-entry] donor]
@@ -248,6 +416,8 @@
         (log/info "memory-piggyback: adopted buffer from" donor-key "->" new-key
                   "(" (- (count (:entries donor-buf)) (:cursor donor-buf)) "entries remaining)")
         true))))
+
+(m/=> adopt-buffer! [:=> [:cat CallerId] [:maybe [:= true]]])
 
 (defn evict-orphaned-buffers!
   "Evict coordinator buffers that have no matching active caller.
@@ -268,3 +438,5 @@
       (bounded-swap! buffers #(apply dissoc % orphaned))
       (log/info "memory-piggyback: evicted" (count orphaned) "orphaned buffers:" orphaned))
     (count orphaned)))
+
+(m/=> evict-orphaned-buffers! [:=> [:cat :any] [:int {:min 0}]])

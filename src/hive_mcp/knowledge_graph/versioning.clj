@@ -33,7 +33,8 @@
    versioning-specific function for traversing the commit graph."
 
   (:refer-clojure :exclude [ancestors])
-  (:require [hive-mcp.knowledge-graph.protocol :as proto]
+  (:require [malli.core :as m]
+            [hive-mcp.knowledge-graph.protocol :as proto]
             [hive-dsl.result :as r]
             [taoensso.timbre :as log]))
 
@@ -105,6 +106,23 @@
   []
   (require-yggdrasil!))
 
+(def ^:private versioned-store-name
+  "Default store-name of the versioned KG. konserve 0.9 wants one :id per
+   logical store; hive-datahike derives the id from :store-name when no :id
+   is given, and its default (\"hive-kg\") is shared with any other
+   default-named store. The main KG slot uses \"hive-mcp-kg\"."
+  "hive-mcp-kg-versioned")
+
+(defn- versioned-store-opts
+  "Pure: the hive-datahike create-store opts for a versioned store.
+   Names the store (:store-name, default `versioned-store-name`) so its
+   konserve :id is distinct and stable; an explicit :id in opts wins."
+  [opts]
+  (cond-> {:db-path    (or (:db-path opts) "data/kg/datahike-versioned")
+           :backend    (or (:backend opts) :file)
+           :store-name (or (:store-name opts) versioned-store-name)}
+    (:id opts) (assoc :id (:id opts))))
+
 (defn create-versioned-store
   "Create a versioned Knowledge Graph store backed by Datahike.
 
@@ -113,21 +131,27 @@
        :db-path     - Path for file storage (default: data/kg/datahike-versioned)
        :backend     - :file or :mem (default: :file)
        :system-name - Name for Yggdrasil system (default: auto-generated)
+       :store-name  - Logical store name; the konserve :id is derived from it
+                      (default: \"hive-mcp-kg-versioned\", distinct from the
+                      main KG's \"hive-mcp-kg\" and hive-datahike's \"hive-kg\")
+       :id          - Explicit store id (UUID or UUID-string); wins over
+                      :store-name
 
    Returns map with:
      :store  - DatahikeStore implementing IGraphStore
      :system - Yggdrasil DatahikeSystem for versioning"
 
   [& [opts]]
-  (let [db-path (or (:db-path opts) "data/kg/datahike-versioned")
-        backend (or (:backend opts) :file)
+  (let [store-opts (versioned-store-opts opts)
+        {:keys [db-path backend store-name]} store-opts
         system-name (or (:system-name opts) (str "hive-kg-" (subs (str (random-uuid)) 0 8)))]
-    (log/info "Creating versioned KG store" {:db-path db-path :backend backend :system-name system-name})
+    (log/info "Creating versioned KG store" {:db-path db-path :backend backend
+                                             :store-name store-name :system-name system-name})
 
     ;; Create Datahike store
     (require 'hive-datahike.kg.store)
     (let [create-store-fn (resolve 'hive-datahike.kg.store/create-store)
-          store (create-store-fn {:db-path db-path :backend backend})]
+          store (create-store-fn store-opts)]
 
       (if-not store
         (do
@@ -448,3 +472,29 @@
      :branch nil
      :snapshot-id nil
      :branches nil}))
+
+(m/=> versioning-available? [:=> [:cat] :boolean])
+(m/=> create-versioned-store [:function [:=> [:cat] [:maybe [:map [:store :any] [:system :any]]]] [:=> [:cat [:maybe :map]] [:maybe [:map [:store :any] [:system :any]]]]])
+(m/=> get-versioned-system [:=> [:cat] :any])
+(m/=> set-versioned-system! [:=> [:cat :any] :any])
+(m/=> branches [:=> [:cat] [:maybe [:set :keyword]]])
+(m/=> current-branch [:=> [:cat] [:maybe :keyword]])
+(m/=> branch! [:function [:=> [:cat :keyword] :any] [:=> [:cat :keyword [:or :string :keyword]] :any]])
+(m/=> delete-branch! [:=> [:cat :keyword] :any])
+(m/=> checkout [:=> [:cat :keyword] :any])
+(m/=> snapshot-id [:=> [:cat] [:maybe :string]])
+(m/=> parent-ids [:=> [:cat] [:maybe [:set :string]]])
+(m/=> snapshot-meta [:=> [:cat :string] [:maybe :map]])
+(m/=> as-of [:=> [:cat :string] :any])
+(m/=> history [:function [:=> [:cat] [:maybe [:vector :string]]] [:=> [:cat [:maybe :map]] [:maybe [:vector :string]]]])
+(m/=> ancestors [:=> [:cat :string] [:maybe [:vector :string]]])
+(m/=> ancestor? [:=> [:cat :string :string] [:maybe :boolean]])
+(m/=> common-ancestor [:=> [:cat :string :string] [:maybe :string]])
+(m/=> commit-graph [:=> [:cat] [:maybe :map]])
+(m/=> merge! [:function [:=> [:cat [:or :string :keyword]] :any] [:=> [:cat [:or :string :keyword] :map] :any]])
+(m/=> conflicts [:=> [:cat [:or :string :keyword] [:or :string :keyword]] [:maybe [:sequential :map]]])
+(m/=> diff [:=> [:cat [:or :string :keyword] [:or :string :keyword]] :any])
+(m/=> system-id [:=> [:cat] [:maybe :string]])
+(m/=> system-type [:=> [:cat] [:maybe :keyword]])
+(m/=> capabilities [:=> [:cat] [:maybe :map]])
+(m/=> status [:=> [:cat] :map])

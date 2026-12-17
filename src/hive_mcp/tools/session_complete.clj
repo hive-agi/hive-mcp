@@ -31,12 +31,15 @@
             [hive-mcp.tools.core :refer [mcp-json mcp-error]]
             [hive-mcp.events.core :as ev]
             [hive-mcp.events.interceptors :as interceptors]
-            [hive-mcp.agent.context :as ctx]
+            [hive-mcp.context.request :as ctx]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.vectordb.facade :as facade]
             [hive-spi.swarm.guards :as guards]
             [clojure.string :as str]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [hive-mcp.embeddings.shared-gate :as embed-gate]
+            [malli.core :as m]
+            [hive-mcp.tools.result-bridge :as rb]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -105,10 +108,11 @@
 ;; =============================================================================
 
 (defn- resolve-agent-id
-  "Resolve agent-id with fallback chain: explicit > context > env > default."
+  "Resolve agent-id: the session agent id whoami answers (explicit specific id,
+   else the transport caller id for a blank id or the bare coordinator role),
+   then env, then default. Kanban 20261002152638-34671747."
   [agent_id]
-  (or agent_id
-      (ctx/current-agent-id)
+  (or (ctx/current-session-agent-id {:agent_id agent_id})
       (System/getenv "CLAUDE_SWARM_SLAVE_ID")
       "unknown-ling"))
 
@@ -191,13 +195,12 @@
   "Trigger plan_to_kanban for a plan memory entry asynchronously.
    Best-effort, fire-and-forget via future."
   [plan-id directory]
-  (future
-    (try
+  (future (embed-gate/with-lane :batch (try
       (let [plan-to-kanban (requiring-resolve 'hive-mcp.plan.tool/plan-to-kanban)
             r (plan-to-kanban plan-id :directory directory)]
         (log/info "plan_to_kanban result:" (pr-str r)))
       (catch Exception e
-        (log/error e "Async plan_to_kanban failed")))))
+        (log/error e "Async plan_to_kanban failed"))))))
 
 (defn- maybe-trigger-plan-to-kanban!
   "Check if explorer ling has plan memory, trigger plan_to_kanban if so.
@@ -363,3 +366,32 @@
 (def tools
   "REMOVED: Flat session_complete tool no longer exposed. Use consolidated `session` tool with `complete` command."
   [])
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def SessionConfig
+  "session_complete configuration; open so a caller may stash extra flags."
+  [:map [:auto-kanban-on-explore {:optional true} :any]])
+
+(def SessionCompleteParams
+  "handle-session-complete params, as the docstring lists them. commit_msg
+   is validated by the body (a missing or blank one answers an error), so it
+   is optional here: permissive in."
+  [:maybe [:map
+           [:commit_msg {:optional true} [:maybe :string]]
+           [:task_ids {:optional true} [:maybe [:sequential :string]]]
+           [:agent_id {:optional true} [:maybe :string]]
+           [:directory {:optional true} [:maybe :string]]]])
+
+(m/=> set-config! [:=> [:cat [:maybe :map]] SessionConfig])
+
+(m/=> get-config [:=> [:cat] SessionConfig])
+
+(m/=> register-handler! [:=> [:cat] [:= true]])
+
+(m/=> reset-registration! [:=> [:cat] [:maybe :boolean]])
+
+(m/=> handle-session-complete
+      [:=> [:cat SessionCompleteParams] rb/McpResponse])

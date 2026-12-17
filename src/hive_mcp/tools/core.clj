@@ -10,7 +10,6 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [hive-mcp.channel.piggyback :as piggyback]
-            [hive-mcp.spi.emacs :as ec]
             [hive-mcp.tools.diagnostics :as diag]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -70,103 +69,6 @@
   [data & {:keys [agent-id]}]
   (-> {:type "text" :text (json/write-str data)}
       (attach-instructions agent-id)))
-
-;; =============================================================================
-;; Addon Availability Checks (DRY Pattern)
-;; =============================================================================
-
-(def ^:private addon-feature-map
-  "Maps addon keywords to their Elisp feature names.
-
-   Note: :kanban uses 'hive-mcp-org-kanban (with org- prefix)
-         All others use 'hive-mcp-<addon-name>"
-  {:kanban     "hive-mcp-org-kanban"
-   :docs       "hive-mcp-docs"
-   :swarm      "hive-mcp-swarm"
-   :magit      "hive-mcp-magit"
-   :projectile "hive-mcp-projectile"})
-
-(defn addon-available?
-  "Check if an addon is loaded in Emacs.
-
-   Accepts keyword from addon-feature-map or string for custom features:
-     (addon-available? :kanban)     ; checks 'hive-mcp-org-kanban
-     (addon-available? :swarm)      ; checks 'hive-mcp-swarm
-     (addon-available? \"my-feat\") ; checks 'my-feat"
-
-  [addon-key]
-  (let [feature-name (if (keyword? addon-key)
-                       (get addon-feature-map addon-key
-                            (str "hive-mcp-" (name addon-key)))
-                       addon-key)]
-    (try
-      (let [{:keys [success result]} (ec/eval-elisp (format "(featurep '%s)" feature-name))]
-        (and success (= "t" (str/trim (or result "")))))
-      (catch Exception _ false))))
-
-(defn addon-not-loaded-error
-  "Create error response for unavailable addon.
-
-   Accepts keyword or string, generates appropriate error message."
-  [addon-key]
-  (let [addon-name (if (keyword? addon-key) (name addon-key) addon-key)]
-    (mcp-error (str addon-name " addon not available"))))
-
-(defmacro with-addon
-  "Execute body only if addon is available, else return error.
-
-   DRYs up the repeated pattern:
-     (if (kanban-addon-available?)
-       (do-kanban-thing)
-       (mcp-error \"kanban addon not available\"))
-
-   Usage:
-     (with-addon :kanban
-       (let [result (ec/eval-elisp ...)]
-         (mcp-success result)))"
-
-  [addon-key & body]
-  `(if (addon-available? ~addon-key)
-     (do ~@body)
-     (addon-not-loaded-error ~addon-key)))
-
-;; =============================================================================
-;; Elisp Execution Wrapper (DRY Pattern)
-;; =============================================================================
-
-(defmacro call-elisp-safe
-  "Execute elisp and return MCP response. Handles success/error uniformly.
-
-   Eliminates the repeated pattern:
-     (let [{:keys [success result error]} (ec/eval-elisp elisp)]
-       (if success
-         (mcp-json result)
-         (mcp-json {:error error})))
-
-   Usage:
-     ;; Simple case - returns mcp-json wrapped result
-     (call-elisp-safe \"(my-elisp)\")
-
-     ;; With custom success transform
-     (call-elisp-safe \"(my-elisp)\"
-       :on-success #(mcp-json {:transformed (:data %)}))
-
-     ;; With custom error handler
-     (call-elisp-safe \"(my-elisp)\"
-       :on-error #(mcp-error (str \"Custom: \" %)))
-
-   Options:
-     :on-success - Function (fn [result] ...) called on success. Default: mcp-json
-     :on-error   - Function (fn [error-msg] ...) called on error. Default: (mcp-json {:error msg})"
-  [elisp-expr & {:keys [on-success on-error]}]
-  `(let [{:keys [~'success ~'result ~'error]} (ec/eval-elisp ~elisp-expr)]
-     (if ~'success
-       ~(if on-success
-          `(~on-success ~'result)
-          `(mcp-json ~'result))
-       ~(if on-error
-          `(~on-error ~'error)
-          `(mcp-json {:error ~'error})))))
 
 ;; =============================================================================
 ;; Validation Wrapper (DRY Pattern)
@@ -499,6 +401,63 @@ HINT: Provide a JSON array like [\"item1\", \"item2\"]
    [:type [:= "text"]]
    [:text :string]
    [:pending_instructions {:optional true} [:vector :any]]])
+
+(def McpResponse
+  "Any single MCP text-content response a tool handler returns: success
+   (mcp-success / mcp-json) or error (mcp-error). :text is nil only when a
+   nil message reaches mcp-error; :_hm is the hivemind piggyback rows that
+   mcp-success+hm attaches."
+  [:map
+   [:type [:= "text"]]
+   [:text [:maybe :string]]
+   [:isError {:optional true} :boolean]
+   [:pending_instructions {:optional true} [:vector :any]]
+   [:_hm {:optional true} [:sequential :any]]])
+
+(def ToolHandler
+  "A tool handler: `(fn [params] mcp-response)`. Callable, so `ifn?`, never
+   `fn?`; the generator yields handlers answering a fixed MCP response."
+  [:fn {:gen/elements [(fn [_params] {:type "text" :text "ok"})
+                       (fn [_params] {:type "text" :text "no" :isError true})]}
+   ifn?])
+
+(def ParamName
+  "A parameter name as the coercers print it with `name`."
+  [:or :keyword :string :symbol])
+
+(def CoercedInt
+  "coerce-int's Elm-style result: {:ok int} or {:error helpful-message}."
+  [:or [:map [:ok :int]] [:map [:error :string]]])
+
+(def CoercedVec
+  "coerce-vec's Elm-style result: {:ok seq} or {:error helpful-message}.
+   :ok is a vector except when a caller's non-vector default passes through."
+  [:or [:map [:ok [:sequential :any]]] [:map [:error :string]]])
+
+(m/=> mcp-success [:=> [:cat :any [:? [:cat [:= :agent-id] [:maybe :string]]]] McpJsonResponse])
+
+(m/=> coerce-int [:function
+                  [:=> [:cat :any ParamName] CoercedInt]
+                  [:=> [:cat :any ParamName [:maybe :int]] CoercedInt]])
+
+(m/=> coerce-int! [:function
+                   [:=> [:cat :any ParamName] :int]
+                   [:=> [:cat :any ParamName [:maybe :int]] :int]])
+
+(m/=> emacs-timeout-ms [:=> [:cat [:maybe :map]] [:maybe :int]])
+
+(m/=> coerce-vec [:function
+                  [:=> [:cat :any ParamName] CoercedVec]
+                  [:=> [:cat :any ParamName [:maybe [:sequential :any]]] CoercedVec]])
+
+(m/=> coerce-vec! [:function
+                   [:=> [:cat :any ParamName] [:sequential :any]]
+                   [:=> [:cat :any ParamName [:maybe [:sequential :any]]] [:sequential :any]]])
+
+(m/=> get-hivemind-piggyback
+      [:=> [:cat :any [:* :any]] [:maybe [:sequential :any]]])
+
+(m/=> mcp-success+hm [:=> [:cat :any [:* :any]] McpResponse])
 
 (m/=> mcp-error [:=> [:cat [:maybe :string]] McpErrorResponse])
 

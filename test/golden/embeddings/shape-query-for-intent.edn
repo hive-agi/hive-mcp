@@ -1,0 +1,10 @@
+{:convention
+ "Instruct: Given a description of a coding task, retrieve the team's conventions, axioms, and principles that constrain how it must be done.\nQuery: add a namespace",
+ :decision
+ "Instruct: Given a design question, retrieve prior architectural decisions and their rationale.\nQuery: why konserve",
+ :default-intent
+ "Instruct: Given a software engineer's question about a system they maintain, retrieve engineering memories - incidents, decisions, conventions, principles, postmortems - that answer it.\nQuery: SIGSEGV crash JDK 25 bug use Java 21",
+ :incident
+ "Instruct: Given an error message, stack trace, or symptom, retrieve prior incident reports and diagnostic recipes describing the same failure and its fix.\nQuery: NPE in search",
+ :string-intent
+ "Instruct: Given a software engineer's question about a system they maintain, retrieve engineering memories - incidents, decisions, conventions, principles, postmortems - that answer it.\nQuery: x"}

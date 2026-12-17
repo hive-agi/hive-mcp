@@ -29,21 +29,25 @@
    shape change on success — only a structured err body on failure."
   (:require [hive-mcp.protocols.memory :as mem-proto]
             [hive-mcp.knowledge-graph.edges :as kg-edges]
-            [hive-mcp.knowledge-graph.scope :as kg-scope]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.memory.domain :as domain]
-            [hive-mcp.tools.core :refer [coerce-int!]]
+            [hive-mcp.tools.core :as tcore :refer [coerce-int!]]
             [hive-mcp.tools.result-bridge :as rb]
             [hive-mcp.dns.result :as result :refer [rescue]]
             [hive-mcp.concurrency.pool :as pool]
             [hive-weave.pool :as wpool]
             [hive-weave.safe :as safe]
             [hive-weave.parallel :as parallel]
-            [hive-mcp.agent.context :as ctx]
+            [hive-mcp.context.request :as ctx]
             [clojure.string :as str]
             [taoensso.timbre :as log]
             [hive-mcp.vectordb.resilience :refer [with-resilience]]
-            [hive-mcp.memory.ingest-search :as ingest-search]))
+            [hive-mcp.memory.ingest-search :as ingest-search]
+            [hive-mcp.memory.shadow-retrieval :as shadow]
+            [malli.core :as m]
+            [hive-mcp.tools.memory.schema :as ms]
+            [hive-mcp.tools.memory.read-outcome :as read-outcome]
+            [hive-mcp.protocols.memory-read :as mread]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -76,6 +80,8 @@
   "Milliseconds allowed for STAGE, per the current `*timeout-budgets*`."
   [stage]
   (get *timeout-budgets* stage))
+
+(m/=> budget [:=> [:cat :keyword] [:maybe :int]])
 
 ;; =============================================================================
 ;; Helpers
@@ -147,6 +153,37 @@
                 :content    content
                 :project-id (:project-id entry)}}))
 
+(defn- entry-tag-set
+  "The tags of a normalized search entry as a set of strings. The
+   normalized shape carries them comma-joined under [:metadata :tags]; a
+   sequential value is accepted too, so an ingest hit that kept its vector
+   is read the same way."
+  [entry]
+  (let [t (get-in entry [:metadata :tags])]
+    (cond
+      (string? t)     (into #{} (remove str/blank?) (str/split t #","))
+      (sequential? t) (into #{} (map str) t)
+      :else           #{})))
+
+(defn filter-required-tags
+  "Keep the normalized search ENTRIES that carry EVERY tag in TAGS (AND
+   semantics, the same as `memory query`). A nil or empty TAGS keeps every
+   entry. Takes one map, {:entries [...] :tags [...]}.
+
+   The vector stores rank by similarity only; the `tags` param of a search
+   used to be accepted and then dropped, so a tag-scoped search answered
+   untagged hits (kanban 20260713154842-68993ce0)."
+  [{:keys [entries tags]}]
+  (let [required (into #{} (comp (map str) (remove str/blank?)) tags)]
+    (if (empty? required)
+      (vec entries)
+      (filterv #(every? (entry-tag-set %) required) entries))))
+
+(def ^:private tag-overfetch
+  "How many times the requested limit to fetch from the store when a tag
+   filter is applied after ranking, so the filter has hits to keep."
+  10)
+
 (defn- record-co-access!
   "Fire-and-forget co-access recording for search results."
   [formatted project-id created-by]
@@ -206,9 +243,21 @@
 ;; Stages — each wrapped with its own safe-future-call + timeout
 ;; =============================================================================
 
+(defn- store-answer
+  "The store's answer to a search, with a failure the memory port degraded
+   into a marked vector (`hive-mcp.protocols.memory-read/read-answer`)
+   recovered as the failure itself, so `read-outcome/classify` sees a failed
+   or incomplete read, never a complete empty one. Pure."
+  [answer]
+  (or (when (sequential? answer) (mread/incomplete answer))
+      answer))
+
 (defn- run-store-query
   "Vectordb stage A: the primary store search + one fallback retry
    without exclude-tags (for false-negative recovery).
+
+   A store read that failed or came back incomplete is answered as the
+   failure (see `store-answer`) and is NOT retried as an empty result.
 
    Wrapped in `safe-future-call` with the :vectordb budget. A dropped
    HTTP transport kicks the Milvus heal loop via with-resilience."
@@ -216,21 +265,23 @@
   (safe/safe-future-call
    {:timeout-ms (budget :vectordb) :name "memory-search/store"}
    (fn []
-     (let [first-pass (with-resilience
-                        (mem-proto/search-similar
-                         (mem-proto/get-store) query
-                         {:limit        (* limit-val 2)
-                          :type         type
-                          :project-ids  visible-project-ids
-                          :exclude-tags effective-excludes}))]
-       (if (and (empty? first-pass) (seq effective-excludes))
+     (let [first-pass (store-answer
+                       (with-resilience
+                         (mem-proto/search-similar
+                          (mem-proto/get-store) query
+                          {:limit        (* limit-val 2)
+                           :type         type
+                           :project-ids  visible-project-ids
+                           :exclude-tags effective-excludes})))]
+       (if (and (sequential? first-pass) (empty? first-pass) (seq effective-excludes))
          (do (log/warn "search fallback: retrying without exclude-tags for query:" query)
-             (with-resilience
-               (mem-proto/search-similar
-                (mem-proto/get-store) query
-                {:limit       (* limit-val 2)
-                 :type        type
-                 :project-ids visible-project-ids})))
+             (store-answer
+              (with-resilience
+                (mem-proto/search-similar
+                 (mem-proto/get-store) query
+                 {:limit       (* limit-val 2)
+                  :type        type
+                  :project-ids visible-project-ids}))))
          first-pass)))))
 
 (defn- run-ingest-query
@@ -252,14 +303,28 @@
 (defn- run-post-filter
   "Post-filter / aggregation stage: normalize, merge, rerank, format.
    Pure CPU but bounded by the :post-filter budget so a pathological
-   reducer (e.g. million-row dedupe) cannot wedge the handler."
-  [store-results ingest-results limit-val]
+   reducer (e.g. million-row dedupe) cannot wedge the handler.
+
+   REQUIRED-TAGS (may be empty) drops every hit, store or ingest, that does
+   not carry all of them, before the merge cuts to LIMIT-VAL.
+   Hits without IDs are dropped before merging and counted separately."
+  [store-results ingest-results limit-val required-tags]
   (safe/safe-future-call
    {:timeout-ms (budget :post-filter) :name "memory-search/post"}
    (fn []
-     (let [normalized-store (mapv store-entry->normalized (or store-results []))
-           merged (ingest-search/merge-and-rerank normalized-store (or ingest-results []) limit-val)]
-       (mapv format-search-result merged)))))
+     (let [store-hits (mapv store-entry->normalized (or store-results []))
+           ingest-hits (vec (or ingest-results []))
+           dropped-null-hits (+ (count (remove (comp some? :id) store-hits))
+                                (count (remove (comp some? :id) ingest-hits)))
+           normalized-store (filter-required-tags
+                             {:entries (filterv (comp some? :id) store-hits)
+                              :tags    required-tags})
+           ingest-kept (filter-required-tags
+                         {:entries (filterv (comp some? :id) ingest-hits)
+                          :tags required-tags})
+           merged (ingest-search/merge-and-rerank normalized-store ingest-kept limit-val)]
+       {:results (mapv format-search-result merged)
+        :dropped-null-hits dropped-null-hits}))))
 
 (def ^:private default-exclude-tags
   "Tags excluded from semantic search by default.
@@ -269,6 +334,55 @@
    document-level entries an ingest also writes are tagged ingestion-document
    and stay visible — they are few and high-signal."
   ["carto" "ingestion-chunk"])
+
+(defn resolve-exclude-tags
+  "Pure: the exclusion set a search runs with. Takes one map,
+   {:exclude-tags <caller value or nil> :default-excludes [...] :required-tags [...]}.
+
+   A caller-supplied EXCLUDE-TAGS (even empty) is used as given. Without one the
+   DEFAULT-EXCLUDES apply, minus any tag the caller REQUIRES: a search with
+   tags=[\"ingestion-chunk\"] asked for those hits by name, and the default
+   exclusion would otherwise make that search contradict itself and answer
+   nothing (kanban 20260519145016-4561f6bc)."
+  [{:keys [exclude-tags default-excludes required-tags]}]
+  (if (some? exclude-tags)
+    (vec exclude-tags)
+    (let [required (set required-tags)]
+      (vec (remove required default-excludes)))))
+
+(def empty-not-absence-warning
+  "Warning carried by a search that returned nothing while it dropped hits."
+  (str "count 0 is NOT evidence of absence: the store returned hits that were "
+       "dropped for missing an ID (stale or degraded index). Retry, or look the "
+       "entry up by id or tag (memory query) before concluding nothing exists."))
+
+(defn search-payload
+  "Pure: the ok payload of a semantic search.
+
+   A default-on exclusion filter must be loud: every payload echoes the
+   :excluded-tags the store query ran with, and :excludes-source says
+   whether they are the built-in default (:default), the caller's own set
+   (:caller) or nothing (:none). A caller can then tell an empty corpus
+   from a filtered one, and knows to pass exclude_tags=[] to see the rest
+   (kanban 20260728020157-1407f421).
+   :dropped-null-hits counts store and ingest hits missing an ID before ranking.
+   An empty result with dropped hits carries :warning
+   (`empty-not-absence-warning`)."
+  [{:keys [results query scope exclude-tags default-excludes dropped-null-hits]}]
+  (let [excluded (vec exclude-tags)
+        dropped  (or dropped-null-hits 0)]
+    (cond-> {:results         results
+             :count           (count results)
+             :dropped-null-hits dropped
+             :query           query
+             :scope           scope
+             :excluded-tags   excluded
+             :excludes-source (cond
+                                (empty? excluded)                    :none
+                                (= (set excluded) (set default-excludes)) :default
+                                :else                                :caller)}
+      (and (empty? results) (pos? dropped))
+      (assoc :warning empty-not-absence-warning))))
 
 ;; =============================================================================
 ;; Composite search-store* (fork-join across store + ingest)
@@ -285,32 +399,41 @@
       :partial <partial results if any>
       :cause <ex-message>}
 
+   A store that ANSWERS but not with entries (an error Result such as
+   hive-milvus' `:milvus/read-incomplete`, or a Failure map) is an outage,
+   not absence: it is the same :vectordb err, never an ok with count 0
+   (kanban 20260915232000-267ac9be).
+
    Budget rationale:
    - store and ingest run in parallel under the collective :total budget.
    - each vectordb side has its own 15s cap, so one hung backend cannot
      eat the whole budget (the other side still races to complete).
-   - post-filter gets 5s — bounded CPU, independent of network health."
-  [query limit-val type project-id in-project? include_descendants exclude-tags]
-  (let [visible-project-ids (when in-project?
-                              (let [visible (kg-scope/visible-scopes project-id)
-                                    descendants (when include_descendants
-                                                  (kg-scope/descendant-scopes project-id))]
-                                (vec (distinct (concat visible descendants)))))
-        effective-excludes (vec exclude-tags)
+   - post-filter gets 5s — bounded CPU, independent of network health.
+
+   VISIBLE-PROJECT-IDS is the project filter pushed to the store (nil = none);
+   `domain/scope->search-project-ids` computes it from the caller's scope.
+
+   REQUIRED-TAGS: when non-empty, both sides over-fetch by `tag-overfetch`
+   and the post stage keeps only hits carrying every tag."
+  [query limit-val type project-id visible-project-ids exclude-tags required-tags]
+  (let [effective-excludes (vec exclude-tags)
+        fetch-limit (if (seq required-tags) (* limit-val tag-overfetch) limit-val)
         fj (parallel/fork-join
             {:budget-ms (budget :total)}
             [:store
              #(unwrap-safe-future :vectordb
-                                  (run-store-query query limit-val type
+                                  (run-store-query query fetch-limit type
                                                    visible-project-ids
                                                    effective-excludes))
              {:stage :vectordb :err "fork-join store timeout"}]
             [:ingest
              #(unwrap-safe-future :vectordb
-                                  (run-ingest-query query limit-val))
+                                  (run-ingest-query query fetch-limit))
              {:stage :vectordb :value []}])
         store-side  (:store fj)
-        ingest-side (:ingest fj)]
+        ingest-side (:ingest fj)
+        store-read  (when-not (contains? store-side :err)
+                      (read-outcome/classify (:value store-side)))]
     (cond
       ;; Store side failed or timed out — surface structured err.
       (contains? store-side :err)
@@ -320,18 +443,39 @@
                            {:stage stage :cause msg :query query}))
         (stage-err stage msg nil))
 
+      ;; Store answered with a failed or incomplete read, not with entries.
+      (not= :complete (:status store-read))
+      (let [{:keys [cause failed rows]} store-read
+            msg (str "store read " (name (:status store-read)) " (" cause
+                     "); an empty result would not be evidence of absence")]
+        (log/warn (ex-info "memory search: store read failed"
+                           {:stage :vectordb :cause cause :query query}))
+        (stage-err :vectordb msg
+                   {:failed-collections (mapv #(or (:collection %) (str %)) failed)
+                    :partial-count      (count rows)}))
+
       :else
       (let [store-results  (:value store-side)
             ingest-results (:value ingest-side [])
-            post (run-post-filter store-results ingest-results limit-val)]
+            post (run-post-filter store-results ingest-results limit-val required-tags)]
         (cond
           (result/ok? post)
-          (let [formatted (:ok post)]
-            (record-co-access! formatted project-id "system:semantic-search")
-            (result/ok {:results formatted
-                        :count   (count formatted)
-                        :query   query
-                        :scope   project-id}))
+          (let [{:keys [results dropped-null-hits]} (:ok post)]
+            (record-co-access! results project-id "system:semantic-search")
+            ;; Shadow seam: raw pre-merge candidates go to an optional
+            ;; :memory/retrieval retriever, asynchronously and for comparison
+            ;; only. Its answer is never read here; off when unregistered.
+            (shadow/dispatch-shadow! {:query             query
+                                      :limit             limit-val
+                                      :store-candidates  store-results
+                                      :ingest-candidates ingest-results
+                                      :primary-ids       (mapv :id results)})
+            (result/ok (search-payload {:results          results
+                                        :dropped-null-hits dropped-null-hits
+                                        :query            query
+                                        :scope            project-id
+                                        :exclude-tags     effective-excludes
+                                        :default-excludes default-exclude-tags})))
 
           :else
           (let [msg (or (:message post) (:name post) "post-filter failed")]
@@ -349,18 +493,29 @@
   "Pure search logic returning Result. Validates inputs and dispatches to the
    default IMemoryStore via search-store*.
    exclude_tags defaults to `default-exclude-tags` — pass a tag vector to
-   replace that default with your own exclusion set.
+   replace that default with your own exclusion set. A tag named in `tags` is
+   dropped from the default (see `resolve-exclude-tags`).
+   tags, when given, is a required set: only hits carrying every tag are
+   returned (AND, as in `memory query`).
+   scope: an EXPLICIT project scope (anything but nil/\"all\"/\"global\") is a
+   strict filter — only that project (+ its descendants) is returned, not its
+   ancestors or global. nil auto-derives from directory and keeps the
+   hierarchy; \"all\" lifts the filter.
    include_descendants defaults to true — pass false to restrict to current project."
-  [{:keys [query limit type directory include_descendants scope exclude_tags]}]
+  [{:keys [query limit type directory include_descendants scope exclude_tags tags]}]
   (let [directory (or directory (ctx/current-directory))
         include-descendants? (if (some? include_descendants)
                                (boolean include_descendants)
                                true)
         limit-val (coerce-int! limit :limit 10)
+        required-tags (cond
+                        (string? tags)     [tags]
+                        (sequential? tags) (vec tags)
+                        :else              [])
         store-ready? (and (mem-proto/store-set?)
                           (mem-proto/supports-semantic-search? (mem-proto/get-store)))]
     (log/info "mcp-memory-search-semantic:" query "type:" type "directory:" directory
-              "scope:" scope "exclude_tags:" exclude_tags
+              "scope:" scope "exclude_tags:" exclude_tags "tags:" required-tags
               "include_descendants:" include-descendants?)
     (if-not store-ready?
       (result/err :memory/store-not-configured
@@ -368,11 +523,15 @@
                                  "Configure a memory store with an embedding provider.")})
       (let [project-id (scope/get-current-project-id directory)
             sf (domain/parse-scope scope project-id)
-            [effective-pid in-project?] (domain/scope->effective sf)]
-        (search-store* query limit-val type effective-pid in-project?
-                       include-descendants? (if (some? exclude_tags)
-                                              exclude_tags
-                                              default-exclude-tags))))))
+            [effective-pid _in-project?] (domain/scope->effective sf)
+            visible-project-ids (domain/scope->search-project-ids
+                                 sf {:include-descendants? include-descendants?
+                                     :strict?              true})]
+        (search-store* query limit-val type effective-pid visible-project-ids
+                       (resolve-exclude-tags {:exclude-tags     exclude_tags
+                                              :default-excludes default-exclude-tags
+                                              :required-tags    required-tags})
+                       required-tags)))))
 
 (defn handle-search-semantic
   "Search project memory using semantic similarity (vector search).
@@ -409,3 +568,30 @@
 
       :else
       (rb/result->mcp raw))))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(m/=> filter-required-tags
+      [:=> [:cat [:map [:entries {:optional true} [:maybe [:sequential ms/SearchHit]]]
+                  [:tags {:optional true} [:maybe [:sequential ms/Tag]]]]]
+       [:vector ms/SearchHit]])
+
+(m/=> resolve-exclude-tags
+      [:=> [:cat [:map [:exclude-tags {:optional true} [:maybe [:sequential ms/Tag]]]
+                  [:default-excludes {:optional true} [:maybe [:sequential ms/Tag]]]
+                  [:required-tags {:optional true} [:maybe [:sequential ms/Tag]]]]]
+       [:vector :string]])
+
+(m/=> search-payload
+      [:=> [:cat [:map [:results {:optional true} [:maybe [:sequential {:gen/max 3} any?]]]
+
+                  [:query {:optional true} [:maybe :string]]
+                  [:scope {:optional true} [:maybe :string]]
+                  [:exclude-tags {:optional true} [:maybe [:sequential ms/Tag]]]
+                  [:default-excludes {:optional true} [:maybe [:sequential ms/Tag]]]
+                  [:dropped-null-hits {:optional true} [:maybe nat-int?]]]]
+       ms/SearchPayload])
+
+(m/=> handle-search-semantic [:=> [:cat ms/McpParams] tcore/McpResponse])

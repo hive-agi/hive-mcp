@@ -16,7 +16,11 @@
      ;; Register custom factory
      (register-factory! :my-provider my-factory-fn)"
   (:require [hive-mcp.embeddings.config :as config]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [hive-mcp.embeddings.shared-gate :as shared]
+            [hive-mcp.protocols.registry :as reg]
+            [malli.core :as m]
+            [hive-mcp.embeddings.protocol :as proto]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -24,7 +28,7 @@
 
 ;; Map of provider-type -> factory function.
 ;; Factory fn takes EmbeddingConfig, returns EmbeddingProvider.
-(defonce ^:private provider-factories (atom {}))
+(defonce ^:private provider-factories (reg/multi-slot {}))
 
 ;; Cache of instantiated providers.
 ;; Key: [provider-type model options-hash]
@@ -83,6 +87,16 @@
     (factory {:api-key (get-in config [:options :api-key])
               :model (:model config)})))
 
+(def Factory
+  "A provider factory: EmbeddingConfig -> EmbeddingProvider."
+  [:=> [:cat config/ConfigShape] proto/Provider])
+
+(def CacheStats
+  "What `cache-stats` reports."
+  [:map
+   [:cached-count [:int {:min 0}]]
+   [:factories [:vector :keyword]]])
+
 
 (defn register-factory!
   "Register a factory function for a provider type.
@@ -92,13 +106,21 @@
    This enables extending the system with new providers without
    modifying existing code (OCP)."
   [provider-type factory-fn]
-  (swap! provider-factories assoc provider-type factory-fn)
+  (reg/reg-put! provider-factories provider-type factory-fn)
   (log/debug "Registered embedding provider factory:" provider-type))
+
+;; Ends in log/debug, which returns nil. Provider types are keywords at every
+;; call site; any registry key is admitted.
+(m/=> register-factory! [:=> [:cat :keyword Factory] :nil])
 
 (defn unregister-factory!
   "Remove a registered factory. For testing."
   [provider-type]
-  (swap! provider-factories dissoc provider-type))
+  (reg/reg-remove! provider-factories provider-type)
+  (reg/reg-snapshot provider-factories))
+
+;; Answers the remaining factory map.
+(m/=> unregister-factory! [:=> [:cat :keyword] [:map-of :keyword ifn?]])
 
 (defn init!
   "Initialize registry with built-in provider factories.
@@ -109,8 +131,10 @@
   (register-factory! :openrouter create-openrouter-provider)
   (register-factory! :venice create-venice-provider)
   (log/info "Embedding provider registry initialized with factories:"
-            (keys @provider-factories))
+            (keys (reg/reg-snapshot provider-factories)))
   true)
+
+(m/=> init! [:=> [:cat] [:= true]])
 
 (defn register-venice!
   "Idempotent registration of the Venice factory. Used by the addon manifest
@@ -120,11 +144,20 @@
   (register-factory! :venice create-venice-provider)
   true)
 
+(m/=> register-venice! [:=> [:cat] [:= true]])
+
 (defn get-provider
   "Get or create an embedding provider for the given config.
 
    Uses lazy instantiation - provider is only created on first access.
    Subsequent calls with equivalent config return cached instance.
+
+   The provider is decorated at this registry boundary with the one
+   process-wide admission gate (embeddings.shared-gate), so text and batch
+   calls cross the same gate whichever consumer resolved it.
+
+   The cache-hit line logs at TRACE: it fires on every embed, so at DEBUG it
+   floods a bulk ingest with one identical line per chunk.
 
    Returns EmbeddingProvider or throws if factory not found."
   [config]
@@ -133,19 +166,22 @@
   (let [cache-key (config->cache-key config)]
     (if-let [cached (@provider-cache cache-key)]
       (do
-        (log/debug "Using cached provider for" (config/describe config))
+        (log/trace "Using cached provider for" (config/describe config))
         cached)
       ;; Create new provider
       (let [provider-type (:provider-type config)
-            factory (get @provider-factories provider-type)]
+            factory (reg/reg-get provider-factories provider-type)]
         (when-not factory
           (throw (ex-info (str "No factory registered for provider type: " provider-type)
                           {:provider-type provider-type
-                           :registered (keys @provider-factories)})))
+                           :registered (keys (reg/reg-snapshot provider-factories))})))
         (log/info "Creating embedding provider:" (config/describe config))
-        (let [provider (factory config)]
+        (let [provider (shared/gated-provider (factory config))]
           (swap! provider-cache assoc cache-key provider)
           provider)))))
+
+;; An invalid config is admitted at the boundary; the body throws on it.
+(m/=> get-provider [:=> [:cat :any] proto/Provider])
 
 (defn clear-cache!
   "Clear all cached providers. For testing or after config changes."
@@ -153,11 +189,15 @@
   (reset! provider-cache {})
   (log/debug "Provider cache cleared"))
 
+(m/=> clear-cache! [:=> [:cat] :nil])
+
 (defn cache-stats
   "Get statistics about the provider cache."
   []
   {:cached-count (count @provider-cache)
-   :factories (vec (keys @provider-factories))})
+   :factories (vec (keys (reg/reg-snapshot provider-factories)))})
+
+(m/=> cache-stats [:=> [:cat] CacheStats])
 
 
 (defn provider-available?
@@ -171,7 +211,12 @@
       (log/debug "Provider unavailable:" (config/describe config) (.getMessage e))
       false)))
 
+(m/=> provider-available? [:=> [:cat :any] :boolean])
+
 (defn list-factories
   "List all registered provider factories."
   []
-  (keys @provider-factories))
+  (keys (reg/reg-snapshot provider-factories)))
+
+;; `keys` answers nil, not (), for an empty registry.
+(m/=> list-factories [:=> [:cat] [:maybe [:sequential :keyword]]])

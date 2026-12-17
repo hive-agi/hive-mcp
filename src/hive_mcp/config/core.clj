@@ -9,7 +9,8 @@
             [hive-mcp.config.schema :as schema]
             [hive-dsl.result :as result]
             [taoensso.timbre :as log]
-            [hive-mcp.config.source :as src]))
+            [hive-mcp.config.source :as src]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -54,21 +55,60 @@
 ;; Loading (Orchestrator)
 ;; =============================================================================
 
+(defn boot-write-plan
+  "What a boot load may write to the config file at `path`, given whether the
+   file exists and what reading it returned.
+
+     :generate   - no file: write the defaults (or a migrated legacy config)
+     :merge-back - the file read as a map: write it back deep-merged over the
+                   defaults, so new default keys appear in the file
+     :refuse     - the file exists but did not read as a map (a parse error,
+                   an empty or half-written file): write NOTHING
+
+   A file that exists is the operator's config. Defaults never replace it."
+  [exists? read-result]
+  (cond
+    (not exists?)                                            :generate
+    (and (result/ok? read-result) (map? (:ok read-result)))  :merge-back
+    :else                                                    :refuse))
+
+(m/=> boot-write-plan [:=> [:cat :boolean :any] [:enum :generate :merge-back :refuse]])
+
+(defn- read-existing-config
+  "Read the config at `path`. When the file exists but does not read as a map,
+   retry a few times: a writer replacing the file can leave it briefly empty or
+   half written, and that moment must not count as \"no config\"."
+  [path]
+  (loop [attempt 1]
+    (let [r (config-io/read-config-file path)]
+      (if (or (and (result/ok? r) (map? (:ok r)))
+              (not (.exists (java.io.File. ^String path)))
+              (>= attempt 3))
+        r
+        (do (Thread/sleep 150)
+            (recur (inc attempt)))))))
+
 (defn load-global-config!
   "Load global config from disk, deep-merge with default-config, cache in atom.
-   Orchestrates: io/read → merge/deep-merge → atom reset → io/write."
+   Orchestrates: io/read → merge/deep-merge → atom reset → io/write.
+   An existing file that cannot be read is never overwritten (see
+   `boot-write-plan`)."
   ([]
    (load-global-config! config-io/config-path))
   ([path]
-   (let [;; Read config file, returning nil on error or missing
-         read-result (config-io/read-config-file path)
-         user-config (if (result/ok? read-result)
+   (let [exists?     (.exists (java.io.File. ^String path))
+         read-result (read-existing-config path)
+         user-config (if (and (result/ok? read-result) (map? (:ok read-result)))
                        (:ok read-result)
-                       (do (log/warn "Failed reading config:" read-result)
-                           nil))
-         ;; Try legacy path fallback
+                       (when exists?
+                         (log/error "config.edn exists but did not read as a map;"
+                                    "running on built-in defaults IN MEMORY ONLY and leaving the file untouched."
+                                    "Fix the file and reload (project config reload)."
+                                    {:path path :read read-result})
+                         nil))
+         ;; Try legacy path fallback, only when there is no config file at all
          user-config (or user-config
-                         (when (= path config-io/config-path)
+                         (when (and (not exists?) (= path config-io/config-path))
                            (let [legacy-result (config-io/read-config-file config-io/legacy-config-path)]
                              (when (and (result/ok? legacy-result) (:ok legacy-result))
                                (log/info "Migrating config: found legacy" config-io/legacy-config-path
@@ -94,16 +134,17 @@
          {:keys [secrets sources]} (secrets/resolve-all-secrets (:secrets merged))
          merged (assoc merged :secrets secrets)]
      (reset! global-config merged)
-     ;; Persist merged config to disk (creates if missing, updates if incomplete)
-     ;; NOTE: we persist the pre-secret-resolution config so pass: refs and nils
-     ;; stay in the file — runtime secrets live only in the atom.
+     ;; Persist the pre-secret-resolution config so pass: refs and nils stay in
+     ;; the file; runtime secrets live only in the atom.
      (when (= path config-io/config-path)
-       (let [disk-config (if user-config
-                           (merge/deep-merge merge/default-config user-config)
-                           merge/default-config)]
-         (config-io/write-config! disk-config path))
-       (when-not user-config
-         (log/info "Auto-generated config.edn with defaults at" path)))
+       (case (boot-write-plan exists? read-result)
+         :generate   (do (config-io/write-config! (if user-config
+                                                    (merge/deep-merge merge/default-config user-config)
+                                                    merge/default-config)
+                                                  path)
+                         (log/info "Auto-generated config.edn at" path))
+         :merge-back (config-io/write-config! (merge/deep-merge merge/default-config user-config) path)
+         :refuse     nil))
      (log/info "Global config loaded from" path
                (if user-config "(user config found, deep-merged with defaults)" "(using defaults)"))
      (secrets/log-secret-sources! sources)
@@ -244,20 +285,31 @@
 (defn set-config-value!
   "Update a value at a dotted key path and persist to disk.
 
+   The write is read-modify-write against the FILE, not the boot-time atom:
+   keys edited on disk while the server runs survive. An unreadable file is
+   left untouched (the in-memory value is still updated).
+
    Under a bound `*config-source*` the write stays in memory: a test declares
    config, it does not rewrite the developer's ~/.config/hive-mcp."
   ([key-str value] (set-config-value! key-str value config-io/config-path))
   ([key-str value path]
-   (let [kp (merge/parse-key-path key-str)]
-     (when (empty? kp)
+   (let [kp0 (merge/parse-key-path key-str)]
+     (when (empty? kp0)
        (throw (ex-info "Invalid config key path" {:key key-str})))
      (if *config-source*
-       (swap! (active-config-atom) assoc-in kp value)
+       (let [a (active-config-atom)
+             kp (merge/resolve-key-path @a kp0)]
+         (swap! a assoc-in kp value))
        (do
          (when-not @global-config
            (load-global-config! path))
-         (let [updated (swap! global-config assoc-in kp value)]
-           (config-io/write-config! updated path)
+         (let [kp (merge/resolve-key-path @global-config kp0)
+               updated (swap! global-config assoc-in kp value)
+               on-disk (config-io/read-config-file path)]
+           (if (result/ok? on-disk)
+             (let [disk (or (:ok on-disk) {})]
+               (config-io/write-config! (assoc-in disk (merge/resolve-key-path disk kp0) value) path))
+             (log/warn "Config file unreadable, not persisting" key-str on-disk))
            (log/info "Config updated:" key-str "=" value)
            updated))))))
 
@@ -291,3 +343,43 @@
   "Reset the cached config to nil. Useful for testing."
   []
   (reset! global-config nil))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+;; Config values are user data: accessors that return an arbitrary leaf
+;; (get-in-config, get-config-value, get-service-value, get-secret,
+;; get-parent-for-path) promise no shape beyond what the config file holds.
+;; Validation at load is warn-only, so container outputs are only as tight as
+;; the shapes the default config guarantees.
+
+(def ^:private ProjectId
+  "A project id as callers pass it: a string, a keyword, or nil when unknown."
+  [:maybe [:or :string :keyword]])
+
+(m/=> load-global-config! [:function
+                           [:=> [:cat] :map]
+                           [:=> [:cat :string] :map]])
+(m/=> get-global-config [:=> [:cat] :map])
+(m/=> get-project-roots [:=> [:cat] [:maybe [:sequential :string]]])
+(m/=> get-defaults [:=> [:cat] [:maybe :map]])
+(m/=> get-project-overrides [:=> [:cat ProjectId] [:maybe :map]])
+(m/=> get-project-config [:=> [:cat ProjectId] [:maybe :map]])
+(m/=> get-parent-rules [:=> [:cat] [:maybe [:sequential :map]]])
+(m/=> get-parent-for-path [:=> [:cat [:maybe :string]] :any])
+(m/=> get-memory-config [:=> [:cat] [:maybe :map]])
+(m/=> get-memory-route [:=> [:cat :any] [:maybe schema/RouteTarget]])
+(m/=> get-memory-store [:=> [:cat :any] [:maybe :map]])
+(m/=> get-kanban-store-mode [:=> [:cat] schema/KanbanStoreMode])
+(m/=> get-in-config [:=> [:cat [:sequential :any]] :any])
+(m/=> get-service-config [:=> [:cat :keyword] [:maybe :map]])
+(m/=> get-service-mode [:=> [:cat :keyword] [:or :keyword :string]])
+(m/=> get-service-value [:=> [:cat :keyword :keyword [:* :any]] :any])
+(m/=> get-secret [:=> [:cat :keyword] :any])
+(m/=> parse-key-path [:=> [:cat [:maybe :string]] [:maybe [:vector :keyword]]])
+(m/=> get-config-value [:=> [:cat [:maybe :string]] :any])
+(m/=> set-config-value! [:function
+                         [:=> [:cat :string :any] :map]
+                         [:=> [:cat :string :any :string] :map]])
+(m/=> update-in-config! [:=> [:cat [:sequential :any] ifn? [:* :any]] :map])
+(m/=> reset-config! [:=> [:cat] :nil])

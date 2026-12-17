@@ -14,7 +14,12 @@
             [taoensso.timbre :as log]
             [hive-mcp.channel.audience :as audience]
             [clojure.string :as str]
-            [hive-dsl.context.identity :as ctx-id]))
+            [hive-dsl.context.identity :as ctx-id]
+            [hive-mcp.channel.row-transforms :as row-transforms]
+            [hive-mcp.channel.piggyback.sources :as sources]
+            [hive-mcp.channel.lineage :as lineage]
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -47,6 +52,18 @@
   []
   (or (istore/get-store) default-local-store))
 
+(def Row
+  "One rendered hivemind row: author, event type, message, plus optional keys."
+  [:map [:a :any] [:e :any] [:m :any]])
+
+(def Rows
+  "Rendered rows, oldest first."
+  [:vector Row])
+
+(def CursorKey
+  "[reader-id project-id] cursor coordinate."
+  [:tuple :any :string])
+
 (defn clear-instruction-queues!
   "Clear instruction queues. Guarded — no-op if coordinator running."
   []
@@ -56,6 +73,8 @@
    ;; Ensure the shared atom is empty even if a caller swapped stores
    ;; out from under us.
    (reset! instruction-queues {})))
+
+(m/=> clear-instruction-queues! [:=> [:cat] :any])
 
 (defn push-instruction!
   "Push an instruction to an agent's queue for piggyback delivery.
@@ -67,16 +86,22 @@
   ;; caller that relied on it.
   @instruction-queues)
 
+(m/=> push-instruction! [:=> [:cat :any [:maybe :map]] istore/Queues])
+
 (defn drain-instructions!
   "Drain all pending instructions for an agent, returning payloads in
    insertion order. Returns a vector (possibly empty)."
   [agent-id]
   (istore/drain! (current-store) agent-id))
 
+(m/=> drain-instructions! [:=> [:cat :any] [:vector :any]])
+
 (defn peek-instructions
   "Peek at pending instructions without draining. For debugging."
   [agent-id]
   (istore/peek* (current-store) agent-id))
+
+(m/=> peek-instructions [:=> [:cat :any] [:vector :any]])
 
 ;; Message Source (injectable for DIP)
 
@@ -85,9 +110,28 @@
   (atom nil))
 
 (defn register-message-source!
-  "Register function that provides hivemind messages."
+  "Fill the DEFAULT source slot, replacing whatever filled it.
+
+   This is the single-slot API the swarm has always used (through
+   IConversationStore/register-message-source!), and it is now just one entry
+   of the open registry, `default-source-id`. A contributor that is not the
+   swarm's own ring registers beside it with
+   hive-mcp.channel.piggyback.sources/register! instead, and never displaces
+   it. Pass a var (#'f) so a reload of f is seen by the next read."
   [source-fn]
   (reset! message-source-fn source-fn))
+
+(m/=> register-message-source! [:=> [:cat [:maybe ifn?]] [:maybe ifn?]])
+
+(def default-source-id
+  "SourceId of the legacy single slot, `message-source-fn`."
+  :piggyback.source/default)
+
+;; The slot is registered BY VAR: the registry derefs #'message-source-fn and
+;; then the atom on every read, so neither a reload of this ns nor a later
+;; register-message-source! is missed. With nothing in the slot it yields no
+;; rows, which is how core reads with the swarm absent.
+(sources/register! default-source-id #'message-source-fn)
 
 ;; Backbone Buffer (events received via IDeliveryChannel from NATS backbone)
 ;; Dual-path: supplements atom-based message-source-fn with backbone-mediated events.
@@ -137,10 +181,14 @@
       (log/debug "piggyback: buffered backbone event from" agent-id
                  (name (or event-type :unknown))))))
 
+(m/=> buffer-backbone-event! [:=> [:cat [:map [:agent-id {:optional true} :any]]] :nil])
+
 (defn clear-backbone-buffer!
   "Clear backbone buffer. For testing."
   []
   (reset! backbone-buffer []))
+
+(m/=> clear-backbone-buffer! [:=> [:cat] [:vector {:max 0} :any]])
 
 (defn- dedupe-messages
   "Remove duplicate messages using :shout-id (idempotency key) when present,
@@ -163,10 +211,15 @@
              msgs)))
 
 (defn- merged-messages
-  "Merge messages from message-source-fn and backbone-buffer with dedup.
-   Source-fn messages take precedence (appear first in concat)."
+  "Merge rows from every registered piggyback source with the backbone buffer,
+   deduplicated. Source rows take precedence (appear first in concat).
+
+   Sources come from the open registry in hive-mcp.channel.piggyback.sources;
+   this reader names none of them. A source that throws is rescued there and
+   contributes nothing to this read, so a missing or broken contributor (the
+   swarm addon absent, say) never fails the tools/call this read rides on."
   []
-  (let [source-msgs  (when-let [sfn @message-source-fn] (sfn))
+  (let [source-msgs   (sources/collect-messages)
         backbone-msgs @backbone-buffer]
     (dedupe-messages (concat source-msgs backbone-msgs))))
 
@@ -184,6 +237,8 @@
   "Generate next monotonic message ID. Thread-safe."
   []
   (swap! message-id-counter inc))
+
+(m/=> next-message-id! [:=> [:cat] pos-int?])
 
 (s/def ::session-id (s/nilable string?))
 
@@ -203,10 +258,8 @@
   "Read a config path, nil on any failure. Lazy requiring-resolve keeps the
    channel layer free of a load-time dep on config bootstrap."
   [path]
-  (try
-    (when-let [f (requiring-resolve 'hive-mcp.config.core/get-in-config)]
-      (f path))
-    (catch Exception _ nil)))
+  (swallow/attempt-ex (when-let [f (requiring-resolve 'hive-mcp.config.core/get-in-config)]
+      (f path))))
 
 (defn spawner-routing?
   "Is HIVEMIND delivery addressed to the SPAWNER (default) rather than
@@ -215,11 +268,57 @@
   []
   (not (contains? #{:project "project"} (config-value [:hivemind :piggyback-routing]))))
 
+(m/=> spawner-routing? [:=> [:cat] :boolean])
+
 (defn progress-digest?
   "Are :progress bursts collapsed into one row per agent? Default true;
    [:hivemind :progress-digest] false renders every turn verbatim."
   []
   (not (false? (config-value [:hivemind :progress-digest]))))
+
+(m/=> progress-digest? [:=> [:cat] :boolean])
+
+(defn unowned-global-opt-in?
+  "Do coordinator sessions receive ROOT-level shouts that belong to no
+   project and to no lineage (a \"team:<id>\" runner, a parentless ling in
+   project \"global\")? Default false: such a shout reaches nobody, so one
+   window never reads another window's swarm. Set
+   [:hivemind :unowned-global] to :deliver (or \"deliver\") to opt in."
+  []
+  (contains? #{:deliver "deliver"} (config-value [:hivemind :unowned-global])))
+
+(m/=> unowned-global-opt-in? [:=> [:cat] :boolean])
+
+(def progress-fold-key
+  "Reserved row-transform key of core's built-in default policy, the
+   :progress fold, :hivemind.rows/00-progress-fold. It is a CORE transform
+   (hive-mcp.channel.row-transforms/register-core-transform!), so it runs
+   before every registered transform whatever their keys sort as, and no
+   extension registered or deregistered under this key replaces or removes
+   it. Built with `keyword` because the reader refuses a literal whose name
+   starts with a digit."
+  (keyword "hivemind.rows" "00-progress-fold"))
+
+(defn- progress-fold
+  "Core's default row transform: hive-mcp.channel.audience/digest, gated by
+   [:hivemind :progress-digest]. The flag is read on every call rather than
+   at registration, so flipping it in config takes effect on the next read,
+   exactly as it did before the fold moved behind the seam."
+  [rows _read-ctx]
+  (if (progress-digest?)
+    (audience/digest rows)
+    rows))
+
+(defn register-default-row-transforms!
+  "Install core's default row transforms as core transforms. Idempotent.
+   Runs at load time. They live outside the extension registry, so an
+   :hive/extensions halt (which clears that registry) does not remove them."
+  []
+  (row-transforms/register-core-transform! progress-fold-key #'progress-fold))
+
+(m/=> register-default-row-transforms! [:=> [:cat] :any])
+
+(register-default-row-transforms!)
 
 (defn- scoped-id-fn
   "A 1-arg composer from a bare agent name to this read's project-scoped
@@ -230,11 +329,85 @@
       (fn [id]
         (ctx-id/make-piggyback-agent-id (ctx-id/parse-caller-id id) pscope)))))
 
+(def ^:private Msg
+  [:map [:timestamp number?]])
+
+(def ^:private CursorWindow
+  [:map
+   [:project-key [:tuple :any :string]]
+   [:global-key [:tuple :any [:= "global"]]]
+   [:in-context [:vector Msg]]
+   [:max-global [:maybe number?]]
+   [:max-project [:maybe number?]]])
+
+(defn- global-msg? [msg] (= "global" (:project-id msg)))
+
+(defn- cursor-window
+  "Promote: what one read may see under CURSORS, and how far it moves them.
+
+   A global shout is judged against the session's global cursor; a project
+   shout against the reader's [agent project] cursor, and only when its
+   project is one the read accepts. The survivors are sorted by timestamp
+   and, when the read names a :context-id, narrowed to that conversation.
+
+   The maxima are taken over everything the project AND context filters
+   accepted, NOT only over what this reader is addressed by; otherwise a
+   shout dropped by the audience filter would be re-examined forever. They
+   must NOT advance over a conversation this read excluded, which is still
+   wanted by a later read."
+  [agent-id {:keys [project-id additional-project-ids session-id context-id]} cursors all-msgs]
+  (let [project-key    [agent-id (or project-id "global")]
+        global-key     [(or session-id agent-id) "global"]
+        project-cursor (get cursors project-key 0)
+        global-cursor  (get cursors global-key 0)
+        accepted-pids  (cond-> #{}
+                         project-id (conj project-id)
+                         (seq additional-project-ids) (into additional-project-ids))
+        fresh?   (fn [{:keys [timestamp] :as msg}]
+                   (if (global-msg? msg)
+                     (> timestamp global-cursor)
+                     (and (contains? accepted-pids (:project-id msg))
+                          (> timestamp project-cursor))))
+        new-msgs (->> all-msgs (filter fresh?) (sort-by :timestamp) vec)
+        in-context (if context-id
+                     (filterv #(= context-id (:context-id %)) new-msgs)
+                     new-msgs)
+        max-ts   (fn [msgs] (when (seq msgs) (apply max (map :timestamp msgs))))]
+    {:project-key project-key
+     :global-key  global-key
+     :in-context  in-context
+     :max-global  (max-ts (filter global-msg? in-context))
+     :max-project (max-ts (remove global-msg? in-context))}))
+
+(defn- message->row
+  "Pipeline: the row a reader sees for one message. :ts and :deliberate? ride
+   along only as far as the transform chain, which is the one stage that
+   reads them. :to is deliberately NOT rendered: a directed message reaches
+   its recipient and nobody else, so its mere arrival says who it is for."
+  [{:keys [agent-id event-type message task deliberate? context-id ref timestamp]}]
+  (cond-> {:a agent-id
+           :e (if (keyword? event-type) (name event-type) event-type)
+           :m message
+           :ts timestamp}
+    task (assoc :t task)
+    context-id (assoc :ctx context-id)
+    ref (assoc :ref ref)
+    deliberate? (assoc :deliberate? true)))
+
+(m/=> cursor-window [:=> [:cat :any [:maybe :map] [:map-of :any number?] [:sequential Msg]]
+                     CursorWindow])
+(m/=> message->row [:=> [:cat :map] [:map [:a :any] [:e :any] [:m :any] [:ts :any]]])
+
 (defn get-messages
   "Get new hivemind messages since last call for this agent+project.
+
+   Stages: merged-messages (Collect), cursor-window (Promote), the audience
+   filter, message->row and the transform chain (Pipeline), and the cursor
+   swap! (Boundary).
    Dual-path: merges messages from atom-based source and backbone buffer.
 
-   Five stages, in order: cursor -> project -> context -> audience -> digest.
+   Five stages, in order: cursor -> project -> context -> audience ->
+   transforms. Peer-traffic rows are appended after the last stage.
 
    CURSOR is per [reader project], with one exception that is the whole
    point: a \"global\" shout is read against ONE cursor per SESSION, whatever
@@ -262,19 +435,27 @@
    hive-mcp.channel.audience). Set config [:hivemind :piggyback-routing] to
    :project to restore the legacy project-wide broadcast.
 
+   TRANSFORMS reshape the rows the reader earned: every extension registered
+   under a \"hivemind.rows\" key, in sorted key order (see
+   hive-mcp.channel.row-transforms for the contract). They run after the
+   cursor maxima are computed, so no transform can move a cursor, and they
+   see :ts and :deliberate?, which are both stripped from every row once the
+   chain is done. Core's own default is the first link,
+   :hivemind.rows/00-progress-fold: it collapses a burst of per-turn :progress
+   rows from one agent into a single row carrying the count, so the reader
+   learns the state without reading the transcript. A row the agent shouted
+   DELIBERATELY (through the hivemind tool, carried as :deliberate?) is never
+   collapsed: measured 2026-09-07, a wave member's own `hivemind shout` was
+   folded into the runtime's `bb-ling turn 2` telemetry row and the reader
+   never saw what the member said. Disable the fold via
+   [:hivemind :progress-digest] false.
+
    Directed peer traffic never enters a coordinator's context — that omission
    is the saving directed addressing exists for. So a coordinator reader also
    gets `peer-traffic-digest` rows: one line per conversation saying how many
    turns passed between whom, and the contextId to read them by. It keeps
-   supervision without paying for the transcript.
-
-   DIGEST collapses a burst of per-turn :progress rows from one agent into a
-   single row carrying the count, so the reader learns the state without
-   reading the transcript. A row the agent shouted DELIBERATELY (through the
-   hivemind tool, carried as :deliberate?) is never collapsed: measured
-   2026-09-07, a wave member's own `hivemind shout` was folded into the
-   runtime's `bb-ling turn 2` telemetry row and the reader never saw what the
-   member said. Disable digesting entirely via [:hivemind :progress-digest] false.
+   supervision without paying for the transcript. These rows are appended
+   after the transforms and never pass through them.
 
    Options:
      :project-id              - Primary project scope for filtering
@@ -284,69 +465,33 @@
      :session-id              - The caller id without its project suffix; owns the
                                 global cursor. Defaults to the reader id.
      :context-id              - Read only this A2A conversation."
-  [agent-id & {:keys [project-id additional-project-ids session-id context-id]}]
+  [agent-id & {:keys [project-id session-id context-id] :as opts}]
   (when (and (nil? project-id) (not= agent-id "coordinator"))
     (log/warn "Agent" agent-id "reading hivemind without project-id - using global cursor"))
   (let [all-msgs (merged-messages)]
     (when (seq all-msgs)
-      (let [effective-project (or project-id "global")
-            project-key    [agent-id effective-project]
-            global-key     [(or session-id agent-id) "global"]
-            cursors        @agent-read-cursors
-            project-cursor (get cursors project-key 0)
-            global-cursor  (get cursors global-key 0)
-            ;; Project-scoped shouts this read accepts; global ones are
-            ;; accepted by every read and judged against the global cursor.
-            accepted-pids (cond-> #{}
-                            project-id (conj project-id)
-                            (seq additional-project-ids) (into additional-project-ids))
-            global?  (fn [msg] (= "global" (:project-id msg)))
-            fresh?   (fn [{:keys [timestamp] :as msg}]
-                       (if (global? msg)
-                         (> timestamp global-cursor)
-                         (and (contains? accepted-pids (:project-id msg))
-                              (> timestamp project-cursor))))
-            new-msgs (->> all-msgs (filter fresh?) (sort-by :timestamp) vec)
-            ;; A read may scope itself to one A2A conversation.
-            in-context (if context-id
-                         (filterv #(= context-id (:context-id %)) new-msgs)
-                         new-msgs)
-            ;; Cursors advance over everything the project AND context filters
-            ;; accepted, NOT only over what this reader is addressed by;
-            ;; otherwise a shout dropped by the audience filter would be
-            ;; re-examined forever. They must NOT advance over a conversation
-            ;; this read excluded, which is still wanted by a later read.
-            max-ts   (fn [msgs] (when (seq msgs) (apply max (map :timestamp msgs))))
-            max-global  (max-ts (filter global? in-context))
-            max-project (max-ts (remove global? in-context))
+      (let [{:keys [project-key global-key in-context max-global max-project]}
+            (cursor-window agent-id opts @agent-read-cursors all-msgs)
             addressed (if (spawner-routing?)
-                        (audience/filter-messages agent-id in-context (scoped-id-fn project-id))
+                        (audience/filter-messages agent-id (lineage/with-parents all-msgs in-context) (scoped-id-fn project-id) {:global-opt-in? (unowned-global-opt-in?)})
                         in-context)
             peer-rows (if (spawner-routing?)
-                        (audience/peer-traffic-digest agent-id in-context)
+                        (audience/peer-traffic-digest agent-id (lineage/with-parents all-msgs in-context))
                         [])
-            ;; :deliberate? rides along only as far as the digest, which is the
-            ;; one stage that reads it; the row a reader sees never carries it.
-            ;; :to is deliberately NOT rendered: a directed message reaches its
-            ;; recipient and nobody else, so its mere arrival says who it is for,
-            ;; and spelling that out again is tokens for nothing.
-            formatted-msgs (mapv (fn [{:keys [agent-id event-type message task deliberate?
-                                              context-id ref]}]
-                                   (cond-> {:a agent-id
-                                            :e (if (keyword? event-type)
-                                                 (name event-type)
-                                                 event-type)
-                                            :m message}
-                                     task (assoc :t task)
-                                     context-id (assoc :ctx context-id)
-                                     ref (assoc :ref ref)
-                                     deliberate? (assoc :deliberate? true)))
-                                 addressed)
-            digested (mapv #(dissoc % :deliberate?)
-                           (if (progress-digest?)
-                             (audience/digest formatted-msgs)
-                             formatted-msgs))
-            rows (into (vec digested) peer-rows)]
+            ;; :ts and :deliberate? ride along only as far as the transform
+            ;; chain, which is the one stage that reads them; the row a reader
+            ;; sees never carries either. :to is deliberately NOT rendered: a
+            ;; directed message reaches its recipient and nobody else, so its
+            ;; mere arrival says who it is for, and spelling that out again is
+            ;; tokens for nothing.
+            formatted-msgs (mapv message->row addressed)
+            transformed (row-transforms/apply-transforms
+                         formatted-msgs
+                         {:reader agent-id
+                          :project-id project-id
+                          :session-id session-id
+                          :context-id context-id})
+            rows (into (mapv #(dissoc % :deliberate? :ts) transformed) peer-rows)]
         (when max-global
           (swap! agent-read-cursors assoc global-key max-global))
         (when max-project
@@ -354,16 +499,24 @@
         (when (seq rows)
           rows)))))
 
+(m/=> get-messages [:=> [:cat :any [:* :any]] [:maybe Rows]])
+
 (defn fetch-history
   "Get hivemind messages without marking as read.
-   Dual-path: merges messages from atom-based source and backbone buffer."
-  [& {:keys [since limit project-id] :or {since 0 limit 100}}]
+   Dual-path: merges messages from atom-based source and backbone buffer.
+
+   Options: :since (exclusive timestamp, default 0), :limit (default 100),
+   :project-id (that project plus global shouts), :agent-id (only that
+   author's shouts)."
+  [& {:keys [since limit project-id agent-id] :or {since 0 limit 100}}]
   (->> (merged-messages)
        (filter (fn [msg]
                  (and (> (:timestamp msg) since)
                       (or (nil? project-id)
                           (= (:project-id msg) project-id)
-                          (= (:project-id msg) "global")))))
+                          (= (:project-id msg) "global"))
+                      (or (nil? agent-id)
+                          (= agent-id (:agent-id msg))))))
        ;; Sort by timestamp BEFORE map for consistent FIFO order
        (sort-by :timestamp)
        (take limit)
@@ -376,6 +529,8 @@
                         :ts timestamp
                         :p project-id}
                  task (assoc :t task))))))
+
+(m/=> fetch-history [:=> [:cat [:* :any]] Rows])
 
 (defn fetch-conversation
   "Every message of one A2A conversation, oldest first, WITHOUT moving any cursor.
@@ -404,6 +559,8 @@
                    task (assoc :t task)
                    ref (assoc :ref ref)))))))
 
+(m/=> fetch-conversation [:=> [:cat :any [:* :any]] [:maybe Rows]])
+
 (defn reset-cursor!
   "Reset read cursor for an agent+project. Next get-messages returns all messages.
 
@@ -416,10 +573,14 @@
         cursor-key [agent-id effective-project]]
     (swap! agent-read-cursors dissoc cursor-key)))
 
+(m/=> reset-cursor! [:=> [:cat :any [:* :any]] [:map-of CursorKey :int]])
+
 (defn reset-all-cursors!
   "Reset all read cursors. For testing/debugging."
   []
   (reset! agent-read-cursors {}))
+
+(m/=> reset-all-cursors! [:=> [:cat] [:map-of {:max 0} :any :any]])
 
 (defn evict-stale-cursors!
   "Evict cursors that haven't been read for longer than max-age-ms.
@@ -439,6 +600,8 @@
       (log/info "piggyback: evicted" (count stale-keys) "stale cursors older than"
                 (quot max-age-ms 60000) "min"))
     (count stale-keys)))
+
+(m/=> evict-stale-cursors! [:=> [:cat number?] [:int {:min 0}]])
 
 (defn adopt-cursor!
   "Adopt another caller's cursor position for a project.
@@ -465,3 +628,5 @@
           (log/info "piggyback: adopted cursor from" (first _donor-key)
                     "→" new-caller-id "at ts" donor-ts)
           donor-ts)))))
+
+(m/=> adopt-cursor! [:=> [:cat :any [:maybe :string]] [:maybe :int]])

@@ -8,6 +8,14 @@ clojure -P -M:test-unit          # pre-fetch dependencies
 clojure -M:test-unit             # the suite CI gates on
 ```
 
+On a machine that also runs a hive-mcp server, start test JVMs through
+`bin/clj-test` (same arguments as `clojure`, e.g. `bin/clj-test -M:test-unit`)
+or `bin/test-sandboxed.sh`. Both raise the JVM's `oom_score_adj` to 800 and give
+it its own systemd scope, so if the host runs out of memory the test JVM is
+killed and the server is not. A plain `clojure -M:test*` runs at the caller's
+adj (usually 0, the same as the server). No deps.edn alias can change that.
+`bb test` goes through `bin/clj-test`.
+
 `bin/hive-mcp-foss` boots the host with the FOSS starter pack merged
 (see [`starter.deps.edn`](starter.deps.edn)). `HIVE_STARTER=0` boots the bare
 core instead.
@@ -15,6 +23,25 @@ core instead.
 Personal or unpublished dependency overrides belong in an untracked
 `local.deps.edn`, never in `deps.edn`. The committed `deps.edn` must resolve
 from a fresh clone with nothing else on the machine.
+
+### Running one namespace instead of the whole suite
+
+Run one namespace when you are working on one, instead of the full unit tier:
+
+```bash
+bin/clj-test -M:test-unit -n hive-mcp.batch-test
+```
+
+`-n` names a namespace (repeat it to run several), `-v` names a single test
+(`hive-mcp.batch-test/run-operations-happy-path`), and `-r` takes a regex over
+namespace names. Any of them replaces the default set of namespaces, so the run
+is just what you named — not the whole suite. With none of them,
+`clojure -M:test-unit` runs the same suite CI runs.
+
+The runner loads every namespace it selects before it filters, so keep the
+selection narrow: `-n one-test` loads only `one-test`. `:test-focus` is an
+older spelling of the same focused run and still works
+(`-M:test-unit:test-focus -n ...`), but it is no longer needed.
 
 ### Running one-off scripts
 

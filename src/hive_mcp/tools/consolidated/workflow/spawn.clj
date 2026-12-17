@@ -15,11 +15,12 @@
             [hive-mcp.tools.consolidated.kanban :as c-kanban]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.tools.memory.scope :as scope]
-            [hive-mcp.agent.context :as ctx]
+            [hive-mcp.context.request :as ctx]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.config.core :as config]
             [hive-mcp.agent.budget-router :as budget-router]
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
+            [hive-mcp.agent.grant :as grant]
             [hive-mcp.agent.ling.lifecycle :as lifecycle]
             [hive-mcp.agent.ling.headless-registry :as headless-reg]
             [hive-mcp.agent.ling.terminal-registry :as terminal-reg]
@@ -27,7 +28,9 @@
             [clojure.data.json :as json]
             [clojure.string :as str]
             [taoensso.timbre :as log]
-            [hive-mcp.workflows.support :as support]))
+            [hive-mcp.workflows.support :as support]
+            [malli.core :as m]
+            [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -41,6 +44,16 @@
 (def ^:private headless-modes
   "Set of spawn modes that don't require Emacs."
   spawn-registry/headless-modes)
+
+(defn- headless-mode?
+  "True for the abstract :headless mode, a core headless mode, or any
+   addon-registered headless backend (e.g. an operator-configured default)."
+  [mode]
+  (boolean (or (= :headless mode)
+               (headless-modes mode)
+               (headless-reg/get-headless-backend mode))))
+
+(m/=> headless-mode? [:=> [:cat :any] :boolean])
 
 ;; ── Effect Ports ────────────────────────────────────────────────────────────
 
@@ -85,12 +98,13 @@
 
 (defn- make-spawn-params
   "Build spawn params, preserving each task's execution overrides."
-  [{:keys [agent-name effective-dir default-presets model provider task spawn-mode-kw task-id]}]
+  [{:keys [agent-name effective-dir default-presets model provider task spawn-mode-kw task-id effort]}]
   (let [execution (get-in task [:context :execution])
         model (or (:model execution) model)
         provider (or (:provider execution) provider)
         presets (or (:presets execution) default-presets)
-        requested-mode (keyword (or (:spawn-mode execution) spawn-mode-kw :claude))
+        requested-mode (keyword (or (:spawn-mode execution) spawn-mode-kw
+                                    (lifecycle/default-spawn-mode)))
         mode (if (or provider (:spawn-mode execution))
                (lifecycle/resolve-effective-mode {:spawn-mode requested-mode})
                requested-mode)
@@ -110,17 +124,20 @@
       task-id (assoc :kanban_task_id task-id)
       model (assoc :model model)
       provider (assoc :provider provider)
-      (or (:spawn-mode execution) (not= :claude mode))
-      (assoc :spawn_mode (subs (str mode) 1)))))
+      effort (assoc :effort effort)
+      true (assoc :spawn_mode (subs (str mode) 1)))))
 
 (defn- parse-spawn-result
-  "Extract agent-id and spawn-mode from spawn handler response."
+  "Extract agent-id, spawn-mode and whether the card is the ling's brief
+   (:card-brief?, the spawn answered brief-source \"card\") from the spawn
+   handler's response."
   [spawn-result fallback-name]
   (let [spawn-text   (when (map? spawn-result) (:text spawn-result))
         spawn-parsed (when (string? spawn-text)
                        (result/rescue nil (json/read-str spawn-text :key-fn keyword)))]
-    {:agent-id   (or (:agent-id spawn-parsed) fallback-name)
-     :spawn-mode (when-let [sm (:spawn-mode spawn-parsed)] (keyword sm))}))
+    {:agent-id    (or (:agent-id spawn-parsed) fallback-name)
+     :spawn-mode  (when-let [sm (:spawn-mode spawn-parsed)] (keyword sm))
+     :card-brief? (= "card" (some-> (:brief-source spawn-parsed) name))}))
 
 (defn- try-dispatch!
   "Single dispatch attempt through send-prompt-fn. Returns its raw result map."
@@ -135,10 +152,13 @@
 (defn- dispatch-to-ling!
   "Send task prompt to a ready ling and update kanban status through `ports`.
    Returns nil on success, or {:dispatch-error <msg>} on failure.
-   Retries once after 2s on first failure."
-  [{:keys [agent-id task effective-dir ports]}]
+   Retries once after 2s on first failure. With CARD-BRIEF? (the spawn
+   answered brief-source \"card\": the ling already started on the card
+   brief) nothing is sent, so the ling gets one brief, not two; the card is
+   still marked in progress."
+  [{:keys [agent-id task effective-dir ports card-brief?]}]
   (let [{:keys [send-prompt-fn kanban-fn]} (spark-ports ports)
-        result1 (try-dispatch! send-prompt-fn agent-id task)]
+        result1 (when-not card-brief? (try-dispatch! send-prompt-fn agent-id task))]
     (if (:isError result1)
       (do
         (log/warn "DISPATCH: first attempt failed, retrying in 2s"
@@ -173,8 +193,7 @@
     (when persona (register! agent-name persona))
     (try
       (let [spawn-result (spawn-agent-fn params)
-            payload (try (json/read-str (:text spawn-result) :key-fn keyword)
-                         (catch Exception _ nil))
+            payload (swallow/attempt-ex (json/read-str (:text spawn-result) :key-fn keyword))
             _ (when (or (:isError spawn-result) (false? (:success payload)))
                 (throw (ex-info "Agent spawn failed"
                                 {:type :execution/spawn-failed :result spawn-result})))
@@ -186,7 +205,8 @@
                 (reset! registered-id agent-id)
                 (unregister! agent-name))]
         (assoc (await-ready-fn agent-id reported-mode)
-               :agent-id agent-id :spawn-mode reported-mode))
+               :agent-id agent-id :spawn-mode reported-mode
+               :card-brief? (:card-brief? parsed)))
       (catch Exception e
         (when persona (unregister! @registered-id))
         (throw e)))))
@@ -203,12 +223,12 @@
   "Handle ling that timed out during readiness.
    Slave exists → best-effort dispatch; no slave → error result."
   [{:keys [spawn-result task effective-dir base-result title task-id route model spawn-mode ports]}]
-  (let [{:keys [agent-id slave elapsed-ms phase]} spawn-result]
+  (let [{:keys [agent-id slave elapsed-ms phase card-brief?]} spawn-result]
     (if slave
       (do
         (log/warn (str "SPARK[" (name route) "]: readiness timeout but slave exists — dispatching anyway")
                   {:agent-id agent-id :elapsed-ms elapsed-ms :phase phase})
-        (let [dr (dispatch-to-ling! {:agent-id agent-id :task task
+        (let [dr (dispatch-to-ling! {:agent-id agent-id :task task :card-brief? card-brief?
                                      :effective-dir effective-dir :ports ports})]
           (if-let [err (:dispatch-error dr)]
             (do (log/warn (str "SPARK[" (name route) "]: best-effort dispatch failed")
@@ -228,7 +248,7 @@
 (defn- spawn-one!
   "Spawn and dispatch a single ling. Unified from spawn-one-vterm! and
    spawn-one-headless! — route determined by :route parameter."
-  [{:keys [task effective-dir default-presets model route spawn-mode-kw ports]}]
+  [{:keys [task effective-dir default-presets model route spawn-mode-kw ports effort]}]
   (let [title       (or (:title task) (:id task) "untitled")
         task-id     (:id task)
         agent-name  (str (if (= :claude route) "forja-cl-" "forja-hl-")
@@ -246,10 +266,12 @@
                                             :spawn-mode-kw   ready-mode
                                             :task-id         task-id
                                             :task            task
+                                            :effort          effort
                                             :ports           ports})
                  agent-id (:agent-id sw)]
              (if (:ready? sw)
                (let [dr (dispatch-to-ling! {:agent-id agent-id :task task
+                                            :card-brief? (:card-brief? sw)
                                             :effective-dir effective-dir :ports ports})]
                  (if-let [err (:dispatch-error dr)]
                    (do (log/warn (str "SPARK[" (name route) "]: dispatch failed after spawn")
@@ -276,13 +298,13 @@
   [project-id agents-fn]
   (let [active-status #{:active :running :working :idle :spawning}
         project-lings (->> (agents-fn)
-                           (filter #(= 1 (:slave/depth %)))
+                           (filter grant/ling-row?)
                            (filter #(active-status (:slave/status %)))
                            (filter (fn [a] (if project-id
                                              (= project-id (:slave/project-id a))
                                              true))))
-        active-vterm    (count (remove #(headless-modes (:ling/spawn-mode %)) project-lings))
-        active-headless (count (filter #(headless-modes (:ling/spawn-mode %)) project-lings))]
+        active-vterm    (count (remove #(headless-mode? (:ling/spawn-mode %)) project-lings))
+        active-headless (count (filter #(headless-mode? (:ling/spawn-mode %)) project-lings))]
     {:active-vterm active-vterm :active-headless active-headless
      :active-total (+ active-vterm active-headless)}))
 
@@ -291,35 +313,48 @@
    Returns [vterm-tasks headless-tasks]."
   [{:keys [effective-spawn-mode ling-tasks max-slots active-counts]}]
   (let [{:keys [active-vterm active-total]} active-counts]
-    (case effective-spawn-mode
-      (:claude :vterm)
+    (cond
+      (#{:claude :vterm} effective-spawn-mode)
       (let [cap   (min (or max-slots vterm-max-slots) vterm-max-slots)
             avail (max 0 (- cap active-total))]
         [(vec (take avail ling-tasks)) []])
-      (:headless :agent-sdk :openrouter)
+      (headless-mode? effective-spawn-mode)
       (let [avail (max 0 (- (or max-slots 10) active-total))]
         [[] (vec (take avail ling-tasks))])
       ;; :mixed — fill vterm, overflow to headless
-      (let [total-cap   (or max-slots 10)
-            total-avail (max 0 (- total-cap active-total))
-            vt-avail    (min (max 0 (- vterm-max-slots active-vterm)) total-avail)
-            vt-batch    (vec (take vt-avail ling-tasks))
-            hl-avail    (max 0 (- total-avail (count vt-batch)))
-            hl-batch    (vec (take hl-avail (drop vt-avail ling-tasks)))]
-        [vt-batch hl-batch]))))
+      :else
+      (let [total-avail (max 0 (- (or max-slots 10) active-total))
+            vt-avail (max 0 (- vterm-max-slots active-vterm))]
+        (reduce (fn [[vt hl :as batches] task]
+                  (let [execution (get-in task [:context :execution])
+                        requested (some-> (:spawn-mode execution) keyword)
+                        headless? (or (headless-mode? requested)
+                                      (and (:provider execution)
+                                           (not (#{:claude :vterm} requested))
+                                           (not= :claude (keyword (:provider execution)))))
+                        terminal? (#{:claude :vterm} requested)]
+                    (cond
+                      (>= (+ (count vt) (count hl)) total-avail) batches
+                      headless? [vt (conj hl task)]
+                      terminal? (if (< (count vt) vt-avail)
+                                  [(conj vt task) hl] batches)
+                      (< (count vt) vt-avail) [(conj vt task) hl]
+                      :else [vt (conj hl task)])))
+                [[] []] ling-tasks)))))
 
 (defn- execute-spawn-batches
   "Spawn lings for vterm and headless task batches.
    Headless spawns run in parallel (futures) since they're independent subprocesses.
    Vterm spawns run sequentially to avoid overwhelming Emacs."
   [{:keys [vterm-tasks headless-tasks effective-dir default-presets model
-           headless-spawn-mode ports]}]
+           headless-spawn-mode ports effort]}]
   (let [;; Headless: spawn all in parallel via futures, then deref
         hl-futures (doall (for [task headless-tasks]
                             (future
                               (spawn-one! {:task task :effective-dir effective-dir
                                            :default-presets default-presets :model model
                                            :route :headless :spawn-mode-kw headless-spawn-mode
+                                           :effort effort
                                            :ports ports}))))
         ;; Vterm: sequential to avoid Emacs contention
         vt-results (doall (for [task vterm-tasks]
@@ -402,21 +437,22 @@
 (defn- spawn-orchestrator!
   "Spawn a single orchestrator ling with all tasks bundled.
    The orchestrator uses Task subagents for parallelism. Effects go through `ports`."
-  [{:keys [tasks directory model context-result ports]}]
+  [{:keys [tasks directory model context-result ports effort]}]
   (let [{:keys [spawn-agent-fn await-ready-fn send-prompt-fn kanban-fn]} (spark-ports ports)
         effective-dir  (or directory (ctx/current-directory) (System/getProperty "user.dir"))
         agent-name     (str "forja-orch-" (System/currentTimeMillis))
         prompt         (build-orchestrator-prompt tasks context-result effective-dir)]
     (log/info "SPARK[orchestrator]: spawning 1 orchestrator for" (count tasks) "tasks")
     (let [spawn-result (spawn-agent-fn
-                        {:type    "ling"
-                         :name    agent-name
-                         :cwd     effective-dir
-                         :presets ["orchestrator" "ling" "mcp-first"]
-                         :model   model})
+                        (cond-> {:type    "ling"
+                                 :name    agent-name
+                                 :cwd     effective-dir
+                                 :presets ["orchestrator" "ling" "mcp-first"]
+                                 :model   model}
+                          effort (assoc :effort effort)))
           parsed       (parse-spawn-result spawn-result agent-name)
           agent-id     (:agent-id parsed)
-          ready-mode   (or (:spawn-mode parsed) :claude)
+          ready-mode   (or (:spawn-mode parsed) (lifecycle/default-spawn-mode))
           ready        (await-ready-fn agent-id ready-mode)]
       (if (or (:ready? ready) (:slave ready))
         (let [dispatch-result (send-prompt-fn
@@ -445,9 +481,11 @@
 
 (defn spark!
   "Spawn lings for ready tasks.
-   Routes: :claude (Emacs), :vterm, :headless/:agent-sdk/:openrouter,
-   :orchestrator (single ling + Task subagents), :mixed (default: fill vterm slots,
-   overflow to headless).
+   Routes: :claude (Emacs), :vterm, :headless/:openrouter,
+
+   :orchestrator (single ling + Task subagents), :mixed (fill vterm slots,
+   overflow to headless). Without a mode: (lifecycle/default-spawn-mode),
+   i.e. config.edn [:ling :default-spawn-mode], shipped :headless.
    A task carrying per-task execution goes to a ling in every ling mode, in task order.
    :orchestrator cannot honor it: such a task is not dispatched and is reported in
    :failed as :execution/unsupported-mode while the other tasks proceed; when every
@@ -456,11 +494,12 @@
    resolution go through `ports` (keys of default-spark-ports); the 1-arity uses the defaults.
    The :dispatch-fn, :wait-ready-fn and :update-fn keys of `opts` are not ports and are ignored."
   ([opts] (spark! opts {}))
-  ([{:keys [directory max_slots presets tasks spawn_mode spawn-mode model context-result]}
+  ([{:keys [directory max_slots presets tasks spawn_mode spawn-mode model context-result effort]}
     ports]
    (let [ports                (spark-ports ports)
          model                (budget-route-model model)
-         effective-spawn-mode (keyword (or spawn_mode spawn-mode :mixed))
+         effective-spawn-mode (keyword (or spawn_mode spawn-mode
+                                           (lifecycle/default-spawn-mode)))
          _ (when (= :drone effective-spawn-mode)
              (throw (ex-info "Drone spawn mode was removed: lings are the forge execution unit"
                              {:type :execution/unsupported-mode
@@ -471,7 +510,7 @@
          (update (if (and (seq rejected) (empty? accepted))
                    {:spawned [] :failed [] :count 0 :mode :orchestrator}
                    (spawn-orchestrator! {:tasks accepted :directory directory :model model
-                                         :context-result context-result :ports ports}))
+                                         :context-result context-result :effort effort :ports ports}))
                  :failed (fnil into []) rejected))
        (let [ling-tasks      (vec tasks)
              effective-dir   (or directory (ctx/current-directory) (System/getProperty "user.dir"))
@@ -484,7 +523,7 @@
                                      :ling-tasks ling-tasks :max-slots max_slots
                                      :active-counts active-counts})
 
-             headless-spawn-mode (if (headless-modes effective-spawn-mode)
+             headless-spawn-mode (if (headless-mode? effective-spawn-mode)
                                    effective-spawn-mode :headless)]
          (if (and (empty? vterm-tasks) (empty? headless-tasks))
            (empty-spark-response active-counts max_slots)
@@ -492,7 +531,18 @@
                                 {:vterm-tasks vterm-tasks :headless-tasks headless-tasks
                                  :effective-dir effective-dir :default-presets default-presets
                                  :model model :headless-spawn-mode headless-spawn-mode
+                                 :effort effort
                                  :ports ports})]
              (build-spark-response (assoc batch-results
                                           :active-counts active-counts
                                           :max-slots max_slots)))))))))
+
+(def SparkReport
+  "What spark! answers: the spawned lings, the failed ones, and the count."
+  [:map [:spawned [:sequential :any]] [:failed [:sequential :any]] [:count nat-int?]])
+
+(m/=> spark! [:function
+              [:=> [:cat [:maybe :map]] SparkReport]
+              [:=> [:cat [:maybe :map] [:maybe :map]] SparkReport]])
+
+(malli.core/=> dispatch-to-ling! [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :map] [:or :map :nil]])
