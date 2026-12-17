@@ -140,9 +140,13 @@
   kanban/IKanbanWrite
   (transition! [_ {:keys [task-id new-status directory]}]
     (try
-      (let [res (kanban-events/dispatch-move! {:task-id    task-id
-                                               :new-status new-status
-                                               :directory  directory})]
+      (let [res (kanban-events/dispatch-move!
+                 {:task-id    task-id
+                  :new-status new-status
+                  :directory  directory
+                  ;; the port drives a board transition, not a user move: a
+                  ;; :reset-context stamp the user's move recorded survives it
+                  :internal?  true})]
         (if (r/ok? res)
           ;; The move only happened if the chain emitted a board update:
           ;; a missing or non-kanban entry still yields an ok effect map.

@@ -6,7 +6,8 @@
    Design (coordinator directive 2026-12-16): phases are OPEN keywords; a
    phase value is an inline profile or a {:profile/ref x} reference; the
    read helper is pure; no spawn behaviour here."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -17,7 +18,9 @@
             [hive-mcp.tools.kanban.events :as events]
             [hive-mcp.tools.kanban.phase-agents :as pa]
             [hive-mcp.tools.kanban.predicates :as pred]
-            [hive-mcp.tools.kanban.update :as kanban-update]))
+            [hive-mcp.tools.kanban.port :as port]
+            [hive-mcp.tools.kanban.update :as kanban-update]
+            [hive-mcp.tools.kanban.events :as kanban-events]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -176,33 +179,81 @@
   (doseq [bad [:yes 1 {} [] "maybe"]]
     (is (= :invalid (pred/coerce-flag bad)) (pr-str bad))))
 
-(deftest a-move-records-reset-context-in-the-card-content
-  (testing "true records the flag and when; false records false; nil records nothing"
-    (let [with-true  (events/move-fx {:kanban/entry {:content {:task-type "kanban" :status "todo"}
-                                                     :tags []}
-                                      :kanban/project-id "p"}
-                                     [:kanban/move {:task-id "t" :new-status "doing"
-                                                    :reset-context true}])
-          content    (get-in with-true [:kanban/facade-update :payload :content])]
-      (is (true? (:reset-context content)))
-      (is (string? (:reset-context-at content))))
-    (let [fx (events/move-fx {:kanban/entry {:content {:task-type "kanban" :status "doing"
-                                                       :reset-context true :reset-context-at "x"}
-                                             :tags []}
+(defn- move-content
+  "The content a `:kanban/move` event writes, for an entry with CONTENT and
+   the event payload PAYLOAD."
+  [content payload]
+  (let [fx (events/move-fx {:kanban/entry {:content content :tags []}
+                            :kanban/project-id "p"}
+                           [:kanban/move (merge {:task-id "t"} payload)])]
+    (get-in fx [:kanban/facade-update :payload :content])))
+
+(def ^:private stamped
+  {:task-type "kanban" :status "doing" :reset-context true :reset-context-at "x"})
+
+(deftest a-move-records-reset-context-on-the-card
+  (testing "true records the flag and when; false records false, no stamp"
+    (let [c (move-content {:task-type "kanban" :status "todo"} {:new-status "doing"
+                                                              :reset-context true})]
+      (is (true? (:reset-context c)))
+      (is (string? (:reset-context-at c))))
+    (let [c (move-content {:task-type "kanban" :status "todo"}
+                          {:new-status "todo" :reset-context false})]
+      (is (false? (:reset-context c)))
+      (is (not (contains? c :reset-context-at))))))
+
+(deftest an-internal-transition-keeps-the-reset-context-stamp
+  (testing "a move with NO flag is an internal transition: the stamp survives"
+    (doseq [status ["todo" "doing" "review" "done"]]
+      (let [c (move-content stamped {:new-status status})]
+        (is (true? (:reset-context c)) (str "kept on a move to " status))
+        (is (= "x" (:reset-context-at c)) (str "stamp kept on a move to " status)))))
+  (testing "the requires-check withdrawal goes through move-fx: stamp survives"
+    (let [entry {:content stamped :tags ["kanban" "doing" "priority-medium" "scope:project:p"]}
+          fx    (events/requires-check-fx
+                 {:kanban/entry entry :kanban/project-id "p"
+                  :kanban/triple-ctx {:enabled? true :requires-met false}}
+                 [:kanban/requires-check {:task-id "t"}])
+          c     (get-in fx [:kanban/facade-update :payload :content])]
+      (is (= "todo" (:status c)) "the withdrawal moves the card")
+      (is (true? (:reset-context c)) "the stamp written by a user move survives it")
+      (is (= "x" (:reset-context-at c))))))
+
+(deftest a-user-move-with-no-flag-clears-the-stamp
+  (testing "dispatch-move! marks a user move with no flag to clear the stamp"
+    (let [fx (events/move-fx {:kanban/entry {:content stamped :tags []}
                               :kanban/project-id "p"}
-                             [:kanban/move {:task-id "t" :new-status "todo"}])
-          content (get-in fx [:kanban/facade-update :payload :content])]
-      (is (not (contains? content :reset-context))
-          "a move without the flag CLEARS a stale stamp: the flag describes THIS move")
-      (is (not (contains? content :reset-context-at)) "and its timestamp")
-      (is (not (contains? content "reset-context")) "nor its JSON twin"))
-    (let [fx (events/move-fx {:kanban/entry {:content {:task-type "kanban" :status "todo"} :tags []}
-                              :kanban/project-id "p"}
-                             [:kanban/move {:task-id "t" :new-status "todo"
-                                            :reset-context false}])
-          content (get-in fx [:kanban/facade-update :payload :content])]
-      (is (false? (:reset-context content)))
-      (is (not (contains? content :reset-context-at))))))
+                             [:kanban/move {:task-id "t" :new-status "review"
+                                            :clear-reset-context? true}])
+          c  (get-in fx [:kanban/facade-update :payload :content])]
+      (is (not (contains? c :reset-context)))
+      (is (not (contains? c :reset-context-at)))
+      (is (not (contains? c "reset-context")) "nor its JSON twin")))
+  (testing "a user move WITH a flag keeps the flag, the stamp is not cleared"
+    (let [c (move-content stamped {:new-status "review" :reset-context true
+                                   :clear-reset-context? true})]
+      (is (true? (:reset-context c)))
+      (is (string? (:reset-context-at c))))))
+
+(deftest the-port-transition-is-not-a-user-move
+  (testing "port/transition! hands the move :internal? true, no flag"
+    (let [seen (atom nil)]
+      (with-redefs [kanban-events/dispatch-move!
+                    (fn [p] (reset! seen p)
+                      {:ok {:kanban/facade-update {:payload {:content {:task-type "kanban" :status "done"}
+                                                            :tags ["kanban" "done"]}}}})]
+        ;; the port implements hive-spi.kanban/IKanbanWrite: call the protocol
+        ;; method the way a consumer does
+        (.transition! (port/->CoreKanban) {:task-id "t" :new-status "done"}))
+      (is (true? (:internal? @seen)) "the port's move is internal")
+      (is (nil? (:reset-context @seen)) "and carries no flag")
+      (is (false? (events/reset-context-clear? @seen nil))
+          "so no clear signal is raised: the stamp survives")))
+  (testing "a user move with no flag DOES raise the clear signal"
+    (is (true? (events/reset-context-clear? {:task-id "t" :new-status "todo"} nil)))
+    (is (false? (events/reset-context-clear? {:task-id "t" :new-status "todo"} true))
+        "a move that sets the flag clears nothing")
+    (is (false? (events/reset-context-clear? {:task-id "t" :new-status "todo" :internal? true} nil)))))
 
 ;; =============================================================================
 ;; 5. The create/update boundary accepts a valid :phase-agents and refuses a bad one
@@ -247,6 +298,62 @@
              (:phase-agents c)))
       (is (= ["phase-agents"] (get-in fx [:kanban/edit-temporal-record :data :changed]))
           "the edit audit names the field it wrote"))))
+
+(defn- run-kanban-create
+  "The consolidated `kanban create` handler with the store write recorded.
+   Answers [result call] where CALL is the mem-crud/handle-add args, the
+   `:content` a JSON string like the real one."
+  [params]
+  (let [calls (atom [])]
+    (with-redefs [hive-mcp.vectordb.kanban-facade/query-entries (fn [& _] [])
+                  hive-mcp.tools.memory.scope/get-current-project-id (fn [& _] "cwd-project")
+                  hive-mcp.tools.memory.crud/handle-add
+                  (fn [args] (swap! calls conj args) {:type "text" :text "stub-id"})]
+      [(hive-mcp.tools.consolidated.kanban/handle-kanban
+        (assoc params :command "create"))
+       (first @calls)])))
+
+(def ^:private profiles
+  {:plan {:provider :anthropic :model :opus :effort :high}
+   :review {:profile/ref :card-reviewer}})
+
+(deftest kanban-create-accepts-phase-agents-under-both-spellings
+  (doseq [[label k] [["the advertised snake param" :phase_agents]
+                     ["the kebab key" :phase-agents]]]
+    (testing label
+      (let [[result call] (run-kanban-create {:title "card" k profiles})
+            stored  (json/read-str (:content call) :key-fn keyword)]
+        (is (= "stub-id" (:text result)) "the create succeeded")
+        (is (pa/valid? (:phase-agents stored))
+            "the profile map landed in the card content, and reads back valid")
+        (is (= {:plan {:provider "anthropic" :model "opus" :effort "high"}
+                :review {:profile/ref "card-reviewer"}}
+               (pa/shape (:phase-agents stored)))
+            "JSON stores strings; the ref's lost namespace is restored on read")
+        (is (= {:p {:provider "sk-model"}} (pa/shape {:p {:provider "sk-model"}}))
+            "a non-secret name is still a name")
+        (is (nil? (pa/shape {:p {:provider "sk-ant-api03-abcdefgh12345678"}}))
+            "a credential-shaped value never stores")
+        (is (nil? (pa/shape {:p {:presets []}})) "an empty presets list never stores")
+        (is (nil? (pa/shape {:p {:presets nil}})) "a nil presets never stores")))))
+
+(deftest kanban-create-refuses-an-invalid-phase-agents-under-both-spellings
+  (doseq [[label k] [["the advertised snake param" :phase_agents]
+                     ["the kebab key" :phase-agents]]]
+    (testing label
+      (let [[result call] (run-kanban-create {:title "card" k {:plan {:bogus 1}}})]
+        (is (:isError result) "the create is refused")
+        (is (re-find #"Invalid :phase-agents" (str (:text result))) "naming the field")
+        (is (nil? call) "and nothing is written")))))
+
+(deftest kanban-create-refuses-a-credential-shaped-profile-value
+  (doseq [[label k] [["snake" :phase_agents] ["kebab" :phase-agents]]]
+    (testing label
+      (let [[result call] (run-kanban-create {:title "card" k
+                                              {:plan {:provider "sk-ant-api03-abcdefgh12345678"}}})]
+        (is (:isError result))
+        (is (re-find #"Invalid :phase-agents" (str (:text result))))
+        (is (nil? call))))))
 
 (deftest dispatch-move-refuses-a-non-boolean-reset-context
   (is (= :kanban/invalid-reset-context

@@ -150,11 +150,32 @@
   (or description
       (when (and (string? content) (not (str/blank? content))) content)))
 
+(defn phase-agents-param
+  "The :phase-agents of a kanban create/update request: the advertised snake
+   `phase_agents` param (the name in the tool schema, like every sibling),
+   else the kebab `:phase-agents` a direct Clojure caller passes (the key the
+   content map stores). nil when neither is present, so absent stays absent
+   rather than becoming an empty map."
+  [{:keys [phase_agents] :as params}]
+  (or phase_agents (:phase-agents params)))
+
+(m/=> phase-agents-param [:=> [:cat [:maybe :map]] :any])
+
+(defn reset-context-param
+  "The :reset_context of a kanban move request, in either spelling: the
+   advertised snake `reset_context`, else the kebab `:reset-context`. nil when
+   absent (a move that asks for no reset)."
+  [{:keys [reset_context] :as params}]
+  (or reset_context (:reset-context params)))
+
+(m/=> reset-context-param [:=> [:cat [:maybe :map]] :any])
+
 (defn validate-create-params!
   "Stage 1 of kanban create: reject a blank title, an unknown status or an
    invalid :phase-agents value by throwing a :validation-error ex-info. Returns
-   nil when the params are valid."
-  [{:keys [title status phase-agents]}]
+   nil when the params are valid. `phase_agents` (snake) and `:phase-agents`
+   (kebab) name the same field (see `phase-agents-param`)."
+  [{:keys [title status] :as params}]
   (when (or (nil? title) (and (string? title) (str/blank? title)))
     (throw (ex-info "Kanban task requires a non-empty title" {:type :validation-error})))
   (when (and status (not (kp/valid-status? (kp/normalize-status status))))
@@ -162,12 +183,13 @@
                          ". Must be one of " kp/valid-statuses
                          " (aliases: " (keys kp/status-enum->tag) ")")
                     {:type :validation-error})))
-  (when (and (some? phase-agents) (not (pa/valid? phase-agents)))
-    (throw (ex-info (str "Invalid :phase-agents: " (pr-str phase-agents)
-                         ". Expected a map of phase keyword -> {:provider :model :effort :presets :role}"
-                         " or {:profile/ref <keyword or memory id>}")
-                    {:type :validation-error
-                     :explain (pa/explain phase-agents)})))
+  (let [phase-agents (phase-agents-param params)]
+    (when (and (some? phase-agents) (not (pa/valid? phase-agents)))
+      (throw (ex-info (str "Invalid :phase-agents: " (pr-str phase-agents)
+                           ". Expected a map of phase keyword -> {:provider :model :effort :presets :role}"
+                           " or {:profile/ref <keyword or memory id>}")
+                      {:type :validation-error
+                       :explain (pa/explain phase-agents)}))))
   nil)
 
 (m/=> validate-create-params! [:=> [:cat :map] :nil])
@@ -290,7 +312,7 @@
                       :requires (when triple? (:requires params))
                       :establishes (when triple? (:establishes params))
                       :sha (when triple? (:sha params))
-                      :phase-agents (:phase-agents params)
+                      :phase-agents (phase-agents-param params)
                       :now (kt/kanban-timestamp)})
         tags        (create-card-tags status priority project-id
                                       (create-extra-tags (:tags params))
@@ -387,13 +409,14 @@
 
    `reset_context` is the optional boolean flag the move records on the
    card (`pred/coerce-flag` accepts a boolean or its string spelling; any
-   other value is refused as :kanban/invalid-reset-context)."
-  [{:keys [task_id new_status status id directory sha reset_context] :as params}]
+   other value is refused as :kanban/invalid-reset-context). Both spellings
+   are read (see `reset-context-param`)."
+  [{:keys [task_id new_status status id directory sha] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
         result (kanban-events/dispatch-move!
                 (merge {:task-id task-id :new-status new-status :directory directory :sha sha
-                        :reset-context reset_context}
+                        :reset-context (reset-context-param params)}
                        (claim-params params)))]
     (if (r/ok? result)
       (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
@@ -415,7 +438,7 @@
    `phase_agents` is the per-phase agent profile map the card declares;
    `reset_context` the optional boolean flag a move records on the card."
   [{:keys [task_id id new_status status title description append_description priority directory agent_id
-           add_tags remove_tags phase_agents reset_context] :as params}]
+           add_tags remove_tags] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
         tag-deltas? (or (seq add_tags) (seq remove_tags))
@@ -425,12 +448,12 @@
                  ;; and refuses a bad shape or a reserved tag
                  :add-tags add_tags :remove-tags remove_tags
                  :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
-                 :phase-agents phase_agents
+                 :phase-agents (phase-agents-param params)
                  :directory directory}
         result (if new-status
                  (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status
                                                                :sha (:sha params)
-                                                               :reset-context reset_context)
+                                                               :reset-context (reset-context-param params))
                                                         (claim-params params)))
                  (kanban-events/dispatch-edit! payload))]
     (if (r/ok? result)
@@ -452,13 +475,15 @@
    `append_description` extends the existing description without replacing it.
    `add_tags`/`remove_tags` ride the same commit as the move and the edit, so
    closing a card with a verdict tag is one call (RUN-LEDGER-3).
-   `reset_context` rides the move: the flag the card records on it."
-  [{:keys [new_status status title description append_description priority add_tags remove_tags
-           phase_agents] :as params}]
+   `reset_context` rides the move: the flag the card records on it. Both
+   spellings of phase_agents / reset_context are read (`phase-agents-param`,
+   `reset-context-param`)."
+  [{:keys [new_status status title description append_description priority add_tags remove_tags]
+    :as params}]
   (let [given? (fn [v] (and (string? v) (not (str/blank? v))))
         move?  (some given? [new_status status])
         edit?  (or (some given? [title description append_description priority])
-                   (some? phase_agents)
+                   (some? (phase-agents-param params))
                    (seq add_tags) (seq remove_tags))]
     (cond
       edit?  (edit* (cond-> params (not move?) (dissoc :new_status :status)))

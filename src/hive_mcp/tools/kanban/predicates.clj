@@ -110,6 +110,7 @@
 (m/=> reserved-tag? [:=> [:cat :any] :boolean])
 (m/=> reserved-tags [:=> [:cat :any] [:vector :string]])
 (m/=> coerce-tags [:=> [:cat :any] [:or [:maybe [:vector :string]] [:= :invalid]]])
+(m/=> coerce-flag [:=> [:cat :any] [:or [:maybe :boolean] [:= :invalid]]])
 (m/=> normalize-status [:=> [:cat [:maybe ks/StatusText]] [:maybe :string]])
 (m/=> valid-status? [:=> [:cat [:maybe ks/StatusText]] :boolean])
 (m/=> done? [:=> [:cat [:maybe ks/StatusText]] :boolean])

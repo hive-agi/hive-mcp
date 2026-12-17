@@ -55,12 +55,19 @@
        written. A guarded move into done pins the evidence sha as :closed-sha.
      * `:reset-context` (kanban update reset_context) is recorded on the card
        content by `kt/transition` — card DATA, consumed by a spawner another
-       card owns."
+       card owns. `:clear-reset-context?` is the USER-move signal: only an
+       explicit status move with no flag clears an earlier stamp; every
+       internal move (a requires withdrawal, the port's transition!) leaves
+       it standing."
   [{:keys [:kanban/entry :kanban/project-id :kanban/claim-ctx :kanban/triple-ctx]}
-   [_ {:keys [task-id new-status owner steal-claim? reset-context]}]]
+   [_ {:keys [task-id new-status owner steal-claim? reset-context clear-reset-context?]}]]
   (when (and entry (pred/kanban-entry? entry))
-    (let [{:keys [old-status new-status new-content new-tags title]}
-          (kt/transition entry new-status project-id reset-context)
+    (let [reset-ctx (cond
+                      (some? reset-context) reset-context
+                      (true? clear-reset-context?) :clear
+                      :else nil)
+          {:keys [old-status new-status new-content new-tags title]}
+          (kt/transition entry new-status project-id reset-ctx)
           verdict   (when (claim/claims-on? new-status)
                       (claim/decide (merge claim-ctx
                                            {:claim  (claim/claim-of (:content entry))
@@ -379,7 +386,7 @@
   (reset! initialized? true)
   true)
 
-(declare invalid-phase-agents-error invalid-reset-context-error)
+(declare invalid-phase-agents-error invalid-reset-context-error reset-context-clear?)
 
 (defn dispatch-move!
   "Public boundary entry point. Synchronously dispatch a move event and
@@ -388,12 +395,18 @@
 
    `event-payload` shape: {:task-id .. :new-status .. :directory ..
    :reset-context ..} — :reset-context is the optional boolean flag the move
-   records on the card (nil leaves any earlier stamp standing)."
+   records on the card. A PUBLIC move is a user move: with no flag it CLEARS
+   an earlier stamp (`:clear-reset-context?`, see `kt/compute-new-content`);
+   an internal transition goes through `move-fx` and leaves the stamp alone.
+   `:internal?` true marks a caller that is not a user move."
   [event-payload]
   (init!)
   (let [normalized (-> event-payload
                        (update :new-status pred/normalize-status)
-                       (update :reset-context pred/coerce-flag))
+                       (update :reset-context pred/coerce-flag)
+                       (update :clear-reset-context?
+                               (fn [_] (reset-context-clear? event-payload
+                                                             (:reset-context event-payload)))))
         rc (:reset-context normalized)]
     (cond
       (not (pred/valid-status? (:new-status normalized)))
@@ -505,6 +518,15 @@
          :given   given
          :explain (pa/explain given)}))
 
+(defn reset-context-clear?
+  "True when a move must CLEAR an earlier :reset-context stamp: a USER move
+   (not `:internal?`) whose request carried no `:reset-context` flag. An
+   internal transition (a requires withdrawal, the port's transition!, a
+   workflow step) leaves the stamp standing, so the flag a user move wrote
+   is never lost to bookkeeping the user did not ask for."
+  [payload flag]
+  (boolean (and (not (:internal? payload)) (nil? flag))))
+
 (defn invalid-reset-context-error
   "The Result error refusing a `:reset-context` value that is not a boolean
    (or its \"true\"/\"false\" string spelling)."
@@ -564,7 +586,8 @@
       (and pa-given? (some? pa-value) (not (pa/valid? pa-value)))
       (invalid-phase-agents-error pa-value)
 
-      (not (some given? [title description append-description priority add-tags remove-tags]))
+      (not (or (some given? [title description append-description priority add-tags remove-tags])
+               (some? pa-value)))
       (r/err :kanban/nothing-to-edit
              {:message "Edit requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags, :phase-agents"
               :task-id task-id})
@@ -596,4 +619,7 @@
 (m/=> dispatch-retag! [:=> [:cat ks/DispatchPayload] ks/Result])
 (m/=> reserved-tag-error [:=> [:cat [:sequential :string]] :map])
 (m/=> invalid-tags-error [:=> [:cat :any] :map])
+(m/=> invalid-phase-agents-error [:=> [:cat :any] :map])
+(m/=> invalid-reset-context-error [:=> [:cat :any] :map])
+(m/=> reset-context-clear? [:=> [:cat :any :any] :boolean])
 (m/=> dispatch-edit! [:=> [:cat ks/DispatchPayload] ks/Result])

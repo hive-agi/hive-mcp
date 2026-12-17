@@ -97,21 +97,26 @@
    Other transitions only update `:status`.
 
    `reset-context?` is the optional flag a move may carry (kanban update
-   reset_context): TRUE records `:reset-context true` with `:reset-context-at`,
-   FALSE records `:reset-context false` and drops the stamp, and nil (the
-   2-arity, or a move that carries no flag) CLEARS both, because the flag
-   describes THIS move — a stale true would make a spawner reset the context
-   again on a move that never asked for it. The flag is card DATA: the
-   spawner that reads it is another card's work."
+   reset_context), as a tri-state:
+     nil      KEEP whatever the card recorded. This is the default and what
+              every INTERNAL transition does (a requires withdrawal, the
+              port's transition!): a stamp written by an explicit user move
+              must survive them;
+     :clear   DROP `:reset-context` and `:reset-context-at` (a user status
+              move that carries no flag: the flag describes THAT move);
+     true     record `:reset-context true` + `:reset-context-at` now;
+     false    record `:reset-context false`, no stamp.
+   The flag is card DATA: the spawner that reads it is another card's work."
   ([content new-status] (compute-new-content content new-status nil))
   ([content new-status reset-context?]
-   (let [now  (kanban-timestamp)
-         set+ (fn [c k v] (-> c (dissoc (name k)) (assoc k v)))
+   (let [now   (kanban-timestamp)
+         set+  (fn [c k v] (-> c (dissoc (name k)) (assoc k v)))
          clear (fn [c] (dissoc c :reset-context :reset-context-at
                                (name :reset-context) (name :reset-context-at)))
-         base (cond-> (set+ (clear (or content {})) :status new-status)
-                (= new-status "doing") (set+ :started now)
-                (= new-status "done")  (set+ :completed now))]
+         base  (cond-> (set+ (if (= :clear reset-context?) (clear (or content {})) (or content {}))
+                             :status new-status)
+                 (= new-status "doing") (set+ :started now)
+                 (= new-status "done")  (set+ :completed now))]
      (case reset-context?
        true  (-> base (set+ :reset-context true) (set+ :reset-context-at now))
        false (set+ base :reset-context false)

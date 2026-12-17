@@ -37,14 +37,16 @@
    a move the card-triple guard refuses (`events/move-fx`), answers that
    refusal alone: neither half is written. `:sha` names the commit a move
    into done is judged on. `:reset-context` is the optional flag the MOVE
-   records on the card (`kt/transition`). Returns nil for a missing or
-   non-kanban entry."
+   records on the card (`kt/transition`); `:clear-reset-context?` (set by a
+   USER move that carries no flag, see `events/dispatch-move!`) clears an
+   earlier stamp. Returns nil for a missing or non-kanban entry."
   [{:keys [:kanban/entry] :as coeffects}
    [_ {:keys [task-id new-status title description append-description priority agent-id owner steal-claim?
-              add-tags remove-tags sha reset-context phase-agents]}]]
+              add-tags remove-tags sha reset-context clear-reset-context? phase-agents]}]]
   (when-let [move (events/move-fx coeffects [:kanban/move {:task-id task-id :new-status new-status
                                                            :owner owner :steal-claim? steal-claim?
-                                                           :sha sha :reset-context reset-context}])]
+                                                           :sha sha :reset-context reset-context
+                                                           :clear-reset-context? clear-reset-context?}])]
     (if (or (:kanban/claim-refused move) (:kanban/triple-refused move))
       move
       (let [{moved-content :content moved-tags :tags}
@@ -136,6 +138,10 @@
         normalized  (-> event-payload
                         (update :new-status pred/normalize-status)
                         (assoc :reset-context flag
+                               ;; an update IS a user move: no flag clears an
+                               ;; earlier stamp (see kt/compute-new-content)
+                               :clear-reset-context? (and (nil? flag)
+                                                          (not (:internal? event-payload)))
                                :add-tags add-tags :remove-tags remove-tags))
         reserved    (when-not (some #{:invalid} [add-tags remove-tags])
                       (pred/reserved-tags (concat add-tags remove-tags)))]
