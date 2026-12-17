@@ -2,8 +2,10 @@
   "Evidence-driven, read-only diagnostics for one live IAddon.
 
    The doctor composes hive-addon's manifest/solver/contract seams with the
-   hive-mcp registry and Emacs extension port. Stage failures are evidence, not
-   transport failures: a completed diagnostic returns (r/ok report) with
+   hive-mcp registry and the :vessel :dispatch editor capability (Emacs
+   feature probes are the closed op :editor/feature?, never evaluated elisp).
+   Stage failures are evidence, not transport failures: a completed
+   diagnostic returns (r/ok report) with
    :ok? false. Only invalid input or an invalid report shape returns r/err.
 
    Live lifecycle state is never mutated. In particular, the doctor does not
@@ -17,10 +19,10 @@
             [hive-addon.schema :as addon-schema]
             [hive-dsl.result :as r]
             [hive-mcp.addons.core :as registry]
-            [hive-mcp.spi.emacs :as emacs]
             [malli.core :as m]
             [malli.error :as me]
-            [hive-addon.wire :as wire])
+            [hive-addon.wire :as wire]
+            [hive-spi.editor.services :as svc])
   (:import [java.io PushbackReader]
            [java.time Instant]))
 
@@ -93,6 +95,8 @@
   [xs]
   (->> xs (sort-by str) vec))
 
+(m/=> ordered [:=> [:cat [:maybe [:or [:sequential :any] [:set :any]]]] [:vector :any]])
+
 (defn- manifest-evidence
   "Select non-secret manifest fields. :addon/config is intentionally omitted."
   [spec]
@@ -106,6 +110,12 @@
 (defn- throwable-message
   [^Throwable t]
   (or (ex-message t) (.getName (class t))))
+
+(def ^:private AThrowable
+  [:fn {:gen/fmap (fn [_] (ex-info "boom" {})) :gen/schema :nil}
+   #(instance? Throwable %)])
+
+(m/=> throwable-message [:=> [:cat AThrowable] :string])
 
 (defn- stage
   [stage-name status summary evidence]
@@ -285,6 +295,46 @@
           (update :errors conj
                   (str "source file limit exceeded: " max-source-files)))))))
 
+(defn- read-deps-file
+  "Boundary: read DEPS-FILE as EDN (never evaluating it). `{:value form}` when
+   it parses, `{:error msg}` when it is missing or unreadable."
+  [^java.io.File deps-file]
+  (if (.isFile deps-file)
+    (try
+      {:value (binding [*read-eval* false]
+                (edn/read-string (slurp deps-file)))}
+      (catch Throwable t
+        {:error (str "deps.edn: " (throwable-message t))}))
+    {:error "deps.edn not found"}))
+
+(defn- project-boundary-evidence
+  "Pure: the stage fragment for a scanned project. FAIL when any forbidden
+   dependency or source namespace was found, or any scan step errored."
+  [root deps-file deps-read dependency-findings source-scan]
+  (let [scan-errors (cond-> (vec (:errors source-scan))
+                      (:error deps-read) (conj (:error deps-read)))
+        fail? (or (seq dependency-findings)
+                  (seq (:findings source-scan))
+                  (seq scan-errors))]
+    {:status (if fail? :fail :pass)
+     :evidence {:directory (.getPath ^java.io.File root)
+                :deps-file (.getPath ^java.io.File deps-file)
+                :source-file-count (:source-file-count source-scan)
+                :forbidden-dependencies dependency-findings
+                :forbidden-source-namespaces (vec (:findings source-scan))
+                :scan-errors scan-errors}}))
+
+(defn- scan-project-root
+  "Boundary: scan the existing directory ROOT (deps.edn + src/ ns forms)."
+  [^java.io.File root]
+  (let [deps-file (io/file root "deps.edn")
+        deps-read (read-deps-file deps-file)
+        dependency-findings (if-let [deps (:value deps-read)]
+                              (coordinate-findings deps)
+                              [])]
+    (project-boundary-evidence root deps-file deps-read dependency-findings
+                               (scan-source-boundaries root))))
+
 (defn scan-project-boundary
   "Read-only scan of a Clojure addon project.
 
@@ -297,34 +347,11 @@
      :evidence {:reason "directory was not supplied"}}
     (try
       (let [root (.getCanonicalFile (io/file directory))]
-        (if-not (.isDirectory root)
+        (if (.isDirectory root)
+          (scan-project-root root)
           {:status :fail
            :evidence {:directory (.getPath root)
-                      :scan-errors ["directory does not exist"]}}
-          (let [deps-file (io/file root "deps.edn")
-                deps-read (if (.isFile deps-file)
-                            (try
-                              {:value (binding [*read-eval* false]
-                                        (edn/read-string (slurp deps-file)))}
-                              (catch Throwable t
-                                {:error (str "deps.edn: " (throwable-message t))}))
-                            {:error "deps.edn not found"})
-                dependency-findings (if-let [deps (:value deps-read)]
-                                      (coordinate-findings deps)
-                                      [])
-                source-scan (scan-source-boundaries root)
-                scan-errors (cond-> (vec (:errors source-scan))
-                              (:error deps-read) (conj (:error deps-read)))
-                fail? (or (seq dependency-findings)
-                          (seq (:findings source-scan))
-                          (seq scan-errors))]
-            {:status (if fail? :fail :pass)
-             :evidence {:directory (.getPath root)
-                        :deps-file (.getPath deps-file)
-                        :source-file-count (:source-file-count source-scan)
-                        :forbidden-dependencies dependency-findings
-                        :forbidden-source-namespaces (vec (:findings source-scan))
-                        :scan-errors scan-errors}})))
+                      :scan-errors ["directory does not exist"]}}))
       (catch Throwable t
         {:status :fail
          :evidence {:directory directory
@@ -464,21 +491,33 @@
          vec)))
 
 (defn- feature-probe
-  [feature timeout-ms emacs-eval-fn]
+  "Ask the vessel whether FEATURE is loaded, through the closed probe op
+   {:op :editor/feature? :feature FEATURE} on (svc/invoke :vessel :dispatch).
+   No elisp is built here: the vessel addon lowers the op. With no vessel
+   registered the failure envelope reads as unreachable with its error as
+   evidence. A vessel that answers but has no :editor/* translator is
+   reachable and reported :unsupported?, so the finding names the real cause.
+   The name gate matches the translator's: same charset, at most 256 chars."
+  [feature timeout-ms]
   (if-not (and (string? feature)
+               (<= (count feature) 256)
                (re-matches #"[A-Za-z0-9][A-Za-z0-9+*./_:@~-]*" feature))
     {:feature (str feature)
      :reachable? false
      :loaded? false
      :error "invalid Emacs feature symbol"}
     (try
-      (let [{:keys [success result error timed-out]} (emacs-eval-fn
-                                                      (format "(featurep '%s)" feature)
-                                                      timeout-ms)
-            loaded? (and success (= "t" (str/trim (str result))))]
+      (let [{:keys [success result error timed-out]}
+            (svc/invoke :vessel :dispatch
+                        {:op :editor/feature? :feature feature}
+                        timeout-ms)
+            loaded? (and success (= "t" (str/trim (str result))))
+            unsupported? (and (map? error)
+                              (= :unsupported (:failure/reason error)))]
         (cond-> {:feature feature
-                 :reachable? (boolean success)
+                 :reachable? (boolean (or success unsupported?))
                  :loaded? (boolean loaded?)}
+          unsupported? (assoc :unsupported? true)
           timed-out (assoc :timed-out? true)
           (and (not loaded?) error) (assoc :error (str error))))
       (catch Throwable t
@@ -489,12 +528,12 @@
          :class (.getName (class t))}))))
 
 (defn- emacs-stage
-  [input spec emacs-eval-fn]
+  [input spec]
   (let [features (feature-names input spec)]
     (if (empty? features)
       (skipped :emacs-features "no Emacs feature expectations were declared")
       (let [timeout-ms (:timeout-ms input 3000)
-            probes (mapv #(feature-probe % timeout-ms emacs-eval-fn) features)
+            probes (mapv #(feature-probe % timeout-ms) features)
             pass? (every? :loaded? probes)]
         (stage :emacs-features
                (if pass? :pass :fail)
@@ -507,10 +546,6 @@
 ;; -----------------------------------------------------------------------------
 ;; Composition root
 ;; -----------------------------------------------------------------------------
-
-(defn- default-emacs-eval
-  [code timeout-ms]
-  (emacs/eval-elisp-with-timeout code timeout-ms))
 
 (def ^:private default-ports
   {:discover-fn mount/discover-specs
@@ -526,15 +561,16 @@
    :capabilities-fn (fn [addon] (addon/capabilities addon))
    :addon-id-fn (fn [addon] (addon/addon-id addon))
    :addon-type-fn (fn [addon] (addon/addon-type addon))
-   :emacs-eval-fn default-emacs-eval
    :now-fn #(Instant/now)})
 
 (defn run-doctor
   "Run all addon doctor stages and return a hive-dsl Result.
 
    The optional ports map is a DIP seam for deterministic tests and alternate
-   hosts. A diagnostic finding is represented by report :ok? false inside an
-   r/ok; r/err is reserved for invalid input/report contracts."
+   hosts. The Emacs feature probes are not a port here: they go through the
+   :vessel :dispatch capability of hive-spi.editor.services, which is itself
+   the seam. A diagnostic finding is represented by report :ok? false inside
+   an r/ok; r/err is reserved for invalid input/report contracts."
   ([input] (run-doctor input {}))
   ([input port-overrides]
    (if-not (valid-input? input)
@@ -543,7 +579,7 @@
              :explanation (me/humanize (m/explain DoctorInput input))})
      (let [{:keys [discover-fn solve-fn resolve-constructor-fn scan-project-fn
                    get-entry-fn validate-addon-fn health-fn capabilities-fn
-                   addon-id-fn addon-type-fn emacs-eval-fn now-fn]}
+                   addon-id-fn addon-type-fn now-fn]}
            (merge default-ports port-overrides)
            addon-id (:addon-id input)
            {:keys [spec specs] discovery :stage}
@@ -556,7 +592,7 @@
                                     validate-addon-fn health-fn)
                    (capability-stage addon-id spec get-entry-fn capabilities-fn
                                      addon-id-fn addon-type-fn)
-                   (emacs-stage input spec emacs-eval-fn)]
+                   (emacs-stage input spec)]
            counts (frequencies (map :status stages))
            report {:report/type :addon-doctor
                    :schema-version 1
@@ -576,3 +612,39 @@
          (r/err :addon-doctor/invalid-report
                 {:message "Addon doctor produced an invalid report"
                  :explanation (me/humanize (m/explain DoctorReport report))}))))))
+
+;; -----------------------------------------------------------------------------
+;; Contracts
+;; -----------------------------------------------------------------------------
+
+(def ScanFragment
+  "`scan-project-boundary` answer: a stage fragment."
+  [:map
+   [:status [:enum :pass :fail :skip]]
+   [:evidence [:map {:closed false}]]])
+
+(def DoctorResult
+  "`run-doctor` answer, a hive-dsl Result: the report under :ok, or the
+   refusal under :error (invalid input, or a report that broke its own
+   contract). A diagnostic FINDING is `{:ok {... :ok? false}}`, never an err."
+  [:or
+   [:map [:ok DoctorReport]]
+   [:map [:error :keyword] [:message {:optional true} :string]
+    [:explanation {:optional true} :any]]])
+
+(def Ports
+  "Port overrides for `run-doctor`: any subset of the default ports."
+  [:map-of :keyword [:fn {:gen/elements [identity]} ifn?]])
+
+(m/=> report-valid? [:=> [:cat :any] :boolean])
+
+(m/=> scan-project-boundary [:=> [:cat [:maybe :string]] ScanFragment])
+
+(m/=> run-doctor
+      [:function
+       [:=> [:cat :any] DoctorResult]
+       [:=> [:cat :any Ports] DoctorResult]])
+
+(malli.core/=> forbidden-host-lib? [:=> #:provenance{:kind :inferred-static, :source "hive-carto.candidate.mallify.static"} [:cat :any] :boolean])
+
+(m/=> stage [:=> [:cat StageName [:enum :pass :fail :skip] :string [:maybe :map]] Stage])

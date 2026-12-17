@@ -23,8 +23,10 @@
             [hive-mcp.server.lifecycle :as lifecycle]
             [hive-mcp.dns.result :as result]
             [clojure.core.async :as async]
+            [malli.core :as m]
             [taoensso.timbre :as log]
-            [hive-mcp.system.sweep-coordinator :as sweep-coordinator]))
+            [hive-mcp.system.sweep-coordinator :as sweep-coordinator]
+            [hive-mcp.extensions.soft :as ext-soft]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -36,13 +38,14 @@
 (defmethod ig/init-key :hive/hot-reload
   [_ config]
   (log/info ":hive/hot-reload init — starting hot-reload watcher" config)
-  ;; server-context-atom is needed for MCP auto-heal after reload.
-  ;; We create a local atom here — :hive/mcp-stdio will populate it later.
-  (let [server-context-atom (atom nil)
-        project-config      (lifecycle/read-project-config)]
+  ;; The auto-heal listener reads THE server context (server.core's
+  ;; server-context-atom) through its var on every reload event; nothing is
+  ;; captured here. The component hands that same atom to :hive/mcp-stdio,
+  ;; which wires its context into it (nil when server.core is not loaded).
+  (let [project-config (lifecycle/read-project-config)]
     (result/rescue nil
-      (init/init-hot-reload-watcher! server-context-atom project-config))
-    {:server-context-atom server-context-atom
+      (init/init-hot-reload-watcher! project-config))
+    {:server-context-atom (init/server-context-atom)
      :status              :running}))
 
 (defmethod ig/halt-key! :hive/hot-reload
@@ -97,6 +100,63 @@
       (log/info ":hive/housekeeping stopped"))))
 
 ;; =============================================================================
+;; :hive/await-registry — Parked awaiter registry, restored at boot
+;; =============================================================================
+;; Every awaiter is persisted, but nothing restored them until somebody
+;; happened to call `swarm await list`: a restart while a ling was parked left
+;; the wait asleep, deadlines that passed during the downtime never fired, and
+;; a wake that was mid-resume was never re-driven. This key is that boot hook
+;; (review B4), and its halt releases the single-writer lock so a restart in
+;; the same JVM can take it again.
+;;
+;; Resolved by symbol: the wake context is a tool surface, not a kernel
+;; dependency, and a build without it must still boot.
+
+(defn- resolve-soft
+  "The var `sym` resolves to, or nil when the namespace is not in this build."
+  [sym]
+  (ext-soft/resolve-soft sym))
+
+(defmethod ig/init-key :hive/await-registry
+  [_ config]
+  (log/info ":hive/await-registry init — restoring parked awaiters" config)
+  (let [boot!      (resolve-soft 'hive-mcp.await.registry/boot!)
+        shut!      (resolve-soft 'hive-mcp.await.registry/shutdown-process!)
+        install!   (resolve-soft 'hive-mcp.await.ling-events/install!)
+        uninstall! (resolve-soft 'hive-mcp.await.ling-events/uninstall!)
+        report     (when boot!
+                     (try (boot!)
+                          (catch Throwable t
+                            (log/warn t ":hive/await-registry — boot restore failed (non-fatal)")
+                            nil)))
+        ;; The :parked listener arms a parked ling's awaiter and cancels the
+        ;; pending awaiters of a ling that ended any other way. Installed even
+        ;; when the restore failed: the registry still answers lazily.
+        listener   (when (and boot! install!)
+                     (try (install!)
+                          (catch Throwable t
+                            (log/warn t ":hive/await-registry — ling-event listener not installed (non-fatal)")
+                            nil)))]
+    (when-not boot!
+      (log/info ":hive/await-registry — no await context in this build; nothing to restore"))
+    {:shutdown!            shut!
+     :uninstall-listener!  (when listener uninstall!)
+     :listener             listener
+     :report               report
+     :status               (cond (nil? boot!)                        :absent
+                                 (contains? (or report {}) :loaded)   :restored
+                                 :else                               :failed)}))
+
+(defmethod ig/halt-key! :hive/await-registry
+  [_ state]
+  (when-let [uninstall! (:uninstall-listener! state)]
+    (result/rescue nil (uninstall!)))
+  (when (and (:shutdown! state) (not= :absent (:status state)))
+    (log/info ":hive/await-registry halt — releasing the registry and its lock")
+    (result/rescue nil ((:shutdown! state)))))
+
+
+;; =============================================================================
 ;; :hive/sweep-coordinator — ISweepable registry heartbeat
 ;; =============================================================================
 
@@ -114,7 +174,8 @@
     ;; reasons. That is not a design, it is how it happens to work today.
     (doseq [sweeper-ns '[hive-mcp.system.sweepers.orphan-channel
                          hive-mcp.system.sweepers.async-result
-                         hive-mcp.system.sweepers.heap-pressure]]
+                         hive-mcp.system.sweepers.heap-pressure
+                         hive-mcp.system.sweepers.orphan-edge]]
       (require sweeper-ns))
     ;; ONE OWNER PER SWEEP, enforced at the REGISTRATION SITE, not here.
     ;; :hive/housekeeping owns terminal liveness on its own 5 minute timer, so
@@ -169,6 +230,36 @@
 ;;   halt-key! is a no-op — keepalive handles shutdown signaling.
 ;; =============================================================================
 
+(def stdio-surface-id
+  "The id the stdio context's tool table is registered under as a live tool
+   surface (hive-mcp.server.routes/register-surface!)."
+  :mcp-stdio)
+
+(defn register-stdio-surface!
+  "Register CONTEXT's :tools atom as the :mcp-stdio tool surface, so every
+   refresh (reactive evict/activate as well as a hot reload) installs the one
+   advertised table into it. REGISTER! is routes/register-surface!, injected
+   for tests. Returns the surface id, nil when the context has no :tools atom.
+   Notify the connected client through JSON-RPC after a changed table installs."
+  [register! context]
+  (when-let [tools-atom (:tools context)]
+    (register! stdio-surface-id
+               {:surface/kind :tools-atom
+                :surface/tools-atom tools-atom
+                :surface/notify! (fn []
+                                   (when-let [server (:server context)]
+                                     ((requiring-resolve 'jsonrpc4clj.server/send-notification)
+                                      server "notifications/tools/list_changed" {})))})))
+
+;; answers REGISTER!'s answer: the surface id for routes/register-surface!;
+;; nil when the context carries no :tools atom
+(m/=> register-stdio-surface!
+  [:=> [:cat [:fn {:gen/elements [(fn [id _surface] id)]} ifn?]
+        [:maybe [:map [:tools {:optional true}
+                       [:maybe [:fn {:gen/schema :nil :gen/fmap (fn [_] (atom {}))}
+                                #(instance? clojure.lang.IAtom %)]]]]]]
+   :any])
+
 (defmethod ig/init-key :hive/mcp-stdio
   [_ {:keys [hot-reload] :as _config}]
   (log/info ":hive/mcp-stdio init — building MCP server spec and starting stdio server")
@@ -177,17 +268,26 @@
         (try
           (let [;; Require at init time — these may not be loaded in K8s profiles
                 routes-ns   (requiring-resolve 'hive-mcp.server.routes/build-server-spec)
+                register!   (requiring-resolve 'hive-mcp.server.routes/register-surface!)
                 io-server   (requiring-resolve 'io.modelcontext.clojure-sdk.stdio-server/stdio-server)
                 create-ctx! (requiring-resolve 'io.modelcontext.clojure-sdk.server/create-context!)
                 start!      (requiring-resolve 'jsonrpc4clj.server/start)
                 spec        (assoc (routes-ns) :server-id server-id)
                 log-ch      (async/chan (async/sliding-buffer 20))
                 server      (io-server {:log-ch log-ch})
-                context     (assoc (create-ctx! spec) :server server)]
+                ;; MCP-CONCURRENT-REQUESTS: request handlers run on a bounded
+                ;; executor, not on jsonrpc4clj's read loop, so one stuck call
+                ;; no longer holds later requests or $/cancelRequest.
+                attach      (requiring-resolve 'hive-mcp.server.request-offload/attach)
+                get-cfg     (requiring-resolve 'hive-mcp.config.core/get-in-config)
+                context     (attach (assoc (create-ctx! spec) :server server)
+                                    (result/rescue nil (get-cfg [:server :request-concurrency])))]
             ;; Wire server context into hot-reload for MCP auto-heal after reload
             (when-let [ctx-atom (:server-context-atom hot-reload)]
               (reset! ctx-atom context)
               (log/info ":hive/mcp-stdio — server context wired to :hive/hot-reload"))
+            ;; One live tool surface: reactive refreshes reach stdio from boot on.
+            (register-stdio-surface! register! context)
             ;; Start JSON-RPC server — returns a join promise (derefable)
             (let [join (start! server context)]
               (log/info ":hive/mcp-stdio — stdio server started, server-id:" server-id)
@@ -203,10 +303,14 @@
   [_ state]
   (when (= :running (:status state))
     (log/info ":hive/mcp-stdio halt — closing log channel")
+      (when-let [detach! (requiring-resolve 'hive-mcp.server.request-offload/detach!)]
+        (detach! (:context state)))
     ;; Close the log channel. The actual stdio server shutdown is driven by
     ;; keepalive delivering :shutdown (which races the join promise).
     ;; We don't System/exit here — that's the caller's decision.
     (result/rescue nil
+      (when-let [unregister! (requiring-resolve 'hive-mcp.server.routes/unregister-surface!)]
+        (unregister! stdio-surface-id))
       (when-let [ch (:log-ch state)]
         (async/close! ch))
       (log/info ":hive/mcp-stdio halted"))))

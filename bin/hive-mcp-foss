@@ -166,8 +166,8 @@ wait_for "Chroma" "$CHROMA_HOST" "$CHROMA_PORT" || true
 check_ollama || true
 
 log "starting nREPL on :$HIVE_NREPL_PORT"
-log "register with your MCP client, e.g.:"
-log "  claude mcp add hive -- $REPO_ROOT/bin/hive-mcp-foss"
+log "clients connect through bb-mcp, never to this launcher directly:"
+log "  <your bb-mcp checkout>/bb-mcp setup   (or: hive setup); verify: bb-mcp setup --check"
 
 # --- starter pack ----------------------------------------------------------
 #

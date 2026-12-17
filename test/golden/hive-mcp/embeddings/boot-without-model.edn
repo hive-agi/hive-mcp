@@ -1,0 +1,8 @@
+{:endpoint-a
+ {:returned true,
+  :service {:initialized? true, :global-fallback? false},
+  :provider? false},
+ :endpoint-b
+ {:returned true,
+  :service {:initialized? true, :global-fallback? false},
+  :provider? false}}

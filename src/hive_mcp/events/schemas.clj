@@ -44,8 +44,8 @@
    them loosely as fn? doesn't work with malli's registry by default."
   [:map
    [:id :keyword]
-   [:before {:optional true} [:fn fn?]]
-   [:after {:optional true} [:fn fn?]]
+   [:before {:optional true} [:fn {:gen/elements [(fn [context] context)]} fn?]]
+   [:after {:optional true} [:fn {:gen/elements [(fn [context] context)]} fn?]]
    [:comment {:optional true} :string]])
 
 ;; =============================================================================
@@ -183,6 +183,12 @@
    [:message :string]
    [:context {:optional true} :map]])
 
+;; Compiled once: m/validate on a schema form rebuilds the validator on every
+;; call (~5 us for Event vs ~0.5 us compiled). Explain stays on the failure path.
+(def ^:private event-valid? (m/validator Event))
+(def ^:private interceptor-valid? (m/validator Interceptor))
+(def ^:private context-valid? (m/validator Context))
+
 ;; =============================================================================
 ;; Validation Functions
 ;; =============================================================================
@@ -196,11 +202,13 @@
    Returns: event (for threading)
    Throws: ExceptionInfo with :event and :error keys"
   [event]
-  (when-not (m/validate Event event)
+  (when-not (event-valid? event)
     (throw (ex-info "Invalid event format: event must be a vector with keyword first"
                     {:event event
                      :error (me/humanize (m/explain Event event))})))
   event)
+
+(m/=> validate-event! [:=> [:cat :any] Event])
 
 (defn validate-interceptor!
   "Validate an interceptor map. Throws ex-info on invalid format.
@@ -211,11 +219,17 @@
    Returns: interceptor (for threading)
    Throws: ExceptionInfo with :interceptor and :error keys"
   [interceptor]
-  (when-not (m/validate Interceptor interceptor)
+  (when-not (interceptor-valid? interceptor)
     (throw (ex-info "Invalid interceptor format: must be map with :id keyword"
                     {:interceptor interceptor
                      :error (me/humanize (m/explain Interceptor interceptor))})))
   interceptor)
+
+(m/=> validate-interceptor! [:=> [:cat :any]
+                              [:map [:id :keyword]
+                               [:before {:optional true} [:fn {:gen/elements [identity]} fn?]]
+                               [:after {:optional true} [:fn {:gen/elements [identity]} fn?]]
+                               [:comment {:optional true} :string]]])
 
 (defn validate-context!
   "Validate an execution context. Throws ex-info on invalid format.
@@ -226,38 +240,48 @@
    Returns: context (for threading)
    Throws: ExceptionInfo with :context and :error keys"
   [context]
-  (when-not (m/validate Context context)
+  (when-not (context-valid? context)
     (throw (ex-info "Invalid context format"
                     {:context (select-keys context [:coeffects :effects])
                      :error (me/humanize (m/explain Context context))})))
   context)
+
+(m/=> validate-context! [:=> [:cat :any] Context])
 
 (defn valid-event?
   "Check if event is valid without throwing.
    
    Returns: boolean"
   [event]
-  (m/validate Event event))
+  (event-valid? event))
+
+(m/=> valid-event? [:=> [:cat :any] :boolean])
 
 (defn valid-interceptor?
   "Check if interceptor is valid without throwing.
    
    Returns: boolean"
   [interceptor]
-  (m/validate Interceptor interceptor))
+  (interceptor-valid? interceptor))
+
+(m/=> valid-interceptor? [:=> [:cat :any] :boolean])
 
 (defn explain-event
   "Get human-readable explanation of why event is invalid.
    
    Returns: nil if valid, humanized error otherwise"
   [event]
-  (when-not (m/validate Event event)
+  (when-not (event-valid? event)
     (me/humanize (m/explain Event event))))
+
+(m/=> explain-event [:=> [:cat :any] [:maybe [:or :map [:vector :any]]]])
 
 (defn explain-interceptor
   "Get human-readable explanation of why interceptor is invalid.
    
    Returns: nil if valid, humanized error otherwise"
   [interceptor]
-  (when-not (m/validate Interceptor interceptor)
+  (when-not (interceptor-valid? interceptor)
     (me/humanize (m/explain Interceptor interceptor))))
+
+(m/=> explain-interceptor [:=> [:cat :any] [:maybe [:or :map [:vector :any]]]])

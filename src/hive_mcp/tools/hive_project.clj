@@ -12,15 +12,18 @@
    - :watch-dirs - directories to watch for hot-reload
    - :hot-reload - enabled by default for Clojure
    - :presets-path - project-local presets directory"
-  (:require [hive-mcp.tools.core :refer [mcp-json mcp-error]]
+  (:require [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
             [hive-spi.editor.services :as svc]
-            [hive-mcp.agent.context :as ctx]
+            [hive-mcp.context.request :as ctx]
+            [hive-mcp.tools.project-local :as local]
             [hive-mcp.config.core :as config]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
+            [clojure.java.shell :as shell]
             [hive-mcp.dns.result :refer [rescue]]
             [clojure.string :as str]
-            [taoensso.timbre :as log])
+            [taoensso.timbre :as log]
+            [malli.core :as m])
   (:import [java.security MessageDigest]
            [java.time Instant]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -157,6 +160,8 @@
                                  v))
                   "}")
     :else (pr-str v)))
+
+(m/=> format-edn-value [:=> [:cat :any] :string])
 
 (defn- generate-edn-content
   "Generate .hive-project.edn content as formatted string.
@@ -304,6 +309,41 @@
 ;; Startup Scan: Find and Generate Missing .hive-project.edn
 ;; =============================================================================
 
+(defn implicit-write-verdict
+  "Pure: may an IMPLICIT write (the startup scan, no explicit request) put a
+   new file at PATH inside DIR?
+
+   A new `.hive-project.edn` in a git work tree is an UNTRACKED file, so git
+   status turns dirty and a release fast-forward or a hot reload is blocked
+   until a human reverts it (card 20261215162546-58414791). An implicit
+   write is therefore allowed only when it cannot dirty a checkout: the file
+   is git-ignored there, or DIR is not a git work tree at all. An explicit
+   request (`project generate`, `generate-hive-project-headless!`) writes
+   regardless — that is the human asking."
+  [{:keys [in-worktree? ignored?]}]
+  (if (and in-worktree? (not ignored?))
+    {:write? false :reason "would-dirty"}
+    {:write? true}))
+
+(m/=> implicit-write-verdict
+      [:=> [:cat [:map [:in-worktree? :boolean] [:ignored? :boolean]]]
+       [:map [:write? :boolean] [:reason {:optional true} :string]]])
+
+(defn- git-probe
+  "Run git ARGS in DIR through the CLI; {:exit :out}. exit -1 when git cannot
+   start. Never throws."
+  [dir args]
+  (try
+    (let [{:keys [exit out]} (apply shell/sh (concat ["git" "-C" (str dir)] args))]
+      {:exit (if (integer? exit) exit -1) :out (str (or out ""))})
+    (catch Exception _ {:exit -1 :out ""})))
+
+(defn- implicit-write-verdict* [dir]
+  (let [in-worktree? (zero? (:exit (git-probe dir ["rev-parse" "--is-inside-work-tree"])))
+        ignored? (and in-worktree?
+                      (zero? (:exit (git-probe dir ["check-ignore" "-q" ".hive-project.edn"]))))]
+    (implicit-write-verdict {:in-worktree? in-worktree? :ignored? ignored?})))
+
 (defn- find-git-dirs-without-edn
   "Walk project-roots and find directories containing .git but no .hive-project.edn.
    Only scans one level deep (direct children of project-roots).
@@ -338,7 +378,12 @@
             results (doall
                      (for [dir dirs]
                        (let [path (.getAbsolutePath dir)
-                             result (generate-hive-project-headless! path)]
+                             verdict (implicit-write-verdict* path)
+                             result (if (:write? verdict)
+                                      (generate-hive-project-headless! path)
+                                      {:skipped true
+                                       :reason (:reason verdict)
+                                       :path path})]
                          (merge {:directory path} result))))
             generated (count (filter :success results))
             skipped (count (filter :skipped results))
@@ -358,19 +403,53 @@
 ;; Projectile Integration
 ;; =============================================================================
 
+(def ^:private local-type-aliases
+  "project-local's project type -> this namespace's :project-type vocabulary
+   (the one :watch-dirs and :hot-reload are keyed on). A Clojure deps project
+   is :clojure-cli here, so an editor-free generation keeps hot-reload on."
+  {"clojure-deps"    "clojure-cli"
+   "leiningen"       "lein"
+   "python-pyproject" "python"
+   "shadow-cljs"     "shadow-cljs"
+   "npm"             "npm"
+   "cargo"           "cargo"
+   "go-mod"          "go-mod"
+   "maven"           "maven"
+   "gradle"          "gradle"
+   "make"            "make"
+   "docker"          "generic"
+   "git"             "generic"
+   "generic"         "generic"})
+
+(defn local-type->project-type
+  "Pure: project-local's type string in hive-project's project-type vocabulary."
+  [t]
+  (or (get local-type-aliases (str t)) "generic"))
+
+(m/=> local-type->project-type [:=> [:cat :any] :string])
+
 (defn- get-projectile-info
-  "Get project info from Projectile via the editor vessel.
-   Emits the :project/info hive-vessel op (with the optional :directory
-   binding) and dispatches it through the :vessel :dispatch capability.
-   Returns {:name \"...\" :root \"...\" :type \"...\"} or nil on error —
-   including when no vessel is registered (unavailable envelope)."
+  "Project info of DIRECTORY: {:name :root :type ...}.
+
+   The editor vessel answers first (projectile, when Emacs runs, emits the
+   :project/info op). When no editor ran it (no vessel, no daemon, the bridge
+   did not load), the editor-free twin `hive-mcp.tools.project-local/info-map`
+   answers from git, the filesystem and the project's marker files, in the
+   same shape, so generation works with no editor at all. An editor that
+   answered, even with an error, still wins."
   [directory]
   (let [op (cond-> {:op :project/info}
              directory (assoc :directory directory))
-        {:keys [success result]} (svc/invoke :vessel :dispatch op 5000)]
-    (when success
-      (rescue nil
-              (json/read-str result :key-fn keyword)))))
+        vessel (svc/invoke :vessel :dispatch op 5000)
+        {:keys [success result]} vessel]
+    (cond
+      success (rescue nil (json/read-str result :key-fn keyword))
+      (local/editor-absent? vessel)
+      (do (log/info "project-info: no editor answered, using the local backend"
+                    {:directory directory})
+          (let [info (local/info-map op)]
+            (assoc info :type (local-type->project-type (:type info)))))
+      :else nil)))
 
 ;; =============================================================================
 ;; Handler
@@ -438,6 +517,38 @@
 
       ;; No projectile info available
       (mcp-error "Could not detect project. Ensure directory is a valid project root."))))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def ProjectType
+  "Every project type detect-project-type-native can name."
+  (into [:enum "generic"] (distinct (map second marker-file->type))))
+
+(def HeadlessGeneration
+  "generate-hive-project-headless!'s verdict; nil when the generation threw."
+  [:maybe
+   [:or
+    [:map [:success [:= true]] [:path :string] [:config :map]]
+    [:map [:skipped [:= true]] [:reason [:enum "existing" "no-git" "would-dirty"]] [:path :string]]]])
+
+(def ScanReport
+  "scan-and-generate-missing!'s counters and per-directory details."
+  [:map
+   [:scanned [:int {:min 0}]]
+   [:generated [:int {:min 0}]]
+   [:skipped [:int {:min 0}]]
+   [:errors [:int {:min 0}]]
+   [:details [:sequential [:map [:directory {:optional true} :string]]]]])
+
+(m/=> detect-project-type-native [:=> [:cat [:maybe :string]] [:maybe ProjectType]])
+
+(m/=> generate-hive-project-headless! [:=> [:cat [:maybe :string]] HeadlessGeneration])
+
+(m/=> scan-and-generate-missing! [:=> [:cat] ScanReport])
+
+(m/=> handle-generate-hive-project [:=> [:cat [:maybe :map]] core/McpResponse])
 
 ;; =============================================================================
 ;; Tool Definition

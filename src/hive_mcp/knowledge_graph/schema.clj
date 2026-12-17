@@ -5,7 +5,8 @@
    enabling graph traversal, impact analysis, and knowledge promotion."
   (:require [hive-mcp.memory.type-registry :as type-registry]
             [clojure.string :as str]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.knowledge-graph.schema.sealed :as sealed]))
 
 ;; =============================================================================
 ;; Relation Type Registry (OCP — extensions inject their own relation types)
@@ -77,6 +78,7 @@
    :kg-edge/created-at    {:db/noHistory true
                            :db/doc "Creation timestamp (inst)"}
    :kg-edge/last-verified {:db/noHistory true
+                           :db/index true
                            :db/doc "Timestamp of last verification that this edge is still valid (inst)"}
    :kg-edge/source-type   {:db/noHistory true
                            :db/doc "How this edge was established: :manual, :automated, :inferred, :co-access"}
@@ -110,11 +112,11 @@
    Tracks the abstraction level and grounding status of knowledge entries,
    enabling drift detection and re-grounding workflows."
   {:knowledge/abstraction-level {:db/doc "Abstraction level 1-4 (1=File, 2=Semantic, 3=Pattern, 4=Intent)"}
-   :knowledge/grounded-at       {:db/doc "Timestamp of last verification against lower level (inst)"}
-   :knowledge/grounded-from     {:db/doc "Ref to disc entity (file/commit) verified against"}
+   :knowledge/grounded-at       {:db/noHistory true :db/doc "Timestamp of last verification against lower level (inst)"}
+   :knowledge/grounded-from     {:db/noHistory true :db/doc "Ref to disc entity (file/commit) verified against"}
    :knowledge/gaps              {:db/cardinality :db.cardinality/many
                                  :db/doc "Set of known abstraction gaps (keywords)"}
-   :knowledge/source-hash       {:db/doc "Content hash of source when abstracted (for drift detection)"}
+   :knowledge/source-hash       {:db/noHistory true :db/doc "Content hash of source when abstracted (for drift detection)"}
    :knowledge/source-type       {:db/doc "How this knowledge was created: :manual, :automated, :inferred, :co-access"}})
 
 (def source-types
@@ -173,12 +175,14 @@
    [:re #"\S"]
    [:not [:re #"^\$"]]])
 
+(def ^:private node-id?
+  "Compiled once: valid-node-id? runs twice per edge write."
+  (m/validator NodeId))
+
 (defn valid-node-id?
   "Check if a value is usable as a KG node id — see NodeId."
   [node-id]
-  (m/validate NodeId node-id))
-
-(m/=> valid-node-id? [:=> [:cat :any] :boolean])
+  (node-id? node-id))
 
 (defn valid-abstraction-level?
   "Check if abstraction level is valid (1-4).
@@ -232,17 +236,17 @@
    - volatility-class affects decay rate between observations"
   {:disc/path              {:db/unique :db.unique/identity
                             :db/doc "File path (unique identity for the disc entity)"}
-   :disc/content-hash      {:db/doc "SHA256 hash of file content"}
-   :disc/analyzed-at       {:db/doc "Timestamp of last kondo/analysis (inst)"}
+   :disc/content-hash      {:db/noHistory true :db/doc "SHA256 hash of file content"}
+   :disc/analyzed-at       {:db/noHistory true :db/doc "Timestamp of last kondo/analysis (inst)"}
    :disc/git-commit        {:db/doc "Git commit hash when analyzed"}
    :disc/project-id        {:db/doc "Project scope (for multi-project support)"}
-   :disc/last-read-at      {:db/doc "Timestamp of last file read by any agent (inst)"}
-   :disc/read-count        {:db/doc "Number of times this file has been read by agents"}
+   :disc/last-read-at      {:db/noHistory true :db/doc "Timestamp of last file read by any agent (inst)"}
+   :disc/read-count        {:db/noHistory true :db/doc "Number of times this file has been read by agents"}
    ;; Bayesian certainty fields
-   :disc/certainty-alpha   {:db/doc "Beta distribution alpha parameter (float, default 5.0)"}
-   :disc/certainty-beta    {:db/doc "Beta distribution beta parameter (float, default 2.0)"}
+   :disc/certainty-alpha   {:db/noHistory true :db/doc "Beta distribution alpha parameter (float, default 5.0)"}
+   :disc/certainty-beta    {:db/noHistory true :db/doc "Beta distribution beta parameter (float, default 2.0)"}
    :disc/volatility-class  {:db/doc "Volatility class: :stable, :moderate, or :volatile"}
-   :disc/last-observation  {:db/doc "Timestamp when certainty was last updated (inst)"}})
+   :disc/last-observation  {:db/noHistory true :db/doc "Timestamp when certainty was last updated (inst)"}})
 
 (defn valid-volatility-class?
   "Check if volatility class is valid."
@@ -422,6 +426,29 @@
   (type-registry/abstraction-level entry-type))
 
 (defn full-schema
-  "Returns the combined KG schema (edges + knowledge abstraction + disc + synth + addon extensions)."
+  "Returns the combined KG schema (edges + sealed edges + knowledge abstraction + disc + synth + addon extensions)."
   []
-  (merge kg-schema knowledge-schema disc-schema synth-schema @kg-schema-extensions))
+  (merge kg-schema sealed/sealed-edge-schema knowledge-schema disc-schema synth-schema @kg-schema-extensions))
+(m/=> register-relation-type! [:=> [:cat :keyword] :any])
+(m/=> register-relation-types! [:=> [:cat [:or [:sequential :keyword] [:set :keyword]]] :any])
+(m/=> relation-types [:=> [:cat] [:set :keyword]])
+(m/=> valid-relation? [:=> [:cat :any] :boolean])
+(m/=> normalize-predicate [:=> [:cat :any] [:maybe :string]])
+(m/=> valid-confidence? [:=> [:cat :any] :boolean])
+(m/=> valid-source-type? [:=> [:cat :any] :boolean])
+(m/=> valid-abstraction-level? [:=> [:cat :any] :boolean])
+(m/=> abstraction-level-keyword [:=> [:cat :any] [:maybe :keyword]])
+(m/=> abstraction-level-info [:=> [:cat :any] [:maybe [:map [:level :int] [:name :string] [:description :string]]]])
+(m/=> valid-volatility-class? [:=> [:cat :any] :boolean])
+(m/=> valid-certainty-alpha? [:=> [:cat :any] :boolean])
+(m/=> valid-certainty-beta? [:=> [:cat :any] :boolean])
+(m/=> synth-attr? [:=> [:cat :any] :boolean])
+(m/=> disc-certainty-defaults-with-timestamp [:=> [:cat] :map])
+(m/=> apply-disc-certainty-defaults [:=> [:cat :map] :map])
+(m/=> register-kg-schema! [:=> [:cat :map] :any])
+(m/=> get-kg-schema-extensions [:=> [:cat] :map])
+(m/=> type->abstraction-level [:=> [:cat] :map])
+(m/=> derive-abstraction-level [:=> [:cat :any] [:int {:min 2 :max 4}]])
+(m/=> full-schema [:=> [:cat] :map])
+
+(m/=> valid-node-id? [:=> [:cat :any] :boolean])

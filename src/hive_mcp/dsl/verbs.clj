@@ -23,7 +23,8 @@
    Design decision: 20260211212019-b8499942 (Multi DSL plan, Phase 2)"
   (:require [clojure.string :as str]
             [hive-mcp.dsl.param-domain :as pd]
-            [hive-mcp.extensions.delegate :refer [delegate-or-noop]]))
+            [hive-mcp.extensions.delegate :refer [delegate-or-noop]]
+            [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -100,6 +101,43 @@
    "c?" {:tool "config"   :command "get"}
    "c!" {:tool "config"   :command "set"}
    "c*" {:tool "config"   :command "list"}})
+
+(def verb-params
+  "Param keys each verb's target handler honours, keyed by verb code, as the
+   caller writes them (after alias expansion, before any id remap). A verb
+   with an entry rejects every other key except `verb-meta-params`; a verb
+   without one forwards its params unchecked."
+  {"b?" #{:status :priority :tags :tag_match :query :fields :limit :offset
+          :created_after :updated_after :scope :project_id :include_descendants}
+   "b#" #{:scope :include_descendants}
+   "m?" #{:type :tags :exclude_tags :scope :duration :limit :verbosity
+          :include_descendants :created_after :updated_after}
+   "m/" #{:query :type :scope :limit :exclude_tags :include_descendants}
+   "m@" #{:id :ids}
+   "p?" #{:verbosity}
+   "p/" #{:query :limit :category}})
+
+(def verb-meta-params
+  "Keys any verb may carry: op routing, caller scope and explicit ordering."
+  #{:tool :command :directory :_caller_cwd :depends_on})
+
+(defn unknown-param-error
+  "nil when VERB has no `verb-params` entry or accepts every key of the
+   alias-expanded PARAMS; otherwise the per-op error map naming the keys it
+   would have dropped."
+  [verb params]
+  (when-let [accepted (get verb-params verb)]
+    (let [unknown (->> (keys params)
+                       (remove #(or (contains? accepted %)
+                                    (contains? verb-meta-params %)))
+                       (sort-by str)
+                       vec)]
+      (when (seq unknown)
+        {:error          (str "Unknown param(s) for " verb ": "
+                              (str/join ", " (map name unknown)))
+         :verb           verb
+         :unknown-params unknown
+         :accepted       accepted}))))
 
 ;; =============================================================================
 ;; Parameter Aliases — Short keys → full keywords
@@ -211,12 +249,18 @@
   "Parse a DSL sentence [verb params-map] into a standard operation map.
    Resolves verb code to {:tool :command}, expands parameter aliases.
 
+   A verb listed in `verb-params` rejects any expanded param outside its set
+   (and `verb-meta-params`), checked before the id remap below, so a typo or
+   an unsupported filter is an error rather than a silently widened result.
+
    For verbs listed in `entity-id-remaps` the advertised `id` param is moved
    to the key the handler reads (b> update / b- delete -> :task_id, m@ get ->
    batch-get :ids) and the op-local :id is freed so the batch compiler can
    assign its \"$N\" ref id.
 
-   Returns expanded operation map, or {:error \"...\" :verb verb} for unknowns.
+   Returns expanded operation map, or {:error \"...\" :verb verb} for an
+   unknown verb or unknown params (the latter adds :unknown-params and
+   :accepted).
 
    Examples:
      (parse-sentence [\"m+\" {\"c\" \"hello\" \"t\" \"note\"}])
@@ -228,18 +272,23 @@
      (parse-sentence [\"m@\" {\"id\" \"20260101-abcd\"}])
      ;=> {:tool \"memory\" :command \"batch-get\" :ids [\"20260101-abcd\"]}
 
+     (parse-sentence [\"b?\" {\"id\" \"20260101-abcd\"}])
+     ;=> {:error \"Unknown param(s) for b?: id\" :verb \"b?\"
+     ;    :unknown-params [:id] :accepted #{:status ...}}
+
      (parse-sentence [\"zz\" {}])
      ;=> {:error \"Unknown verb: zz\" :verb \"zz\"}"
   [[verb params]]
   (if-let [{:keys [tool command]} (get verb-table verb)]
-    (let [op                      (merge {:tool tool :command command}
-                                         (expand-params params))
-          {:keys [unless rewrite]} (get entity-id-remaps [tool command])]
-      (if (and rewrite
-               (contains? op :id)
-               (not (contains? op unless)))
-        (rewrite (dissoc op :id) (:id op))
-        op))
+    (let [expanded (expand-params params)]
+      (or (unknown-param-error verb expanded)
+          (let [op                       (merge {:tool tool :command command} expanded)
+                {:keys [unless rewrite]} (get entity-id-remaps [tool command])]
+            (if (and rewrite
+                     (contains? op :id)
+                     (not (contains? op unless)))
+              (rewrite (dissoc op :id) (:id op))
+              op))))
     {:error (str "Unknown verb: " verb)
      :verb  verb}))
 
@@ -293,13 +342,47 @@
 ;; Extension Stub — delegates to extension or returns local fallback
 ;; =============================================================================
 
+(defn- positional-ref?
+  "True only for a DSL positional op label that names an op of THIS paragraph
+   ($0..$n-1), not arbitrary dollar-prefixed text such as \"$100\"."
+  [n v]
+  (and (string? v)
+       (str/starts-with? v "$")
+       (> (count v) 1)
+       (every? #(<= (int \0) (int %) (int \9)) (subs v 1))
+       (boolean (some-> (parse-long (subs v 1)) (< n)))))
+
+(defn- canonicalize-positional-refs
+  "Turn positional references in addressable DSL params into batch refs.
+   Prose and batch metadata remain literal; nested vectors/maps are traversed."
+  [sentences]
+  (letfn [(convert [v]
+            (cond
+              (positional-ref? (count sentences) v) (str "$ref:" v ".data.id")
+              (map? v) (into (empty v) (map (fn [[k x]] [k (convert x)])) v)
+              (vector? v) (mapv convert v)
+              (sequential? v) (doall (map convert v))
+              :else v))]
+    (mapv (fn [[verb params :as sentence]]
+            (if (map? params)
+              [verb (into (empty params)
+                          (map (fn [[k v]]
+                                 [k (if (or (pd/prose-param? (expand-param-key k))
+                                            (contains? pd/meta-param-keys (expand-param-key k)))
+                                      v
+                                      (convert v))]))
+                          params)]
+              sentence))
+          sentences)))
+
 (defn compile-verb
   "Compile DSL sentences into batch operations.
    Delegates to extension if available."
   [sentences]
-  (delegate-or-noop :dv/compile
-                    (compile-paragraph-local sentences)
-                    [sentences]))
+  (let [sentences (canonicalize-positional-refs sentences)]
+    (delegate-or-noop :dv/compile
+                      (compile-paragraph-local sentences)
+                      [sentences])))
 
 (defn compile-paragraph
   "Compile DSL sentences into a fully-resolved batch operations vector.
@@ -320,3 +403,46 @@
            :relation \"implements\" :depends_on [\"$0\"]}]"
   [sentences]
   (compile-verb sentences))
+
+(def Verb
+  "A compressed verb code, e.g. \"m+\"."
+  :string)
+
+(def SentenceParams
+  "Caller-written params of one sentence: string or keyword keys."
+  [:maybe [:map-of [:or :keyword :string] :any]])
+
+(def Sentence
+  "One DSL sentence: [verb params]."
+  [:tuple Verb SentenceParams])
+
+(def DslOp
+  "An expanded operation map, or the per-op error map."
+  [:map-of :any :any])
+
+(def UnknownParamError
+  "The per-op error naming the keys a strict verb would have dropped."
+  [:map
+   [:error :string]
+   [:verb :string]
+   [:unknown-params [:vector :keyword]]
+   [:accepted [:set :keyword]]])
+
+(m/=> unknown-param-error
+      [:=> [:cat Verb [:maybe [:map-of :keyword :any]]] [:maybe UnknownParamError]])
+
+(m/=> expand-param-key [:=> [:cat :any] :keyword])
+
+(m/=> expand-params [:=> [:cat [:maybe :map]] [:maybe [:map-of :keyword :any]]])
+
+(m/=> ref-target [:=> [:cat :any] [:maybe :string]])
+
+(m/=> collect-refs [:=> [:cat [:map-of :any :any]] [:set :string]])
+
+(m/=> parse-sentence [:=> [:cat Sentence] DslOp])
+
+(m/=> parse-dsl [:=> [:cat [:sequential Sentence]] [:vector DslOp]])
+
+(m/=> compile-verb [:=> [:cat [:sequential Sentence]] [:vector DslOp]])
+
+(m/=> compile-paragraph [:=> [:cat [:sequential Sentence]] [:vector DslOp]])

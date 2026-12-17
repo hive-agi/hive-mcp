@@ -11,7 +11,10 @@
             [hive-mcp.knowledge-graph.edges.queries :as queries]
             [hive-mcp.knowledge-graph.edges.write :as write]
             [taoensso.timbre :as log]
-            [hive-mcp.knowledge-graph.schema :as schema]))
+            [hive-mcp.knowledge-graph.schema :as schema]
+            [hive-mcp.extensions.delegate :as ext]
+            [malli.core :as m]
+            [hive-mcp.knowledge-graph.edges.schema :as es]))
 
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -24,6 +27,61 @@
 ;; Co-Access Recording
 ;; =============================================================================
 
+(def ^:const default-co-access-max-degree
+  "Most :co-accessed edges one node may carry before record-co-access! stops
+   CREATING new ones on it. Reinforcing an existing edge is never capped.
+   Bounds the derived co-access layer per node instead of letting a hub entry
+   collect an edge to everything it was ever recalled with."
+  50)
+
+(defn- co-access-neighbourhood
+  "Every :co-accessed edge touching any of `ids` (as :from or :to), in one
+   query, folded into what record-co-access! needs:
+     :by-pair - every :co-accessed edge among `ids`, keyed by [from to]
+     :degree  - :co-accessed edge count per id (absent = 0)
+   One read in place of a `find-edge` per pair (it supersedes the
+   `find-edges-between` read, which saw only edges inside `ids` and so could
+   not count a node's degree)."
+  [ids]
+  (let [id-set (set ids)
+        edges  (conn/query '[:find [(pull ?e [:kg-edge/id :kg-edge/from :kg-edge/to :kg-edge/confidence :kg-edge/scope]) ...]
+                             :in $ [?node ...]
+                             :where
+                             (or [?e :kg-edge/from ?node]
+                                 [?e :kg-edge/to ?node])
+                             [?e :kg-edge/relation :co-accessed]]
+                           (vec id-set))]
+    (reduce (fn [acc {:kg-edge/keys [from to] :as edge}]
+              (let [k [from to]]
+                (cond-> (-> acc
+                            (update-in [:degree from] (fnil inc 0))
+                            (update-in [:degree to] (fnil inc 0)))
+                  (and (contains? id-set from)
+                       (contains? id-set to)
+                       (not (contains? (:by-pair acc) k)))
+                  (assoc-in [:by-pair k] edge))))
+            {:by-pair {} :degree {}}
+            (distinct (or edges [])))))
+
+(defn under-degree-cap?
+  "True when neither endpoint of a new pair has reached `max-degree`.
+   `degree` maps node id -> current :co-accessed edge count (absent = 0).
+   Pure predicate — no side effects."
+  [degree max-degree from-id to-id]
+  (and (< (get degree from-id 0) max-degree)
+       (< (get degree to-id 0) max-degree)))
+
+(defn- announce-reinforcement!
+  "Tell the extension registered as :kg.edges/reinforce, if any, that an edge
+   gained confidence. The host attaches no behaviour to it. A failing
+   extension is logged and never fails the co-access write."
+  [reinforcement]
+  (try
+    (ext/delegate-or-noop :kg.edges/reinforce nil [reinforcement])
+    (catch Exception e
+      (log/warn e "kg.edges/reinforce extension failed" (:edge-id reinforcement))
+      nil)))
+
 (defn record-co-access!
   "Record co-access pattern between a batch of memory entries.
    Creates :co-accessed edges between pairs that were recalled together.
@@ -34,33 +92,55 @@
      opts      - Optional map with:
                  :scope      - Scope where co-access occurred
                  :created-by - Agent/tool that triggered the recall
+                 :max-degree - Per-node cap on :co-accessed edges (default
+                               `default-co-access-max-degree`). A new edge is
+                               not created when either endpoint already
+                               carries this many; reinforcement is uncapped.
 
    Returns the count of edges created or reinforced."
-  [entry-ids & [{:keys [scope created-by]}]]
-  (let [ids (vec (distinct entry-ids))]
+  [entry-ids & [{:keys [scope created-by max-degree]
+                 :or {max-degree default-co-access-max-degree}}]]
+  (let [ids (vec (distinct (seq entry-ids)))]
     (when (>= (count ids) 2)
       (conn/with-tx-batch
         (let [pairs (for [i (range (count ids))
                           j (range (inc i) (count ids))]
                       [(nth ids i) (nth ids j)])
              ;; Limit pairs to avoid quadratic explosion on large batches
-              limited-pairs (take 50 pairs)]
-          (count
-           (for [[from-id to-id] limited-pairs]
-             (if-let [existing (queries/find-edge from-id to-id :co-accessed)]
-              ;; Reinforce existing co-access edge
-               (do (write/increment-confidence! (:kg-edge/id existing) 0.1)
-                   (write/verify-edge! (:kg-edge/id existing))
-                   :reinforced)
-              ;; Create new co-access edge with low initial confidence
-               (do (write/add-edge! (cond-> {:from from-id
-                                             :to to-id
-                                             :relation :co-accessed
-                                             :confidence 0.3
-                                             :source-type :co-access}
-                                      scope (assoc :scope scope)
-                                      created-by (assoc :created-by created-by)))
-                   :created)))))))))
+              limited-pairs (take 50 pairs)
+              {existing-by-pair :by-pair degree :degree} (co-access-neighbourhood ids)]
+          (->> limited-pairs
+               (reduce
+                (fn [{:keys [degree] :as acc} [from-id to-id]]
+                  (if-let [existing (get existing-by-pair [from-id to-id])]
+                   ;; Reinforce existing co-access edge
+                    (let [old-confidence (:kg-edge/confidence existing)
+                          new-confidence (write/increment-confidence! (:kg-edge/id existing) 0.1)]
+                      (write/verify-edge! (:kg-edge/id existing))
+                      (announce-reinforcement! {:edge-id             (:kg-edge/id existing)
+                                                :from                from-id
+                                                :to                  to-id
+                                                :relation            :co-accessed
+                                                :confidence          new-confidence
+                                                :previous-confidence old-confidence
+                                                :scope               scope})
+                      (update acc :n inc))
+                    (if (under-degree-cap? degree max-degree from-id to-id)
+                     ;; Create new co-access edge with low initial confidence
+                      (do (write/add-edge! (cond-> {:from from-id
+                                                    :to to-id
+                                                    :relation :co-accessed
+                                                    :confidence 0.3
+                                                    :source-type :co-access}
+                                             scope (assoc :scope scope)
+                                             created-by (assoc :created-by created-by)))
+                          (-> acc
+                              (update :n inc)
+                              (update-in [:degree from-id] (fnil inc 0))
+                              (update-in [:degree to-id] (fnil inc 0))))
+                      acc)))
+                {:n 0 :degree degree})
+               :n))))))
 
 (defn get-co-accessed
   "Get entries co-accessed with the given entry.
@@ -187,3 +267,10 @@
                       (when (pos? (:promoted tally))
                         (log/info "Promoted" (:promoted tally)
                                   "co-access edges to :depends-on")))})))
+
+;; fewer than two distinct ids record nothing and return nil
+(m/=> record-co-access! [:=> [:cat es/NodeIds [:? es/CoAccessOpts]] [:maybe es/Count]])
+(m/=> get-co-accessed [:=> [:cat :string] [:vector es/Neighbor]])
+(m/=> promote-co-access-edges! [:=> [:cat [:? es/PromotionOpts]] es/PromotionTally])
+
+(m/=> under-degree-cap? [:=> [:cat es/DegreeMap nat-int? :string :string] :boolean])

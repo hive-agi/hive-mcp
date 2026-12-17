@@ -78,23 +78,26 @@
             "Status should be timeout")))))
 
 (deftest handle-swarm-broadcast-addon-not-loaded
-  (testing "broadcast returns error when the host reports the swarm addon absent"
+  (testing "broadcast with the swarm addon absent falls to this JVM's lings, not the vessel"
     (sh/with-swarm-host
       [host (sh/answering {:swarm/available? sh/addon-unloaded})]
-      (let [result (status/handle-swarm-broadcast {:prompt "test"})]
-        (is (:isError result)
-            "Should return error when addon not loaded")
-        (is (re-find #"unavailable" (:text result))
-            "Should say the swarm host is unavailable")
+      (let [result (status/handle-swarm-broadcast {:prompt "test"})
+            parsed (json/read-str (:text result) :key-fn keyword)]
         (is (empty? (sh/calls-of host :swarm/broadcast))
-            "Nothing is broadcast when the addon is absent"))))
-  (testing "broadcast returns error when no swarm host is registered at all"
+            "Nothing is broadcast through the vessel when the addon is absent")
+        ;; With no headless ling registered the headless path answers its own
+        ;; no-targets error, naming the delivery chain it would have used.
+        (is (= "delivery-chain" (:via parsed)))
+        (is (:isError result)
+            "An error when no ling can be reached"))))
+  (testing "broadcast with no swarm host registered goes headless, never unavailable"
     (let [prior (sh/install! (sh/->host (sh/answering {})))]
       (try
         (sh/restore! nil)
-        (let [result (status/handle-swarm-broadcast {:prompt "test"})]
-          (is (:isError result)
-              "Should return error when hive-emacs is not mounted")
-          (is (re-find #"unavailable" (:text result))
-              "Should say the swarm host is unavailable"))
+        (let [result (status/handle-swarm-broadcast {:prompt "test"})
+              parsed (json/read-str (:text result) :key-fn keyword)]
+          (is (= "delivery-chain" (:via parsed))
+              "the headless delivery path answers when no vessel is registered")
+          (is (not (re-find #"Swarm host unavailable" (:text result)))
+              "never the old vessel-unavailable gate"))
         (finally (sh/restore! prior))))))

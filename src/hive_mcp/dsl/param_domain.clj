@@ -8,11 +8,12 @@
      addressable — everything else; `$ref:` strings are live references
 
    Pure leaf: no requires, safe from any stratum (compiler, executor,
-   extensions).")
+   extensions)."
+  (:require [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: MIT
+;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (def meta-param-keys
   "Batch plumbing keys — excluded from ref collection AND substitution."
@@ -29,6 +30,17 @@
    which names an op and never an entity."
   [id]
   (and (string? id) (.startsWith ^String id "$")))
+
+(def ^:private entity-id-pattern
+  "Shape of a memory/kanban entry id: 14-digit timestamp, dash, 8 hex."
+  #"^\d{14}-[0-9a-f]{8}$")
+
+(defn entity-id-shaped?
+  "True when `id` looks like a memory/kanban entry id (timestamp-hash). Such an
+   id names an entity, never a batch op, so a sibling param holding the same
+   string is a literal node id and not a bare op-id reference."
+  [id]
+  (and (string? id) (boolean (re-matches entity-id-pattern id))))
 
 (def prose-param-keys
   "Params that carry prose. A `$ref:` inside is quotation, not a reference."
@@ -48,3 +60,15 @@
             (or (contains? meta-param-keys k)
                 (contains? prose-param-keys k)))
           op))
+
+(def Op
+  "A compiled batch op: a map of param key to value."
+  [:map-of :any :any])
+
+(malli.core/=> op-label? [:=> [:cat :any] :boolean])
+
+(malli.core/=> entity-id-shaped? [:=> [:cat :any] :boolean])
+
+(malli.core/=> prose-param? [:=> [:cat :any] :boolean])
+
+(malli.core/=> ref-walkable-entries [:=> [:cat Op] [:sequential [:tuple :any :any]]])

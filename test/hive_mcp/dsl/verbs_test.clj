@@ -10,7 +10,9 @@
    6. parse-dsl — multiple sentences
    7. compile-paragraph — auto IDs, auto depends_on, error passthrough, explicit deps merge"
   (:require [clojure.test :refer [deftest testing is are]]
-            [hive-mcp.dsl.verbs :as verbs]))
+            [hive-mcp.dsl.verbs :as verbs]
+            [hive-test.trifecta :refer [deftrifecta]]
+            [clojure.test.check.generators :as gen]))
 
 ;; =============================================================================
 ;; Part 1: Verb Table Structure
@@ -498,6 +500,37 @@
       (is (nil? (:depends_on (nth ops 1))) "content ref is quotation, no dep")
       (is (= ["$1"] (:depends_on (nth ops 2))) "node-id ref still wires"))))
 
+(defn- compile-kg-dependency [target]
+  (last (verbs/compile-paragraph
+         [["m+" {"c" "first" "t" "note"}]
+          ["m+" {"c" "second" "t" "note"}]
+          ["m+" {"c" "third" "t" "note"}]
+          ["m+" {"c" "dependent" "t" "note"
+                  "kg_depends_on" [target]}]])))
+
+(deftrifecta nested-positional-kg-dependency
+  hive-mcp.dsl.verbs-test/compile-kg-dependency
+  {:gen (gen/elements ["$0" "$1" "$2" "$ref:$0.data.id"])
+   :pred (fn [op]
+           (and (= "memory" (:tool op))
+                (= "add" (:command op))
+                (contains? #{["$ref:$0.data.id"] ["$ref:$1.data.id"]
+                             ["$ref:$2.data.id"]}
+                           (:kg_depends_on op))
+                (= 1 (count (:depends_on op)))))
+   :num-tests 30
+   :mutations [["literal-node-id" (fn [target] {:tool "memory" :command "add"
+                                                   :kg_depends_on [target]})]]
+   :assert (fn []
+             (is (= ["$ref:$1.data.id"]
+                    (:kg_depends_on (compile-kg-dependency "$1"))))
+             (is (= ["$1"] (:depends_on (compile-kg-dependency "$1"))))
+             (is (= ["$ref:$2.data.id"]
+                    (:kg_depends_on (compile-kg-dependency "$2"))))
+             (is (= ["$2"] (:depends_on (compile-kg-dependency "$2"))))
+             (is (= ["$ref:$0.data.id"]
+                    (:kg_depends_on (compile-kg-dependency "$ref:$0.data.id")))))})
+
 (deftest compile-paragraph-duplicate-ref-deduped-test
   (testing "same ref appearing twice in params is deduped in depends_on"
     (let [ops (verbs/compile-paragraph [["m+" {"c" "x"}]
@@ -541,3 +574,72 @@
       ;; Op 2: hivemind shout (no deps)
       (is (= "hivemind" (:tool (nth ops 2))))
       (is (nil? (:depends_on (nth ops 2)))))))
+
+;; =============================================================================
+;; Part 9: Strict params — an unrecognised param is an error, not a no-op
+;; =============================================================================
+
+(deftest strict-kanban-list-rejects-id-test
+  (testing "b? with id errors instead of returning the whole board"
+    (let [r (verbs/parse-sentence ["b?" {"id" "20260731123928-1f22cead"}])]
+      (is (= "Unknown param(s) for b?: id" (:error r)))
+      (is (= "b?" (:verb r)))
+      (is (= [:id] (:unknown-params r)))
+      (is (= (get verbs/verb-params "b?") (:accepted r))))))
+
+(deftest strict-kanban-list-valid-filters-pass-test
+  (testing "b? with real filters compiles to a kanban list op"
+    (is (= {:tool "kanban" :command "list" :status "todo" :priority "high"}
+           (verbs/parse-sentence ["b?" {"status" "todo" "priority" "high"}]))))
+  (testing "aliased and meta keys pass: q -> :query, d -> :directory"
+    (is (= {:tool "kanban" :command "list" :query "x" :directory "/tmp"}
+           (verbs/parse-sentence ["b?" {"q" "x" "d" "/tmp"}]))))
+  (testing "s is not an alias, so it is reported as the literal key"
+    (is (= [:s] (:unknown-params (verbs/parse-sentence ["b?" {"s" "todo"}]))))))
+
+(deftest strict-memory-get-id-remap-intact-test
+  (testing "m@ id is validated as :id, then still remapped to batch-get :ids"
+    (is (= {:tool "memory" :command "batch-get" :ids ["abc"]}
+           (verbs/parse-sentence ["m@" {"id" "abc"}]))))
+  (testing "m@ with a stray key errors"
+    (is (= [:query] (:unknown-params (verbs/parse-sentence ["m@" {"id" "abc" "q" "x"}]))))))
+
+(deftest strict-read-verbs-reject-id-test
+  (testing "id is rejected wherever the target handler does not read it"
+    (doseq [v ["b?" "b#" "m?" "m/" "p?" "p/"]]
+      (is (= [:id] (:unknown-params (verbs/parse-sentence [v {"id" "x"}])))
+          (str v " should reject :id")))))
+
+(deftest strict-memory-query-rejects-query-text-test
+  (testing "m? q is reported at parse time, matching handle-query's refusal"
+    (is (= [:query] (:unknown-params (verbs/parse-sentence ["m?" {"t" "note" "q" "x"}]))))))
+
+(deftest strict-unlisted-verbs-stay-permissive-test
+  (testing "a verb with no verb-params entry forwards anything"
+    (is (nil? (get verbs/verb-params "m+")))
+    (is (= {:tool "memory" :command "add" :content "c" :anything 1}
+           (verbs/parse-sentence ["m+" {"c" "c" "anything" 1}])))
+    (is (= {:tool "kanban" :command "update" :task_id "t" :new_status "done"}
+           (verbs/parse-sentence ["b>" {"id" "t" "new_status" "done"}])))))
+
+(deftest strict-compile-paragraph-keeps-error-per-op-test
+  (testing "a rejected sentence keeps its error under its $N id; siblings compile"
+    (let [[a b] (verbs/compile-paragraph [["b?" {"id" "x"}] ["b?" {"status" "todo"}]])]
+      (is (= "$0" (:id a)))
+      (is (= [:id] (:unknown-params a)))
+      (is (= "$1" (:id b)))
+      (is (= "list" (:command b))))))
+
+(deftest strict-alias-targets-accepted-test
+  (testing "the entry for each covered verb never rejects an alias target that verb uses"
+    (let [alias-targets (set (vals verbs/param-aliases))]
+      (doseq [[v accepted] verbs/verb-params
+              :let [used (filter #(contains? alias-targets %) accepted)]]
+        (is (every? #(nil? (verbs/unknown-param-error v {% 1})) used)
+            (str v " rejects one of its own alias targets"))))))
+
+(deftest strict-meta-params-always-accepted-test
+  (testing ":directory, :tool, :command and :depends_on never trip the check"
+    (doseq [v (keys verbs/verb-params)
+            k verbs/verb-meta-params]
+      (is (nil? (verbs/unknown-param-error v {k "x"})) (str v " " k)))))

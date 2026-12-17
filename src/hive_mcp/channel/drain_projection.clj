@@ -15,14 +15,25 @@
 
    Pure, deterministic, no IO. The floor test goes through
    `hive-mcp.channel.drain-rank/lane`, so `floor-types` and `:pins` stay the
-   single definition of what must never be summarised."
+   single definition of what must never be summarised.
+
+   In ARC's vocabulary (arXiv 2607.25066), the system KEEPS and DISPLAYS
+   different things. The append-only memory store KEEPS every entry whole; this
+   namespace decides only what the drain DISPLAYS, and a displayed pointer is a
+   citation the caller recalls on demand. ARC reports that citation stubs carry
+   a fixed overhead that dominates under very tight budgets. Here that failure
+   mode is closed per entry: `project-entry` displays whichever of pointer and
+   entry is smaller, so projection never grows the payload however short the
+   entries are. The regression lives in
+   `hive-mcp.channel.drain-projection-arc-test`."
   (:require [clojure.string :as str]
             [hive-mcp.channel.drain-rank :as rank]
-            [hive-mcp.channel.axiom-projection :as ax]))
+            [malli.core :as m]
+            [hive-spi.projection.ports :as floor]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: MIT
+;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (def ^:const default-policy
   "Policy applied when config names none."
@@ -40,6 +51,31 @@
 (def ^:const index-tags
   "Tags kept in an index row."
   5)
+
+(def BufferedEntry
+  "A buffered memory entry as the drain sees it; open beyond these keys."
+  [:map
+   [:id {:optional true} :any]
+   [:T {:optional true} :any]
+   [:C {:optional true} :any]
+   [:tags {:optional true} [:maybe [:sequential :any]]]
+   [:ref {:optional true} :any]])
+
+(def IndexRow
+  "A pull row: the entry's id, type, title and first tags, marked :ref."
+  [:map
+   [:id :any]
+   [:T :any]
+   [:C :string]
+   [:ref [:= true]]
+   [:tags {:optional true} [:vector :any]]])
+
+(def ProjectionOpts
+  "The policy, floor pins and floor policy one projection uses."
+  [:maybe [:map
+           [:policy {:optional true} [:maybe :keyword]]
+           [:pins {:optional true} [:maybe [:set :any]]]
+           [:axiom-policy {:optional true} [:maybe :keyword]]]])
 
 (defn title-of
   "The first non-blank line of CONTENT, stripped of markdown heading marks and
@@ -59,6 +95,8 @@
       (str (subs line 0 title-chars) "...")
       line)))
 
+(m/=> title-of [:=> [:cat :any] :string])
+
 (defn index-entry
   "ENTRY reduced to a pull row: id, type, title and a few tags.
 
@@ -71,6 +109,8 @@
            :C (title-of (:C entry))
            :ref true}
     (seq (:tags entry)) (assoc :tags (vec (take index-tags (:tags entry))))))
+
+(m/=> index-entry [:=> [:cat BufferedEntry] IndexRow])
 
 (def axiom-policies
   "The closed set of floor-lane policies. `:compact` withholds rationale and
@@ -102,6 +142,12 @@
               (keyword (str/replace (str/trim (str raw)) #"^:" "")))]
      (if (contains? axiom-policies kw) kw default-axiom-policy))))
 
+;; Never throws: an unknown or unreadable policy falls back to the default.
+(m/=> resolve-axiom-policy
+      [:function
+       [:=> [:cat] (into [:enum] (sort axiom-policies))]
+       [:=> [:cat :any] (into [:enum] (sort axiom-policies))]])
+
 (defn project-entry
   "ENTRY as POLICY sends it, given the lane it falls in.
 
@@ -110,9 +156,12 @@
 
    - a POOL entry may become a POINTER, losing its body entirely, because the
      caller can pull it back on demand;
-   - a FLOOR entry may NEVER become a pointer. It is compacted at most, which
-     withholds rationale and guard source while leaving every normative line
-     byte-identical. See `hive-mcp.channel.axiom-projection`.
+   - a FLOOR entry may NEVER become a pointer. Under `:compact` it goes through
+     the floor projection installed in `hive-spi.projection.ports` (hive-prompt
+     provides one), which may withhold rationale and guard source while leaving
+     every normative line byte-identical. Core names the port, never the
+     implementation: with no projection installed the floor entry is sent
+     WHOLE, so an absent addon costs savings, never binding text.
 
    A pool entry is projected only when the pointer is actually SMALLER than the
    entry. A very short entry costs more as a pointer than as itself, because
@@ -125,7 +174,7 @@
         axiom-policy (or axiom-policy (resolve-axiom-policy))]
     (cond
       floor?
-      (if (= :compact axiom-policy) (ax/compact-entry entry) entry)
+      (if (= :compact axiom-policy) (floor/project-or-identity entry) entry)
 
       (or (not= :index policy) (:ref entry))
       entry
@@ -136,6 +185,8 @@
           row
           entry)))))
 
+(m/=> project-entry [:=> [:cat BufferedEntry ProjectionOpts] :map])
+
 (defn project
   "ENTRIES as POLICY sends them.
 
@@ -143,6 +194,8 @@
    buffer that was written back projected changes nothing."
   [entries opts]
   (mapv #(project-entry % opts) entries))
+
+(m/=> project [:=> [:cat [:maybe [:sequential BufferedEntry]] ProjectionOpts] [:vector :map]])
 
 (defn resolve-policy
   "Wire policy for this drain, by the house precedence
@@ -166,6 +219,12 @@
               (keyword (str/replace (str/trim (str raw)) #"^:" "")))]
      (if (contains? policies kw) kw default-policy))))
 
+;; Never throws: an unknown or unreadable policy falls back to the default.
+(m/=> resolve-policy
+      [:function
+       [:=> [:cat] (into [:enum] (sort policies))]
+       [:=> [:cat :any] (into [:enum] (sort policies))]])
+
 (defn pull-hint
   "One line telling the caller how to turn index rows back into entries.
 
@@ -177,3 +236,5 @@
          "`memory get :id <id>`, several with `memory batch-get :ids [...]`, "
          "or follow its edges with `memory kg traverse :start_node <id>`. "
          "Pull what the current task needs; ignore the rest.")))
+
+(m/=> pull-hint [:=> [:cat [:maybe [:sequential [:maybe :map]]]] [:maybe :string]])

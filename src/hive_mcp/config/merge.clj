@@ -2,7 +2,8 @@
   "Pure config transformations — no IO, no atoms, no logging.
    Collect/Promote layer: defaults, deep-merge, key-path parsing."
   (:require [clojure.string :as str]
-            [hive-mcp.agent.provider.model :as model]))
+            [hive-mcp.agent.provider.model :as model]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -20,6 +21,26 @@
    Derived, so a provider added to the seed cannot arrive without its slot."
   (into {} (comp (keep :secret-key) (map (fn [k] [k nil])))
         (vals model/seed-registry)))
+
+(def default-transports
+  "Shipped TransportChain config, one entry per capability port. A port entry
+   is merged over :defaults; a user :chain vector replaces the shipped one."
+  {:defaults   {:retry             {:attempts 3 :backoff-ms [200 1000 5000]}
+                :probe-interval-ms 30000
+                :sticky?           true}
+   :delivery   {:chain [:nats-inbox :tmux :headless-ling :emacs :hivemind-shout]}
+   :events     {:chain [:nats :local-channel]
+                :retry {:attempts 1 :backoff-ms [0]}
+                :probe-interval-ms 5000}
+   :spawn      {:chain [:headless :tmux :vterm]}
+   :repl       {:chain [:headless-nrepl :emacs-cider]}
+   ;; Emacs is a vessel, never a requirement: the head is plain git (hive-git
+   ;; on the CLI), so every verb runs with no Emacs daemon and no wait on one;
+   ;; the editor is an optional enhancement for the ops it alone can run.
+   :git-editor {:chain [:hive-git :emacs]}
+   ;; a dispatch starts an agent and is not idempotent: one attempt per adapter
+   :task-dispatch {:chain [:hive-agent-swarm :local-headless]
+                   :retry {:attempts 1 :backoff-ms [0]}}})
 
 (def default-config
   "Default configuration. Used as base — user config.edn is deep-merged on top."
@@ -84,7 +105,9 @@
    ;; Contract: these defaults carry no model id, model list or provider
    ;; choice (:agent-defaults, :models, embedding models). The user's
    ;; config.edn is the only source of those.
-   :embeddings {:ollama {:host "http://localhost:11434"}}
+   :embeddings {:ollama {:host "http://localhost:11434"}
+                ;; Explicit opt-in: boot probes local routed models off-thread.
+                :warmup {:enabled false}}
    :embedder {;; Memory types that are structurally addressed (fetched by
               ;; tag/id/project-id, never semantic search) — the write path
               ;; skips embedding them. hive-di-configurable per profile; addons
@@ -137,6 +160,7 @@
    ;; deep-merged over this, and `provider/effective-registry` re-reads it.
    :secrets default-secret-slots
    :llm-providers model/seed-registry
+   :transports default-transports
    :hivemind {;; Max chars preserved in a shout :message / :task before truncation.
               ;; One bad shout fans out (per-agent ring × backbone × subscribers),
               ;; so aggressive bound protects every downstream context window.
@@ -173,3 +197,34 @@
   [key-str]
   (when (and key-str (not (str/blank? key-str)))
     (mapv keyword (str/split key-str #"\."))))
+
+(defn resolve-key-path
+  "Re-type each segment of keyword path KP against what CONFIG already holds.
+   A segment whose keyword is absent at its level but whose string form is
+   present (model-aliases is keyed by strings) resolves to that string key, so
+   a dotted set updates the entry in place instead of adding a keyword sibling.
+   Anything else stays a keyword. Pure."
+  [config kp]
+  (loop [node config, [k & more :as ks] (seq kp), out []]
+    (if (empty? ks)
+      out
+      (let [s (name k)
+            k' (if (and (map? node) (not (contains? node k)) (contains? node s)) s k)]
+        (recur (when (map? node) (get node k')) more (conj out k'))))))
+
+(def ConfigMap
+  "A config map: keyword keys, nested maps allowed."
+  [:map-of :any :any])
+
+(def KeyPath
+  "A parsed dotted key path."
+  [:vector :keyword])
+
+(m/=> deep-merge [:=> [:cat ConfigMap [:maybe ConfigMap]] [:maybe ConfigMap]])
+
+(m/=> parse-key-path [:=> [:cat [:maybe :string]] [:maybe KeyPath]])
+
+;; Same length as the path in, one resolved segment (keyword or string) per
+;; input segment; any value as config, since a non-map node leaves the rest
+;; of the path as keywords.
+(m/=> resolve-key-path [:=> [:cat :any [:maybe [:sequential :keyword]]] [:vector [:or :keyword :string]]])

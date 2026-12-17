@@ -17,7 +17,9 @@
    is the bug. Minting one per process keeps concurrent sessions apart, and the
    id is stable for the process's life, which is the session's life."
   (:require [hive-mcp.session.identity :as sid]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]
+            [hive-mcp.extensions.soft :as soft]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -46,21 +48,14 @@
   []
   (env "CLAUDE_SWARM_SLAVE_ID"))
 
-(defn- safe-resolve
-  "requiring-resolve that never throws. The swarm store is an optional
-   dependency here: a wrap in a plain editor session must work with no swarm
-   loaded at all, so a missing var means 'no world', not a failure."
-  [sym]
-  (try (requiring-resolve sym) (catch Throwable _ nil)))
-
 (defn world-snapshot
   "Project the swarm store into the `world` shape identity/resolve-ref expects.
    Returns {:slaves {} :coordinators {}} when the store is absent or unreadable
    -- every caller then degrades to an :adhoc session, which is correct."
   []
   (try
-    (let [list-slaves (safe-resolve 'hive-mcp.swarm.datascript/get-all-slaves)
-          list-coords (safe-resolve 'hive-mcp.swarm.datascript.coordination/get-all-coordinators)
+    (let [list-slaves (soft/resolve-soft 'hive-mcp.swarm.datascript/get-all-slaves)
+          list-coords (soft/resolve-soft 'hive-mcp.swarm.datascript.coordination/get-all-coordinators)
           slaves (when list-slaves (list-slaves))
           coords (when list-coords (list-coords))]
       {:slaves (into {} (map (juxt :slave/id
@@ -133,3 +128,49 @@
      (fn [session-id]
        (when-let [aid (get by-session session-id)]
          (:slave/session-id (sid/root-slave world aid)))))))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def EnvMap
+  "An explicit env map for `host-session-id`; values are read only when
+   they are non-blank strings."
+  [:maybe [:map-of :string :any]])
+
+(def RefOpts
+  "What `session-ref` / `session-id` read from their options map."
+  [:maybe
+   [:map
+    [:project-id {:optional true} [:maybe :string]]
+    [:world {:optional true} sid/World]
+    [:session-id {:optional true} [:maybe :string]]]])
+
+(def WorldSnapshot
+  "`world-snapshot`'s answer: both tables always present, possibly empty.
+   Coordinator rows are passed through whole, so they stay open."
+  [:map {:closed true}
+   [:slaves [:map-of [:maybe :string] sid/SlaveRow]]
+   [:coordinators [:map-of [:maybe :string] :map]]])
+
+(m/=> host-session-id [:function
+                       [:=> [:cat] [:maybe :string]]
+                       [:=> [:cat EnvMap] [:maybe :string]]])
+(m/=> agent-id [:=> [:cat] [:maybe :string]])
+(m/=> world-snapshot [:=> [:cat] WorldSnapshot])
+;; BUG: the docstring promises a VALID ref, but a blank :session-id ("") is
+;; truthy for `or`, reaches both resolve-ref and the fallback, and is blanked
+;; to nil by session-ref in each: {:session-id ""} answers :session/id nil.
+;; The contract states the current behaviour (NormalizedRef allows a nil id).
+(m/=> session-ref [:function
+                   [:=> [:cat] sid/NormalizedRef]
+                   [:=> [:cat RefOpts] sid/NormalizedRef]])
+(m/=> session-id [:function
+                  [:=> [:cat] [:maybe :string]]
+                  [:=> [:cat RefOpts] [:maybe :string]]])
+(m/=> parent-of [:function
+                 [:=> [:cat] [:map-of :string :string]]
+                 [:=> [:cat sid/World] [:map-of :string :string]]])
+(m/=> parent-of-fn [:function
+                    [:=> [:cat] [:=> [:cat :any] [:maybe :string]]]
+                    [:=> [:cat sid/World] [:=> [:cat :any] [:maybe :string]]]])

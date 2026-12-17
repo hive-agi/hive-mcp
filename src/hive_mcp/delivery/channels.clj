@@ -13,7 +13,8 @@
 
   (:require [hive-mcp.protocols.delivery-channel :as dc]
             [taoensso.timbre :as log]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -33,6 +34,8 @@
                   (vec (keys event)))
         nil)
     (name event-type)))
+
+(m/=> event-name [:=> [:cat [:maybe [:or :keyword :string :symbol]] :any [:maybe :map]] [:maybe :string]])
 
 (defrecord WebSocketChannel []
   dc/IDeliveryChannel
@@ -153,6 +156,22 @@
 ;;; NatsChannel — frontend-agnostic delivery via NATS bridge
 ;;; ============================================================================
 
+(def backbone-republish-exempt-origins
+  "`:via` markers of payloads NatsChannel must NOT republish to NATS.
+     :nats-inbound — arrived FROM NATS; republishing it ping-pongs at 100Hz
+                     (incident 2026-05-11).
+     :local-origin — fanned out locally by the emitting process, which
+                     publishes to the backbone itself; republishing would
+                     double-publish.
+   A new origin is an entry here, not a new branch in deliver!."
+  #{:nats-inbound :local-origin})
+
+(defn- backbone-republishable?
+  "True when a payload with this `:via` marker may be republished to NATS.
+   Accepts keyword or string markers (JSON round-trips keywords to strings)."
+  [via]
+  (not (contains? backbone-republish-exempt-origins (some-> via keyword))))
+
 (defrecord NatsChannel []
   dc/IDeliveryChannel
   (channel-id [_this] :nats)
@@ -164,11 +183,8 @@
       (catch Exception _ false)))
 
   (deliver! [_this {:keys [agent-id event-type project-id timestamp via] :as event}]
-    ;; Loopback guard (incident 2026-05-11): when the bridge fans out a shout
-    ;; that arrived FROM NATS, it tags the payload with :via :nats-inbound.
-    ;; Republishing inbound traffic to NATS spawns a 100Hz ping-pong: NATS →
-    ;; fanout → NatsChannel republish → NATS … OOMs the JVM in minutes.
-    (when-not (= via :nats-inbound)
+    ;; Loopback / double-publish guard: see backbone-republish-exempt-origins.
+    (when (backbone-republishable? via)
       (try
         (when-let [publish-fn (requiring-resolve 'hive-mcp.nats.bridge/publish-shout!)]
           (publish-fn {:agent-id   agent-id
@@ -215,13 +231,31 @@
 ;;; Factory Functions
 ;;; ============================================================================
 
+(defn- record-of
+  "Schema for an instance of the channel record built by `ctor`. Generates
+   by calling the constructor, so the factory contracts stay sampleable."
+  [klass ctor]
+  [:fn {:gen/fmap (fn [_] (ctor)) :gen/schema :nil} #(instance? klass %)])
+
 (defn create-websocket-channel [] (->WebSocketChannel))
+
+(m/=> create-websocket-channel [:=> [:cat] (record-of WebSocketChannel ->WebSocketChannel)])
 (defn create-core-async-channel [] (->CoreAsyncChannel))
+
+(m/=> create-core-async-channel [:=> [:cat] (record-of CoreAsyncChannel ->CoreAsyncChannel)])
 (defn create-channel-broadcast-channel [] (->ChannelBroadcastChannel))
+
+(m/=> create-channel-broadcast-channel [:=> [:cat] (record-of ChannelBroadcastChannel ->ChannelBroadcastChannel)])
 (defn create-olympus-channel [] (->OlympusChannel))
+
+(m/=> create-olympus-channel [:=> [:cat] (record-of OlympusChannel ->OlympusChannel)])
 (defn create-piggyback-channel [] (->PiggybackChannel))
 
+(m/=> create-piggyback-channel [:=> [:cat] (record-of PiggybackChannel ->PiggybackChannel)])
+
 (defn create-nats-channel [] (->NatsChannel))
+
+(m/=> create-nats-channel [:=> [:cat] (record-of NatsChannel ->NatsChannel)])
 
 (defn default-file-tail-path
   "Resolve a frontend-agnostic default path for FileTailChannel.
@@ -235,9 +269,16 @@
         (str tmp "/hivemind-shouts.jsonl"))
       "/tmp/hivemind-shouts.jsonl"))
 
+(m/=> default-file-tail-path [:=> [:cat] [:string {:min 1}]])
+
 (defn create-file-tail-channel
   ([] (create-file-tail-channel (default-file-tail-path)))
   ([path] (->FileTailChannel path)))
+
+(m/=> create-file-tail-channel
+      [:function
+       [:=> [:cat] [:and (record-of FileTailChannel #(->FileTailChannel "/tmp/hivemind-shouts.jsonl")) [:map [:path :string]]]]
+       [:=> [:cat :string] [:and (record-of FileTailChannel #(->FileTailChannel "/tmp/hivemind-shouts.jsonl")) [:map [:path :string]]]]])
 
 (def ^:private channel-factories
   "Static DI table for IDeliveryChannel impls.
@@ -311,3 +352,9 @@
                                        (dc/get-channels))
                ")")
      @registered)))
+
+(m/=> register-default-channels!
+      [:function
+       [:=> [:cat] [:vector [:keyword {:gen/elements [:websocket :core-async :channel-broadcast :olympus :piggyback :nats :file-tail]}]]]
+       ;; Any non-set `ids` (nil, a vector) falls through to env/default selection.
+       [:=> [:cat :any] [:vector [:keyword {:gen/elements [:websocket :core-async :channel-broadcast :olympus :piggyback :nats :file-tail]}]]]])

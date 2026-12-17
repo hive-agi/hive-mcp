@@ -16,7 +16,9 @@
   (:require [hive-mcp.agent.provider.collect :as collect]
             [hive-mcp.agent.provider.model :as model]
             [hive-mcp.agent.provider.policy :as policy]
-            [taoensso.timbre :as log]))
+            [clojure.string :as str]
+            [taoensso.timbre :as log]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -60,6 +62,15 @@
   [provider model]
   (policy/validate-model (effective-registry) provider model))
 
+(defn model-refusal
+  "nil when the provider may carry the model, else the error map of
+   `policy/model-refusal`: over the effective registry, or over ENTRY when
+   the caller built the endpoint itself (explicit :api-url, custom provider)."
+  ([provider model]
+   (policy/model-refusal (effective-registry) provider model))
+  ([provider model entry]
+   (policy/model-refusal {provider entry} provider model)))
+
 (defn resolve-provider-model
   "Resolve {:provider :model} for an agent spawn or wave.
 
@@ -71,8 +82,13 @@
    provider's configured `:default-model`; hive-mcp supplies none itself.
 
    Throws when no provider or no model resolves (ex-data names the config keys
-   to set) and on an unknown provider; an unknown model only warns, since a
-   provider that declares no :available-models accepts anything."
+   to set), on an unknown provider, on a model the provider cannot serve
+   (`policy/routing-refusal`), and on a model the provider's :deny-models
+   refuses, on a bare model name that resolves to no provider and no alias
+   (`policy/unknown-model-refusal`: the error names the provider tried and its
+   valid names). A model outside :available-models only warns, since a
+   provider that declares no :available-models accepts anything, unless the
+   entry declares the list exhaustive (`:available-models-exhaustive? true`)."
   [{:keys [provider model agent-type]}]
   (let [registry (effective-registry)
         request  {:provider      provider
@@ -91,9 +107,59 @@
       (throw (ex-info (str "No " (if provider "model" "provider") " configured for agent type "
                            (if agent-type (name agent-type) "<none>") ": " (:fix err))
                       err)))
+    (when-let [err (policy/routing-refusal registry provider model)]
+      (throw (ex-info (str "Model " model " cannot run on provider " (name provider)
+                           ": " (:fix err))
+                      err)))
+    (when-let [err (policy/model-refusal registry provider model)]
+      (throw (ex-info (str "Model " model " is denied on provider " (name provider)
+                           ": " (:fix err))
+                      err)))
+    (when-let [err (policy/unknown-model-refusal registry request resolved)]
+      (throw (ex-info (str "Unknown model " (:model err) ": no provider and no alias resolves it; "
+                           (name (:provider err)) " serves "
+                           (str/join ", " (:available err))
+                           (when-let [more (:available-more err)] (str " (+" more " more)"))
+                           ". " (:fix err))
+                      err)))
     (when-let [err (policy/validate-model registry provider model)]
-      (log/warn "Model not in available-models list" err))
+      (if (policy/exhaustive-models? registry provider)
+        (throw (ex-info (str "Model " model " is not served by provider " (name provider)
+                             ", whose available-models list is exhaustive: " (:fix err))
+                        err))
+        (log/warn "Model not in available-models list" err)))
     resolved))
+
+(defn served-models
+  "The :available-models `provider` declares in the effective registry, as a
+   vector, or nil when it declares none."
+  [provider]
+  (some-> (seq (:available-models (get (effective-registry) provider))) vec))
+
+(defn missing-secret
+  "nil when `provider` needs no secret or has its secret configured, else the
+   error map of `policy/missing-secret`."
+  [provider]
+  (let [registry   (effective-registry)
+        secret-key (:secret-key (get registry provider))]
+    (policy/missing-secret registry provider
+                           (collect/present-secret-keys (remove nil? [secret-key])))))
+
+(defn credential-probe
+  "What a credential probe of `provider` needs: {:probe <entry :auth-probe>
+   :secret <configured secret>}, or nil when the entry declares no probe map
+   or its secret is not configured."
+  [provider]
+  (let [{:keys [auth-probe secret-key]} (get (effective-registry) provider)]
+    (when (and (map? auth-probe) secret-key)
+      (when-let [secret (collect/secret-value secret-key)]
+        {:probe auth-probe :secret secret}))))
+
+(defn credential-refusal
+  "nil when a probe answer shows a usable credential, else the error map of
+   `policy/credential-refusal`."
+  [provider probe-answer]
+  (policy/credential-refusal provider probe-answer))
 
 (defn provider-diagnostic
   "What auto-discovery checked, for a \"no provider configured\" error."
@@ -101,3 +167,36 @@
   (let [registry (effective-registry)]
     (mapv (fn [p] {:provider p :secret-key (:secret-key (get registry p))})
           (effective-priority))))
+
+(m/=> effective-registry [:=> [:cat] [:map-of :keyword [:map-of :any :any]]])
+
+(m/=> effective-priority [:=> [:cat] [:sequential :keyword]])
+
+(m/=> available-providers [:=> [:cat] [:sequential :keyword]])
+
+(m/=> best-available-provider [:=> [:cat] [:maybe :keyword]])
+
+(m/=> validate-provider [:=> [:cat :any] [:maybe [:map [:error :keyword]]]])
+
+(m/=> validate-model [:=> [:cat :any :any] [:maybe [:map-of :any :any]]])
+
+(m/=> model-refusal
+      [:function
+       [:=> [:cat :any :any] [:maybe [:map-of :any :any]]]
+       [:=> [:cat :any :any [:maybe [:map-of :any :any]]] [:maybe [:map-of :any :any]]]])
+
+(m/=> resolve-provider-model
+      [:=> [:cat [:maybe [:map-of :any :any]]]
+       [:map [:provider {:optional true} :any] [:model {:optional true} :any]]])
+
+(m/=> served-models [:=> [:cat :any] [:maybe [:vector :string]]])
+
+(m/=> missing-secret [:=> [:cat :any] [:maybe [:map-of :any :any]]])
+
+(m/=> credential-probe
+      [:=> [:cat :any] [:maybe [:map [:probe [:map-of :any :any]] [:secret :any]]]])
+
+(m/=> credential-refusal [:=> [:cat :any :any] [:maybe [:map-of :any :any]]])
+
+(m/=> provider-diagnostic
+      [:=> [:cat] [:vector [:map [:provider :keyword] [:secret-key :any]]]])

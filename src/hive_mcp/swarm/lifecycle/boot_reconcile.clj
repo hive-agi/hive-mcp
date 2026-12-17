@@ -27,7 +27,9 @@
             [hive-mcp.swarm.bootstrap.factory :as bootstrap]
             [hive-mcp.agent.ling.terminal-registry :as terminal-reg]
             [hive-system.process.liveness :as liveness]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [hive-mcp.swarm.datascript.schema :as s]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -53,35 +55,58 @@
 
 (defn- spare?
   "A live-looking rehydrated slave we must NOT zombify because something may
-   still back it: a terminal vessel whose mode is a registered terminal
-   (reaped by the periodic terminal-liveness sweep if actually dead), or a
-   subprocess whose OS pid is still alive."
+   still back it: a row the boot probe verified, or could not judge
+   (`:slave/liveness` :verified / :unverified, e.g. Emacs unreachable at boot);
+   a terminal vessel whose mode is a registered terminal (reaped by the
+   periodic terminal-liveness sweep if actually dead); or a subprocess whose
+   OS pid is still alive. Only rows whose absence the probe established are
+   retired."
   [registered-terminals slave]
-  (or (contains? registered-terminals (:ling/spawn-mode slave))
+  (or (contains? #{:verified :unverified} (:slave/liveness slave))
+      (contains? registered-terminals (:ling/spawn-mode slave))
       (backed-by-live-process? slave)))
 
 (defn reconcile-rehydrated-slaves!
   "Retire still-live-looking rehydrated slaves on JVM restart (per decision
    `20260423152822-70fe5631`): mark `:zombie` + `:alive? false`. Terminal-backed
    and live-pid slaves are spared (see `spare?`) and left to the periodic sweeps.
-   Idempotent. Returns {:reconciled N :spared S :skipped M :total T}."
-  []
-  (let [now        (System/currentTimeMillis)
-        registered (terminal-reg/registered-terminals)
-        slaves     (queries/get-all-slaves :include-stale? true)
-        live       (filterv live-looking? slaves)
-        {spared true to-retire false} (group-by #(boolean (spare? registered %)) live)]
-    (doseq [s to-retire]
-      (ds-lings/update-slave! (:slave/id s)
-                              {:slave/status            :zombie
-                               :slave/alive?            false
-                               :slave/status-changed-at now}))
-    (let [result {:reconciled (count to-retire)
-                  :spared     (count spared)
-                  :skipped    (- (count slaves) (count live))
-                  :total      (count slaves)}]
-      (log/info "Boot reconciliation: retired rehydrated slaves (JVM restart)" result)
-      result)))
+   Idempotent. Returns {:reconciled N :spared S :skipped M :total T}.
+   The one-arity form accepts registry ports for isolated reconciliation."
+  ([] (reconcile-rehydrated-slaves!
+       {:load-slaves #(queries/get-all-slaves :include-stale? true)
+        :update! ds-lings/update-slave!
+        :terminal-modes terminal-reg/registered-terminals}))
+  ([{:keys [load-slaves update! terminal-modes]}]
+   (let [now        (System/currentTimeMillis)
+         registered (terminal-modes)
+         slaves     (load-slaves)
+         live       (filterv live-looking? slaves)
+         {spared true to-retire false} (group-by #(boolean (spare? registered %)) live)]
+     (doseq [s to-retire]
+       (update! (:slave/id s)
+                {:slave/status            :zombie
+                 :slave/alive?            false
+                 :slave/status-changed-at now}))
+     (let [result {:reconciled (count to-retire)
+                   :spared     (count spared)
+                   :skipped    (- (count slaves) (count live))
+                   :total      (count slaves)}]
+       (log/info "Boot reconciliation: retired rehydrated slaves (JVM restart)" result)
+       result))))
+
+;; The registry ports the 1-arity reconciles through.
+(def ReconcilePorts
+  [:map
+   [:load-slaves [:=> [:cat] [:sequential :map]]]
+   [:update! [:=> [:cat :string :map] :any]]
+   [:terminal-modes [:=> [:cat] [:set :keyword]]]])
+
+(def ReconcileResult
+  [:map [:reconciled s/Count] [:spared s/Count] [:skipped s/Count] [:total s/Count]])
+
+(m/=> reconcile-rehydrated-slaves! [:function
+                                    [:=> [:cat] ReconcileResult]
+                                    [:=> [:cat ReconcilePorts] ReconcileResult]])
 
 ;; =============================================================================
 ;; One-time test-junk purge (maintenance helper — NOT boot-wired)
@@ -128,3 +153,5 @@
                (log/warn "purge-test-junk!: datahike forget failed for" id ":" (.getMessage t))))))
     (log/info "purge-test-junk!: retracted throwaway lings" {:count (count ids) :ids ids})
     {:purged ids :count (count ids)}))
+
+(m/=> purge-test-junk! [:=> [:cat] [:map [:purged [:vector :string]] [:count s/Count]]])

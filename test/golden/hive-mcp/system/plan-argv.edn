@@ -1,0 +1,46 @@
+{:case-0
+ {:out ["-c" "-c" "ls" "nope-not-a-binary"],
+  :in
+  [:yes
+   ["-c" "-c" "ls" "nope-not-a-binary"]
+   {:path "", :cwd "/tmp", :prefix ["env" "S=1"]}]},
+ :case-1
+ {:out ["env" "S=1" "sh" "-c" "/bin/sh"],
+  :in
+  [true
+   ["sh" "-c" "/bin/sh"]
+   {:path "/bin:/usr/bin", :cwd "/", :prefix ["env" "S=1"]}]},
+ :case-2
+ {:out ["env" "S=1" "sh" "ls" "-c" "/bin/sh"],
+  :in
+  [true
+   ["sh" "ls" "-c" "/bin/sh"]
+   {:path "/bin:/usr/bin", :cwd "/tmp", :prefix ["env" "S=1"]}]},
+ :case-3
+ {:out ["env" "S=1" "sh"],
+  :in
+  [true
+   ["sh"]
+   {:path "/bin:/usr/bin", :cwd "/", :prefix ["env" "S=1"]}]},
+ :case-4
+ {:out ["-c" "-c" "ls" "sh"],
+  :in
+  [true
+   ["-c" "-c" "ls" "sh"]
+   {:path "/nonexistent", :cwd "/tmp", :prefix ["systemd-run"]}]},
+ :case-5
+ {:out ["ls" "-c" "/bin/sh"],
+  :in
+  [true
+   ["ls" "-c" "/bin/sh"]
+   {:path "", :cwd "/tmp", :prefix ["env" "S=1"]}]},
+ :case-6
+ {:out ["/bin/sh"],
+  :in
+  [false
+   ["/bin/sh"]
+   {:path "/bin:/usr/bin", :cwd "/tmp", :prefix ["systemd-run"]}]},
+ :case-7
+ {:out [],
+  :in
+  [:yes [] {:path "/bin:/usr/bin", :cwd "/", :prefix ["env" "S=1"]}]}}

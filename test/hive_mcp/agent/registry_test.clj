@@ -128,6 +128,61 @@
       (is (= #{"tool-x" "tool-z"} (set (map :name schemas)))
           "Should only return requested tools"))))
 
+(deftest a-consolidated-root-reaches-a-ling-open
+  (testing "a ling can only send what its schema admits; a consolidated root's
+            commands read params the root does not list (friction
+            20261019120530-4bf9e2f9: carto insert-form unreachable)"
+    (reg/register! [{:name "code" :consolidated true :description "Code."
+                     :inputSchema {:type "object"
+                                   :properties {"command" {:type "string"}}
+                                   :required ["command"]}
+                     :handler identity}
+                    {:name "plain" :description "Plain."
+                     :inputSchema {:type "object" :properties {}}
+                     :handler identity}])
+    (let [by-name (into {} (map (juxt :name identity)) (reg/get-schemas nil))
+          code    (by-name "code")
+          plain   (by-name "plain")]
+      (is (true? (get-in code [:inputSchema :additionalProperties])))
+      (is (clojure.string/includes? (:description code) "Compact schema")
+          "the model is told why")
+      (is (= {"command" {:type "string"}} (get-in code [:inputSchema :properties]))
+          "declared properties are untouched")
+      (is (not (contains? (:inputSchema plain) :additionalProperties))
+          "a non-consolidated tool stays as declared")
+      (is (= "Plain." (:description plain))))))
+
+(deftest a-consolidated-root-names-the-addon-params-it-does-not-list
+  (testing "a ling that sees only the open schema can still find a contributed
+            command's params (WEB-TOOL-DISCOVERY): they are named per command"
+    (hive-addon.registry.commands/contribute!
+     "registry-test-web" :registry-test-addon
+     {"search" {:handler identity
+                :params {"query" {:type "string"} "categories" {:type "array"}
+                         "scrape_results" {:type "boolean"}}}
+      "scrape" {:handler identity :params {"url" {:type "string"}}}
+      "bare"   {:handler identity}})
+    (try
+      (reg/register! [{:name "registry-test-web" :consolidated true :description "Web."
+                       :inputSchema {:type "object"
+                                     :properties {"command" {:type "string"} "query" {:type "string"}}
+                                     :required ["command"]}
+                       :handler identity}
+                      {:name "registry-test-plain-root" :consolidated true :description "Root."
+                       :inputSchema {:type "object" :properties {"command" {:type "string"}}}
+                       :handler identity}])
+      (let [by-name (into {} (map (juxt :name identity)) (reg/get-schemas nil))
+            desc    (:description (by-name "registry-test-web"))]
+        (is (clojure.string/includes? desc "command='<cmd> help'"))
+        (is (clojure.string/ends-with?
+             desc " Addon params not listed: scrape (url); search (categories, scrape_results).")
+            "listed params (query) are not repeated; a command with none is left out")
+        (is (not (clojure.string/includes? (:description (by-name "registry-test-plain-root"))
+                                           "Addon params"))
+            "a root with no contributions says nothing more"))
+      (finally
+        (hive-addon.registry.commands/retract! "registry-test-web" :registry-test-addon)))))
+
 (deftest tool-registry-overwrite-tool
   (testing "Registering tool with same name overwrites"
     (reg/register! [{:name "dup-tool" :description "Original" :handler identity}])
@@ -301,6 +356,28 @@
       (reg/register-agent! ling-v2)
       (is (= :working (:slave/status (.status (reg/get-agent-by-id "same-id"))))
           "Second registration should overwrite"))))
+
+;;; =============================================================================
+;;; refresh! follows the ONE advertised surface
+;;; =============================================================================
+
+(deftest refresh-reseats-the-registry-from-the-advertised-surface
+  (testing "refresh! replaces the registry with the advertised table: stale names go, every advertised name is present once"
+    (reg/register! [{:name "stale-from-before-reload" :handler identity}])
+    (let [n        (reg/refresh!)
+          expected (set (map :name ((requiring-resolve 'hive-mcp.server.routes/advertised-tool-defs))))]
+      (is (pos? n))
+      (is (= n (count expected)))
+      (is (= expected (set (reg/list-tools))))
+      (is (nil? (reg/get-tool "stale-from-before-reload"))))))
+
+(deftest refresh-never-reloads-a-namespace
+  (testing "hive-hot is the only reload authority: refresh! leaves the tools registry namespace object untouched"
+    (require 'hive-mcp.tools.registry)
+    (let [before @(resolve 'hive-mcp.tools.registry/advertised-tools)]
+      (reg/refresh!)
+      (is (identical? before @(resolve 'hive-mcp.tools.registry/advertised-tools))
+          "a :reload would have re-evaluated the defn and minted a new fn object"))))
 
 (comment
   ;; Run tests

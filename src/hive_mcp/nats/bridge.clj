@@ -19,7 +19,8 @@
             [hive-mcp.protocols.delivery-channel :as dc]
             [hive-mcp.channel.core :as channel-core]
             [hive-mcp.agent.error-summary :as es]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -47,6 +48,14 @@
   "True when an inbound payload was emitted by this process."
   [payload]
   (= (:nats/source-node payload) node-id))
+
+(defn source-node-id
+  "This process's node id, the value stamped on outbound payloads as
+   :nats/source-node."
+  []
+  node-id)
+
+(m/=> source-node-id [:=> [:cat] :string])
 
 ;; =============================================================================
 ;; Subject Hierarchy — Canonical Subject Definitions
@@ -89,7 +98,7 @@
   "Build subject for system events.
    E.g. hive.v1.event.agent-spawn"
   [event-type]
-  (str event-prefix "." (name event-type)))
+  (str event-prefix "." (safe-token event-type "unknown")))
 
 (defn event-wildcard
   "Build wildcard subject for all system events.
@@ -226,7 +235,7 @@
   [{:keys [event-type ling-id] :as payload}]
   (let [backbone (eb/get-backbone)
         subject (agent-subject ling-id event-type)]
-    (eb/publish! backbone subject payload)
+    (eb/publish! backbone subject (stamp-self payload))
     (log/debug "[Bridge] Published agent event on" subject)))
 
 ;; =============================================================================
@@ -339,16 +348,33 @@
     (catch Exception e
       (log/warn "[Bridge] failed to republish lifecycle event:" (.getMessage e)))))
 
+(defn- agent-error
+  "Resolve the error of a failed agent event: top-level :error wins, else the
+   :error nested in :result (headless adapters report failures either way)."
+  [{:keys [error result]}]
+  (or error (:error result)))
+
+(defn- shout-agent-event!
+  "Auto-shout an inbound agent event unless this process published it.
+   Our own agent events are already audible in-JVM via local shout fanout, so
+   shouting the NATS echo would double every ling completion/failure."
+  [msg ling-id event-type summary-msg]
+  (if (self-publish? msg)
+    (log/trace "[Bridge] skipping auto-shout for self-published agent event" ling-id)
+    (auto-shout-agent-event! ling-id event-type summary-msg)))
+
 (defn- handle-agent-completed
   "Handle headless agent completion — auto-shout to hivemind piggyback AND
    re-emit slave-lifecycle events into channel.core so swarm/sync handlers
    fire (release claims, mark slave killed, write-through to Datahike).
 
-   Journal write is already done by headless_adapter; no duplicate write here."
-  [{:keys [ling-id task-id result] :as _msg}]
+   The auto-shout is skipped for self-published events; the lifecycle
+   republish always runs. Journal write is already done by headless_adapter;
+   no duplicate write here."
+  [{:keys [ling-id task-id result] :as msg}]
   (log/info "[Bridge] agent completed:" ling-id)
-  (auto-shout-agent-event!
-   ling-id :completed
+  (shout-agent-event!
+   msg ling-id :completed
    (str "Agent " ling-id " completed"
         (when-let [r (:result result)] (str ": " (subs (str r) 0 (min 120 (count (str r))))))))
   ;; Lifecycle: a headless agent completion is BOTH a task-completed and a
@@ -366,18 +392,22 @@
 (defn- handle-agent-failed
   "Handle headless agent failure — auto-shout to hivemind piggyback AND
    re-emit slave-lifecycle events into channel.core so swarm/sync handlers
-   fire (release claims, fail task, remove slave)."
-  [{:keys [ling-id task-id error] :as _msg}]
+   fire (release claims, fail task, remove slave).
+
+   The auto-shout is skipped for self-published events; the lifecycle
+   republish always runs."
+  [{:keys [ling-id task-id] :as msg}]
   (log/info "[Bridge] agent failed:" ling-id)
-  (auto-shout-agent-event!
-   ling-id :error
-   (str "Agent " ling-id " failed: " (summarize-error error)))
-  (when task-id
-    (republish-lifecycle-locally! {:type :task-failed
-                                   :slave-id ling-id
-                                   :task-id task-id
-                                   :error error
-                                   :timestamp (System/currentTimeMillis)}))
+  (let [error (agent-error msg)]
+    (shout-agent-event!
+     msg ling-id :error
+     (str "Agent " ling-id " failed: " (summarize-error error)))
+    (when task-id
+      (republish-lifecycle-locally! {:type :task-failed
+                                     :slave-id ling-id
+                                     :task-id task-id
+                                     :error error
+                                     :timestamp (System/currentTimeMillis)})))
   (republish-lifecycle-locally! {:type :slave-killed
                                  :slave-id ling-id
                                  :timestamp (System/currentTimeMillis)}))
@@ -393,7 +423,9 @@
 
    Loopback gates (incident 2026-05-11):
      1. `self-publish?` drops shouts we just emitted (NATS re-delivers our own
-        publishes back to us; the local atom path already feeds piggyback).
+        publishes back to us; the emitter already fanned them out to every
+        in-process channel, marked :via :local-origin — see
+        hive-mcp.hivemind.messaging/route-shout!).
      2. `:via :nats-inbound` marker propagates to NatsChannel.deliver! so it
         does NOT re-publish; otherwise the channel ping-pongs to NATS, NATS
         echoes back, fanout fans out, NatsChannel re-publishes — 100Hz
@@ -448,3 +480,81 @@
     (eb/unsubscribe! backbone (agent-wildcard :completed))
     (eb/unsubscribe! backbone (agent-wildcard :failed))
     (log/info "[Bridge] Subscriptions stopped")))
+;; =============================================================================
+;; Function Contracts (m16 coverage batch)
+;; =============================================================================
+
+;; Subject builders: tokens are strings, keywords, symbols or nil (blank/nil
+;; -> fallback), strings out. NOTE: safe-token calls (name x), so numbers throw
+;; ClassCastException — a genuine domain limit, recorded as a bug, not fixed.
+;; Publishers: payload maps in, publish return threaded out.
+
+(m/=> shout-subject
+      [:=> [:cat [:or :string :keyword :symbol :nil] [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> shout-wildcard
+      [:function
+       [:=> [:cat] :string]
+       [:=> [:cat :any] :string]])
+
+(m/=> event-subject
+      ;; nil/blank event-type -> hive.v1.event.unknown, like tool-subject: a
+      ;; publish-event! payload without :type must not NPE the publisher.
+      [:=> [:cat [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> event-wildcard
+      [:=> [:cat]
+       :string])
+
+(m/=> agent-subject
+      ;; ling-id is str'd (nil ok); event-type is (name x)'d and nil throws NPE
+      ;; (corrected in cov-facets f07).
+      [:=> [:cat [:or :string :keyword :symbol :nil] [:or :string :keyword :symbol]]
+       :string])
+
+(m/=> agent-wildcard
+      ;; (name nil) throws NPE: nil is outside the domain (corrected in cov-facets f07).
+      [:=> [:cat [:or :string :keyword :symbol]]
+       :string])
+
+(m/=> tool-subject
+      [:=> [:cat [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> tool-wildcard
+      [:=> [:cat]
+       :string])
+
+(m/=> wave-subject
+      [:=> [:cat [:or :string :keyword :symbol :nil] [:or :string :keyword :symbol :nil]]
+       :string])
+
+(m/=> publish-wave-event!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-shout!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-event!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-tool-notification!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> publish-agent-event!
+      [:=> [:cat :map]
+       :any])
+
+(m/=> start-subscriptions!
+      [:=> [:cat]
+       :any])
+
+(m/=> stop-subscriptions!
+      [:=> [:cat]
+       :any])

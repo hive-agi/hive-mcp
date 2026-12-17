@@ -13,7 +13,9 @@
    session lifecycle)."
   (:require [hive-mcp.tools.composite :as composite]
             [hive-mcp.tools.core :refer [mcp-error]]
-            [hive-mcp.extensions.registry :as ext]))
+            [hive-mcp.extensions.registry :as ext]
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -24,7 +26,7 @@
 ;; =============================================================================
 
 (defn- resolve-handler [sym]
-  (try (requiring-resolve sym) (catch Exception _ nil)))
+  (swallow/attempt-ex (requiring-resolve sym)))
 
 (defn- make-delegating-handler
   "Strip subdomain prefix and delegate to inner handler.
@@ -86,7 +88,7 @@
 (def tool-def
   {:name "code"
    :consolidated true
-   :description "Code intelligence: clojure (check/repair/format/eval/wrap), analysis (lsp-mcp). CIDER/REPL operations come from the hive.emacs addon. Addons extend dynamically. Use command='help' to list all."
+   :description "Code intelligence: clojure (check/repair/format/eval/wrap), analysis (lsp-mcp). Editor-only extras (e.g. cider) appear only when an editor addon such as hive.emacs is loaded; nothing here needs one. Addons extend dynamically. Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command"   {:type "string"
                                            :description "Code operation. Core: 'clojure check'. Folded subdomain: 'analysis <cmd>'. Addon subdomains appear at runtime (live when the addon is loaded): 'cider eval' etc. Use command='help' to list all."}
@@ -117,5 +119,10 @@
                                            :description "Max results"}}
                  :required ["command"]}
    :handler #'handle-code})
+
+(defmethod tool-contract/tool-presentation "code" [_]
+  ;; Formatting rewrites a source file and eval runs code in a live image.
+  {:title "Code intelligence"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (def tools [tool-def])

@@ -8,16 +8,35 @@
             [hive-mcp.tools.agent.helpers :as helpers]
             [hive-mcp.agent.protocol :as proto]
             [hive-mcp.agent.ling :as ling]
+            [hive-mcp.agent.ling.lifecycle :as lifecycle]
+            [hive-mcp.transport.spawn :as spawn-chain]
             [hive-mcp.agent.type-registry :as agent-type-registry]
+            [hive-mcp.extensions.effort :as effort]
             [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
-            [hive-mcp.agent.openrouter :as llm-registry]
+            [hive-spi.agent.spawn-route.registry :as spawn-route]
+            [hive-mcp.config.tier-route :as tier-route]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.knowledge-graph.scope :as kg-scope]
             [hive-spi.swarm.guards :as guards]
-            [hive-mcp.config.core :as config]
+            [hive-mcp.schema.tools :as schema]
             [taoensso.timbre :as log]
             [clojure.string :as str]
-            [hive-mcp.channel.audience :as audience]))
+            [hive-mcp.channel.audience :as audience]
+            [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-mcp.emacs-ext.client :as emacs-client]
+            [hive-mcp.agent.grant :as grant]
+            [malli.core :as m]
+            [hive-mcp.tools.result-bridge :as rb]
+            [hive-mcp.context.request :as request-ctx]
+            [hive-mcp.agent.ling.spawn :as spawn-impl]
+            [hive-mcp.extensions.spawn-admission :as admission]
+            [hive-mcp.system.heap-admission :as heap-admission]
+            [hive-mcp.extensions.registry :as ext]
+            [hive-mcp.tools.kanban.card-brief :as card-brief]
+            [hive-spi.kanban.registry :as kanban-port]
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.kanban.transitions :as kt]
+            [hive-mcp.plan.status :as plan-status]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -51,65 +70,96 @@
        "If you need parallel work, use hivemind_shout to request the coordinator\n"
        "to spawn agents on your behalf."))
 
-
-(defn- heap-pressure-defer
-  "Layer 4 OOM backpressure: best-effort heap-headroom admission check.
-   Returns a {:level :heap-pct} map when a new spawn should be DEFERRED
-   (JVM heap fraction >= the soft watermark), or nil to ADMIT.
-
-   Lings launch inside (or alongside) this nREPL JVM; N concurrent
-   heavy spawns atop the multi-GB KG floor have driven kernel OOMs. We shed
-   *new* spawns under pressure rather than hard-kill live agents.
-
-   Reuses the self-contained hive-cache.mem-guard governor, lazily resolved —
-   hive-mcp does NOT statically depend on hive-cache. FAIL-OPEN: a missing
-   governor, any sampling error, or config opt-out all ADMIT (return nil), so
-   the guard can never wedge the spawn path.
-
-   Config — note hive-mcp.config.resolve/get-service-value uses (or val default)
-   which swallows boolean false, so the kill switch is a default-FALSE *disable*
-   flag, not a default-true enable flag:
-     [:swarm :heap-admission-disabled] default false; set true (or env
-       HIVE_MCP_SWARM_HEAP_ADMISSION_DISABLED=true) to force the gate off.
-     [:swarm :heap-admission-soft]      0.0-1.0 heap fraction; nil = mem-guard
-       default 0.80 (env HIVE_MCP_SWARM_HEAP_ADMISSION_SOFT)."
-  []
-  (try
-    (when-not (config/get-service-value :swarm :heap-admission-disabled
-                                        :env "HIVE_MCP_SWARM_HEAP_ADMISSION_DISABLED"
-                                        :parse #(Boolean/parseBoolean %)
-                                        :default false)
-      (when-let [check (requiring-resolve 'hive-cache.mem-guard/check)]
-        (let [soft (config/get-service-value :swarm :heap-admission-soft
-                                             :env "HIVE_MCP_SWARM_HEAP_ADMISSION_SOFT"
-                                             :parse parse-double
-                                             :default nil)
-              wm   (when (number? soft) {:soft soft})
-              {:keys [level heap-pct]} (check nil wm)]
-          (when (contains? #{:soft :hard} level)
-            {:level level :heap-pct heap-pct}))))
-    (catch Throwable _ nil)))
+(defn- heap-refusal
+  "Layer 4: the spawn refusal for a hard-pressure `reading`
+   (`hive-mcp.system.heap-admission/hard-pressure`). Nothing is queued and
+   the brief is dropped, so it says so, with the measured figures and when to
+   retry."
+  [{:keys [level basis heap-pct now-pct post-gc-pct pool watermarks]}]
+  (let [hard-pct (some-> (:hard watermarks) double (* 100.0) Math/round int)
+        retry-s  heap-admission/retry-after-s]
+    {:success            false
+     :refused            true
+     :reason             "heap-pressure"
+     :level              (some-> level clojure.core/name)
+     :basis              (clojure.core/name (or basis :instant))
+     :heap_post_gc_pct   post-gc-pct
+     :heap_now_pct       now-pct
+     :hard_watermark_pct hard-pct
+     :retry_after_s      retry-s
+     :brief_kept         false
+     :message
+     (str "Spawn refused: heap pressure. "
+          (if (= :post-gc basis)
+            (str "The JVM heap is " heap-pct "% full after its last old-gen collection"
+                 (when pool (str " (" pool ")")) ", at or above the hard watermark of "
+                 hard-pct "% (" now-pct "% in use right now, counting uncollected garbage). ")
+            (str "The JVM heap is " heap-pct "% in use, at or above the hard watermark of "
+                 hard-pct "%; no post-GC reading is available here, so this figure "
+                 "counts uncollected garbage. "))
+          "Nothing was queued and the brief was NOT kept: resend the full task text. "
+          "Retry after " retry-s "s. If the post-GC figure stays at or above "
+          hard-pct "%, the live set is too large for -Xmx: raise -Xmx or stop idle lings.")}))
 
 ;;; =============================================================================
 ;;; Spawn Handler
 ;;; =============================================================================
 
+(defn caller-parent
+  "The parent a spawn by `caller-id` is attributed to when no `parent` is
+   named. A coordinator-lane caller counts only when it names a SESSION
+   (`coordinator:<session>`), so the spawn's shouts reach that one window; a
+   lane spelled without a session (`coordinator`, `coordinator-hive`) leaves
+   the spawn root-level, the lane the audience layer routes to every
+   coordinator reader. Blank or nil is root-level. The reading is
+   `hive-mcp.agent.ling.spawn/caller-lineage`, shared with the spawn plan."
+  [caller-id]
+  (spawn-impl/caller-lineage caller-id))
+
+(defn request-caller
+  "The caller id of the request in flight, or nil: the verified caller id of
+   the request first, then the transport-stamped `:_caller_id`, then the
+   request context's asserted caller. Never an argument the agent wrote, so a
+   model-supplied `agent_id` can change nothing here.
+
+   Shared by `spawner` and `effective-parent` so a spawn's recorded parent and
+   its recorded spawner are read through the SAME trust chain and cannot
+   disagree."
+  [{:keys [_caller_id]}]
+  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))]
+    (or (present (request-ctx/current-verified-caller-id))
+        (present _caller_id)
+        (present (request-ctx/current-caller-id)))))
+
 (defn effective-parent
   "The parent a spawn is attributed to. An explicit non-blank `parent` wins.
-   Otherwise the calling agent (`:_caller_id`, stamped on every MCP request by
-   the transport) is the parent. A coordinator-lane caller counts only when
-   it names a SESSION (`coordinator:<session>`), so the spawn's shouts reach
-   that one window; a lane spelled without a session (`coordinator`,
-   `coordinator-hive`) leaves the spawn root-level, the lane the audience
-   layer routes to every coordinator reader."
-  [{:keys [parent _caller_id]}]
-  (let [explicit (when-not (str/blank? (str parent)) parent)
-        caller   (when-not (str/blank? (str _caller_id)) (str _caller_id))]
-    (or explicit
-        (when caller
-          (if (audience/coordinator-reader? caller)
-            (when (audience/coordinator-session caller) caller)
-            caller)))))
+   Otherwise the caller is the parent, read by `request-caller` and reduced by
+   `caller-parent`: the verified caller id of the request in flight, else the
+   transport-stamped `:_caller_id`, else the request context's asserted caller.
+
+   Reading the request context is what makes a nested spawn ownable. A ling
+   that spawns from its own loop reaches this handler in-JVM, so no transport
+   stamps `_caller_id`; the runner binds the ling's own trusted id there (see
+   `hive-mcp.agent.executor/execute-tool`). Without it the child was recorded
+   with no parent at all.
+
+   This is routing (whose window the spawn's shouts reach), not trust: an
+   explicit `parent` may name any agent, so nothing that grants membership
+   reads it. See `spawner`."
+  [{:keys [parent] :as params}]
+  (let [explicit (when-not (str/blank? (str parent)) parent)]
+    (or explicit (caller-parent (request-caller params)))))
+
+(defn spawner
+  "Who actually asked for this spawn: the request's caller, never the
+   `parent` param. Read by `request-caller` and reduced by `caller-parent`.
+   The empty string when the caller is unknown or root-level.
+
+   It is recorded as :slave/spawned-by, and enclave membership (hive-cloak's
+   lineage) follows it instead of :slave/parent, so naming a member session as
+   `parent` inherits nothing."
+  [params]
+  (or (caller-parent (request-caller params)) ""))
 
 (defn- normalize-tier
   "Normalize the optional economy role. cheap delegates model selection to the
@@ -122,6 +172,34 @@
         (throw (ex-info "tier must be cheap or frontier"
                         {:param "tier" :value v}))))))
 
+(defn sandbox-decision
+  "Pure reading of the optional `sandbox` spawn param: nil (host default),
+   true, false, or :refused. Fails CLOSED: only a boolean or the strings
+   \"true\"/\"false\" are accepted. Anything else, a backend name such as
+   \"darkmatter\" or a map naming one, is :refused rather than read as false,
+   which would run the ling with no sandbox at all, or as true, which would
+   silently swap the requested backend for bwrap. Per-spawn backends are card
+   20261006212408-519d3e2b."
+  [v]
+  (cond
+    (nil? v)      nil
+    (boolean? v)  v
+    (= "true" v)  true
+    (= "false" v) false
+    :else         :refused))
+
+(defn normalize-sandbox
+  "`sandbox-decision` of V, throwing on :refused so the spawn is refused."
+  [v]
+  (let [d (sandbox-decision v)]
+    (if (= :refused d)
+      (throw (ex-info (str "sandbox must be true or false; got " (pr-str v)
+                           ". A per-spawn sandbox backend (e.g. darkmatter) is not"
+                           " supported yet, so the spawn is refused rather than run"
+                           " unsandboxed.")
+                      {:param "sandbox" :value v}))
+      d)))
+
 (defn- normalize-token-budget
   "Normalize a positive context-reconstruction budget from MCP JSON."
   [v]
@@ -131,6 +209,174 @@
         (long n)
         (throw (ex-info "token_budget must be a positive integer"
                         {:param "token_budget" :value v}))))))
+
+(def ^:private coerce-loop-params
+  "Raw MCP llm_retries/resume/chat_run_id -> valid SpawnLoopParams, or ex-info."
+  (schema/param-coercer "llm_retries/resume/chat_run_id" schema/SpawnLoopParams))
+
+(defn- resume->backend
+  "Pure: a valid ResumeParam as the kebab map the headless backend reads."
+  [{:keys [run_id at prompt]}]
+  (cond-> {:run-id run_id}
+    at     (assoc :at at)
+    prompt (assoc :prompt prompt)))
+
+(defn turn-budget-normalizer
+  "The turn-budget port: hive-agent's turn_budget normalizer, soft-resolved so
+   core requires no addon statically and grows no namespace under the frozen
+   hive-agent extraction. nil when hive-agent is not on the classpath."
+  []
+  (swallow/attempt (some-> (requiring-resolve 'hive-agent.swarm.wave-params/normalize-turn-budget) deref)))
+
+(defn turn-budget-opt
+  "Pure: the lease spec for a raw turn_budget V through NORMALIZE (the port).
+   nil V -> nil (the backend's defaults). A V with no NORMALIZE (hive-agent
+   absent) throws ex-info naming turn_budget, so a lease is never dropped
+   silently."
+  [normalize v]
+  (when (some? v)
+    (if normalize
+      (normalize v)
+      (throw (ex-info "turn_budget needs the hive-agent addon, which is not loaded"
+                      {:param "turn_budget" :value v})))))
+
+(defn time-budget-opt
+  "Pure: a raw time_budget_ms V as the run's wall-clock budget in ms. An
+   integer or a string of one; positive -> that long. nil, zero or negative
+   -> nil (no deadline, as hive-agent.loop.time-budget reads them). Anything
+   else throws ex-info naming time_budget_ms."
+  [v]
+  (when (some? v)
+    (let [n (cond
+              (integer? v) v
+              (string? v)  (parse-long (str/trim v))
+              :else        nil)]
+      (when-not (integer? n)
+        (throw (ex-info "time_budget_ms must be an integer number of milliseconds"
+                        {:param "time_budget_ms" :value v})))
+      (when (pos? n) (long n)))))
+
+(defn loop-opts
+  "Validate the loop params of a spawn request once, by SpawnLoopParams, and
+   return them as ling opts: {:llm-retries n :resume {...} :chat-run-id s
+   :turn-budget {...} :time-budget-ms n :effort kw}, absent keys omitted. A
+   malformed value throws ex-info with the humanized errors.
+
+   :effort is the canonical reasoning-effort level, validated against the
+   headless backend's own vocabulary (see `hive-mcp.extensions.effort`): an unknown
+   level throws :reasoning/invalid-effort, never silently dropped. It rides
+   the ling ctx to the headless backend the way :turn-budget does.
+
+   :time-budget-ms is the run's wall-clock budget (see time-budget-opt); it
+   rides the ling ctx to the headless backend the way :turn-budget does.
+
+   :turn-budget is the lease spec (hive-agent.swarm.wave-params/normalize-turn-budget,
+   reached through the turn-budget port, see turn-budget-normalizer):
+   kebab keys, :judge a keyword. It rides the ling ctx to the headless
+   backend, which reads it as hive-agent.loop.spawn/build-spawn-config's
+   :turn-budget.
+
+   NORMALIZE is that port, a fn raw-turn_budget -> lease spec; the 1-arity
+   resolves it from the hive-agent addon."
+  ([params] (loop-opts params (turn-budget-normalizer)))
+  ([params normalize]
+   (let [{:keys [llm_retries resume chat_run_id]}
+         (coerce-loop-params (select-keys params [:llm_retries :resume :chat_run_id]))
+         turn-budget (turn-budget-opt normalize (:turn_budget params))
+         time-budget (time-budget-opt (:time_budget_ms params))
+         effort-level (effort/validate (effort/order) (:effort params))]
+     (cond-> {}
+       llm_retries (assoc :llm-retries llm_retries)
+       resume      (assoc :resume (resume->backend resume))
+       chat_run_id (assoc :chat-run-id chat_run_id)
+       turn-budget (assoc :turn-budget turn-budget)
+       time-budget (assoc :time-budget-ms time-budget)
+       effort-level (assoc :effort effort-level)))))
+
+(defn normalize-resume
+  "The MCP `resume` object as the kebab map the headless backend reads:
+   {:run-id str :at {:seq n}|{:turn t}|absent :prompt str?}. nil in, nil out."
+  [v]
+  (:resume (loop-opts {:resume v})))
+
+(defn effort-refusal
+  "Pure: an error message when OPTS carry an :effort that the resolved spawn
+   MODE cannot carry, else nil. CAPABILITIES is the set MODE's headless
+   backend declared at registration, nil when MODE is no registered headless
+   backend (a terminal mode such as claude or vterm), which has no reasoning
+   effort control."
+  [mode opts capabilities]
+  (when (and (some? (:effort opts)) (nil? capabilities))
+    (str "effort needs a headless backend; this spawn resolved to " (pr-str mode)
+         ", which has no reasoning effort control and would drop it. Retry with "
+         "spawn_mode=\"headless\" or omit effort.")))
+
+(m/=> effort-refusal [:=> [:cat :any [:maybe :map] [:maybe set?]] [:maybe :string]])
+
+(defn chat-point-refusal
+  "Pure: an error message when OPTS carry chat-point params that the
+   resolved spawn MODE would silently drop, else nil. CAPABILITIES is the
+   set MODE's backend declared at registration; only :chat-points reads them."
+  [mode opts capabilities]
+  (when-let [given (seq (filter #(contains? opts %) [:resume :chat-run-id]))]
+    (when-not (contains? capabilities :chat-points)
+      (str (str/join " and " (map {:resume "resume" :chat-run-id "chat_run_id"} given))
+           " needs a chat-point capable headless backend; this spawn resolved to "
+           (pr-str mode) ", which would drop them."))))
+
+(defn provider-preflight-refusal
+  "An error map when the resolved spawn MODE would call PROVIDER with a
+   credential that cannot work (secret missing, key rejected, credit
+   exhausted), else nil. Only a registered headless backend calls the provider
+   through hive's configured key; a terminal mode runs its own CLI and is not
+   checked.
+
+   The check itself belongs to the agent backend: it is asked through the
+   hive-spi spawn-route slot (`hive-spi.agent.spawn-route.registry/preflight`),
+   which resolves the installed router on every call. Core names no vendor and
+   reads no provider registry; with no router installed the Noop refuses
+   nothing, so a host with no agent backend spawns as before."
+  [mode provider]
+  (when (and provider (contains? (headless-registry/registered-headless) mode))
+    (spawn-route/preflight (some-> provider str))))
+
+(def ^:dynamic *editor-reachable?*
+  "0-arg port: true when an Emacs daemon answers. Read per spawn."
+  (fn [] (boolean (emacs-client/emacs-running?))))
+
+(defn editor-preflight-refusal
+  "Message refusing MODE when it needs Emacs and REACHABLE? answers false, else nil.
+   REACHABLE? is only called for Emacs-bound modes."
+  [mode reachable?]
+  (when (and (spawn-registry/requires-emacs? mode) (not (reachable?)))
+    (str "spawn_mode " (clojure.core/name mode) " needs a running Emacs daemon, "
+         "and none answered. Start Emacs (emacs --daemon) or retry with "
+         "spawn_mode=\"headless\", which needs no Emacs.")))
+
+(defn resolve-spawn-mode
+  "The spawn mode of a request and how it was chosen. An explicit `requested`
+   mode stays strict: it is returned as is, with no fallback, so the preflight
+   refuses an unusable one by name. With none, the :spawn chain
+   (config.edn [:transports :spawn :chain], shipped [:headless :tmux :vterm])
+   picks the first mode that can serve: one needing Emacs is skipped, with its
+   reason, while Emacs is down. REACHABLE? is the Emacs port.
+   Answers {:mode kw :resolved-by :explicit|:primary|:fallback :skipped [..]}.
+   Throws ex-info naming every skipped mode when none can serve."
+  [requested reachable?]
+  (if requested
+    {:mode (keyword requested) :resolved-by :explicit :skipped []}
+    (let [out (spawn-chain/resolve-mode! (spawn-chain/default-env reachable?))]
+      (if-let [entry (find out :ok)]
+        (let [{:keys [via resolved-by skipped]} (val entry)]
+          {:mode via :resolved-by resolved-by :skipped skipped})
+        (throw (ex-info (str "no spawn mode can serve: "
+                             (str/join "; " (map (fn [{:keys [adapter reason error]}]
+                                                   (str (clojure.core/name adapter) " "
+                                                        (clojure.core/name reason)
+                                                        (when-let [msg (:message error)]
+                                                          (str " (" msg ")"))))
+                                                 (:skipped out))))
+                        {:skipped (:skipped out)}))))))
 
 (defn spawn-brief
   "The initial task a spawn carries: `task`, else `prompt`. Blank counts as
@@ -142,6 +388,609 @@
       (throw (ex-info "task and prompt disagree: pass one initial brief"
                       {:param "prompt"}))
       (or t p))))
+
+;;; =============================================================================
+;;; Card as brief
+;;; =============================================================================
+
+(def ^:dynamic *card-edges*
+  "1-arg port: the KG edges touching card ID, both directions, each a map
+   with :kg-edge/from :kg-edge/to :kg-edge/relation. Rebound by tests."
+  (fn [id]
+    (when-let [from (requiring-resolve 'hive-mcp.knowledge-graph.edges/get-edges-from)]
+      (concat (from id)
+              ((requiring-resolve 'hive-mcp.knowledge-graph.edges/get-edges-to) id)))))
+
+(def ^:dynamic *card-plans*
+  "2-arg port: the plan memories tagged plan-task:<CARD-ID> (the tag
+   plan-to-kanban writes on the plan for every card it creates), read in
+   PROJECT-ID, the card's own project. Rebound by tests."
+  (fn [card-id project-id]
+    ((requiring-resolve 'hive-mcp.vectordb.facade/query-entries)
+     :type "plan" :project-id project-id
+     :tags [(str plan-status/task-prefix card-id)] :limit 20)))
+
+(def ^:dynamic *brief-deadline-ms*
+  "The one deadline, in ms, every read of a card brief shares: the card, its
+   KG links and its plan. A link or plan read still running at the deadline
+   is left out and the brief says so. Rebound by tests."
+  3000)
+
+(defn- plan-entry?
+  [entry]
+  (= "plan" (some-> (:type entry) clojure.core/name)))
+
+(defn card-links
+  "Pure: the ids a card links in EDGES: the other end of each edge touching
+   CARD-ID, in edge order, distinct. Ids only. No edge makes a memory the
+   card's plan: the plan is the one that names the card in its own
+   plan-task tag (see `card-plan`)."
+  [card-id edges]
+  (let [other (fn [{:kg-edge/keys [from to]}] (if (= from card-id) to from))]
+    {:linked (->> edges (map other) (remove #(or (nil? %) (= card-id %))) distinct vec)}))
+
+(m/=> card-links [:=> [:cat :any [:maybe [:sequential :map]]]
+                  [:map [:linked [:vector :any]]]])
+
+(defn- card-plan
+  "The plan whose rules a card brief carries: among PLANS, an entry of type
+   plan tagged plan-task:<CARD-ID> and, when PROJECT-ID is known, in that
+   project. When two qualify the greatest id wins (ids lead with their
+   creation time, so the newest plan), whatever order the store answered
+   them in. nil when none does."
+  [card-id project-id plans]
+  (let [tag (str plan-status/task-prefix card-id)]
+    (->> plans
+         (filter #(and (map? %) (plan-entry? %)
+                       (some (fn [t] (= tag (str t))) (:tags %))
+                       (or (nil? project-id) (nil? (:project-id %))
+                           (= project-id (:project-id %)))))
+         (sort-by (comp str :id) #(compare %2 %1))
+         first)))
+
+(defn- kanban-card?
+  "True when TASK, as the kanban port answered it, is a kanban card: tagged
+   `kanban` when it carries tags, else with a non-blank title. A memory id
+   that is not a card (a decision, a plan, a note) is neither."
+  [task]
+  (boolean (if (seq (:tags task))
+             (some #(= "kanban" (str %)) (:tags task))
+             (not (str/blank? (str (:title task)))))))
+
+(defn card-refusal
+  "The refusal a spawn on card CARD-ID answers when it has no card brief, as
+   data: never a nil brief. REASON is card-unreadable (the default: no such
+   entry, the store failed or did not answer in time) or not-a-card (the id
+   names a memory entry that is not a kanban card)."
+  ([card-id why] (card-refusal card-id why "card-unreadable"))
+  ([card-id why reason]
+   {:success  false
+    :refused  true
+    :reason   reason
+    :card     card-id
+    :message  (if (= "not-a-card" reason)
+                (str "Spawn refused: " card-id " is not a kanban card (" why "), "
+                     "so the ling would start with no brief. Pass the id of a kanban card "
+                     "(`project kanban get task_id=" card-id "` shows what this id is), or pass task.")
+                (str "Spawn refused: kanban card " card-id " cannot be read (" why "), "
+                     "so the ling would start with no brief. Check the id with "
+                     "`project kanban get task_id=" card-id "`, or pass task."))}))
+
+(def ^:private CardRefusal
+  [:map [:success [:= false]] [:refused [:= true]] [:reason :string]
+   [:card :any] [:message :string]])
+
+(m/=> card-refusal [:function
+                    [:=> [:cat :any :string] CardRefusal]
+                    [:=> [:cat :any :string [:enum "card-unreadable" "not-a-card"]] CardRefusal]])
+
+(defn- start-read
+  "THUNK on another thread, its throw read as nil."
+  [thunk]
+  (future (swallow/attempt (thunk))))
+
+(defn- await-read
+  "The value of READ (a `start-read` future) when it answers before DEADLINE
+   (a System/nanoTime instant), else ::late, and READ is cancelled."
+  [deadline read]
+  (let [left (max 0 (quot (- deadline (System/nanoTime)) 1000000))
+        v    (deref read left ::late)]
+    (when (= ::late v) (future-cancel read))
+    v))
+
+(defn default-card-brief
+  "Core's :spawn/card-brief: {:brief text} for card CARD-ID read through the
+   kanban port, rendered by hive-mcp.tools.kanban.card-brief/render with the
+   ids it links in the KG and, when the card's own plan (the plan tagged
+   plan-task:<CARD-ID> in the card's project) has one, that plan's 'Rules for
+   every card' section.
+
+   Every read shares one deadline, `*brief-deadline-ms*`. {:refused map} when
+   the card cannot be read in time, does not exist, or the id is not a kanban
+   card; nothing is spawned, claimed or stamped then. A link or plan read
+   that fails only drops the links or the rules; one still running at the
+   deadline is left out, and the brief names what was left out."
+  [card-id _params]
+  (let [budget   (long *brief-deadline-ms*)
+        deadline (+ (System/nanoTime) (* 1000000 budget))
+        card     (await-read deadline (start-read #(kanban-port/get-task card-id)))]
+    (cond
+      (= ::late card)
+      {:refused (card-refusal card-id (str "the kanban store did not answer within " budget " ms"))}
+
+      (not (and (map? card) (:id card) (not (contains? card :error))))
+      {:refused (card-refusal card-id "no such card, or the kanban store is unreachable")}
+
+      (not (kanban-card? card))
+      {:refused (card-refusal card-id "it is a memory entry of another kind" "not-a-card")}
+
+      :else
+      (let [project (kt/extract-project-id-from-tags card)
+            edges-r (start-read #(vec (*card-edges* card-id)))
+            plans-r (start-read #(vec (*card-plans* card-id project)))
+            edges   (await-read deadline edges-r)
+            plans   (await-read deadline plans-r)
+            plan    (when (sequential? plans) (card-plan card-id project plans))
+            omitted (cond-> []
+                      (= ::late edges) (conj "linked memories")
+                      (= ::late plans) (conj "plan rules"))]
+        {:brief (card-brief/render
+                 card
+                 (cond-> {:linked  (:linked (card-links card-id (if (sequential? edges) edges [])))
+                          :plan-id (:id plan)
+                          :rules   (card-brief/rules-section (:content plan))}
+                   (seq omitted) (assoc :omitted omitted)))}))))
+
+(m/=> default-card-brief [:=> [:cat :any :any]
+                          [:or [:map [:brief :string]] [:map [:refused :map]]]])
+
+(defn card-brief
+  "The card brief of a spawn on CARD-ID: the :spawn/card-brief extension when
+   registered, else `default-card-brief`. {:brief s} or {:refused map}; an
+   extension that throws or answers anything else is a refusal."
+  [card-id params]
+  (let [f   (or (ext/get-extension :spawn/card-brief) default-card-brief)
+        out (try (f card-id params) (catch Throwable t {:error (ex-message t)}))]
+    (cond
+      (and (map? out) (string? (:brief out)) (not (str/blank? (:brief out)))) out
+      (and (map? out) (map? (:refused out))) out
+      :else {:refused (card-refusal card-id (str "the card brief provider answered "
+                                                 (pr-str (if (map? out) (or (:error out) out) out))))})))
+
+(m/=> card-brief [:=> [:cat :any :any] [:or [:map [:brief :string]] [:map [:refused :map]]]])
+
+
+(defn card-of-record-line
+  "The line a task given WITH a card gains: the card stays the brief of record."
+  [card-id]
+  (str "Card " card-id " is the brief of record."))
+
+(m/=> card-of-record-line [:=> [:cat :any] :string])
+
+(defn resolve-brief
+  "The brief a spawn carries and where it came from.
+   - task or prompt (`spawn-brief`) with no card: that text, :source :task.
+   - task or prompt WITH kanban_task_id: the text plus one line naming the
+     card as the brief of record, :source :task.
+   - neither, with kanban_task_id and no resume: the card brief, :source :card,
+     or {:refused map} when the card cannot be read.
+   - neither, with a resume: the resume line (the run carries its brief).
+   - nothing: {:brief nil}.
+   RESUME? is whether the request resumes a chat-point run."
+  [params resume?]
+  (let [t    (spawn-brief params)
+        card (let [c (:kanban_task_id params)] (when-not (str/blank? (str c)) (str c)))]
+    (cond
+      (and t card) {:brief (str t "\n\n" (card-of-record-line card)) :source :task}
+      t            {:brief t :source :task}
+      resume?      {:brief "Continue the resumed run from where it stopped." :source :resume}
+      card         (let [{:keys [brief refused]} (card-brief card params)]
+                     (if refused {:refused refused} {:brief brief :source :card}))
+      :else        {:brief nil})))
+
+(m/=> resolve-brief [:=> [:cat [:maybe :map] :any]
+                     [:or [:map [:brief [:maybe :string]] [:source {:optional true} :keyword]]
+                      [:map [:refused :map]]]])
+
+(def ^:dynamic *grant-domain*
+  "0-arg port: the grant domain fns (hive-mcp.agent.grant/domain), or nil
+   when the hive-agent addon is not loaded. Rebound by tests."
+  grant/domain)
+
+(def ^:dynamic *get-slave*
+  "1-arg port: registry row for a slave id. Rebound by tests."
+  (fn [id] (queries/get-slave id)))
+
+(defn spawn-grant
+  "The grant decision for a spawn by `parent` asking for `requested` (the
+   raw `grant` param, nil = share). {:grant wire-or-nil} or {:refused msg}.
+   See hive-mcp.agent.grant/child-grant. With no grant recorded on the
+   parent's lineage and none requested, nothing changes: {:grant nil}.
+   Either answer also carries :depth, the lineage depth the child sits at
+   (parent depth + 1; a coordinator is 0), which the registry row records.
+
+   `requested` is first read by `grant/requested-grant`: a JSON-object
+   string is parsed (a client whose cached schema predates the parameter
+   sends it as text), any other non-map is refused by message. It used to
+   reach `attenuate` as is and die on a ClassCastException."
+  [parent requested]
+  (let [{requested :ok shape-refusal :refused} (grant/requested-grant requested)]
+    (if shape-refusal
+      {:refused shape-refusal}
+      (let [get-slave *get-slave*
+            parent-wire (grant/recorded-grant get-slave parent)
+            child-depth (inc (long (grant/depth-of get-slave parent)))]
+        (assoc (grant/child-grant (when (or parent-wire requested) (*grant-domain*))
+                                  parent-wire requested child-depth)
+               :depth child-depth)))))
+
+(defn kanban-claim-refusal
+  "Claim card `kanban-task-id` for the spawner before the ling starts, and
+   answer the refusal text when another live owner holds it, else nil. The
+   claim owner is the spawn's `parent` lineage: the explicit parent when
+   given, else the caller (`effective-parent`), so the coordinator that spawns
+   holds the card and its ling works under that claim. `steal_claim` true
+   takes the card over. No card, no owner, or a claim that cannot be checked
+   (store down, unknown card) never blocks a spawn."
+  [{:keys [kanban_task_id steal_claim] :as params}]
+  (when-not (str/blank? (str kanban_task_id))
+    (when-let [owner (effective-parent params)]
+      (let [res (try ((requiring-resolve 'hive-mcp.tools.kanban.events/dispatch-claim!)
+                      {:task-id kanban_task_id :owner owner
+                       :steal-claim? (contains? #{true "true"} steal_claim)})
+                     (catch Throwable e
+                       (log/debug "kanban claim on spawn failed (non-fatal):" (ex-message e))
+                       nil))]
+        (when (= :kanban/claim-refused (:error res))
+          (:message res))))))
+
+(m/=> kanban-claim-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
+
+(defn- shout-tier-transition!
+  "Notify port of tier routing: one hivemind shout per chain transition."
+  [{:keys [event tier route skipped]}]
+  (when-let [shout! (requiring-resolve 'hive-mcp.hivemind.core/shout!)]
+    (shout! "coordinator" :progress
+            {:task "tier-route"
+             :message (str "tier " (clojure.core/name tier)
+                           (if (= event :fell-through)
+                             (str " fell through to its last route " route ": "
+                                  (str/join ", " (map #(str (:route %) " " (clojure.core/name (:reason %)))
+                                                      skipped)))
+                             (str " recovered: now on " route)))})))
+
+(def ^:dynamic *tier-chooser*
+  "Port: (fn [tier]) -> tier-route Choice for a spawn's economy tier.
+   Rebound by tests."
+  (fn [tier] (tier-route/choose! tier {:notify shout-tier-transition!})))
+
+(defn tier-model
+  "The model a spawn of WORKER-TIER runs, and the tier routing behind it.
+   cheap always takes its chain's route (a requested model is ignored);
+   frontier keeps a requested model, else takes its chain's route; no tier
+   keeps the request. CHOOSE is the `*tier-chooser*` port. Answers
+   {:model m :tier-route choice-or-nil}; throws when the chain has no usable
+   route."
+  [worker-tier model choose]
+  (if (or (nil? worker-tier) (and (= :frontier worker-tier) (not (str/blank? model))))
+    {:model model :tier-route nil}
+    (let [choice (choose worker-tier)]
+      (when-not (:route choice)
+        (throw (ex-info (str "tier " (clojure.core/name worker-tier)
+                             " has no usable route: "
+                             (str/join "; " (map #(str (:route %) " " (clojure.core/name (:reason %)))
+                                                 (:skipped choice))))
+                        {:tier worker-tier :skipped (:skipped choice)})))
+      {:model (:route choice) :tier-route choice})))
+
+(m/=> tier-model
+  [:=> [:cat [:maybe :keyword] [:maybe :string] ifn?]
+   [:map [:model [:maybe :string]] [:tier-route [:maybe :map]]]])
+
+(defn- route-request
+  "The route the spawn-route slot answers for REQUEST, or a thrown ex-info
+   carrying the slot's refusal map under :spawn/refusal. REQUEST names
+   :provider and :model as the caller typed them, plus :agent-type and
+   :spawn-mode. Core interprets no vendor: it hands the raw strings to the
+   installed ISpawnRouter and forwards whatever it answers. With no router
+   installed the Noop passes the request through untouched, so a host with no
+   agent backend spawns exactly as before."
+  [request]
+  (let [res (spawn-route/route-spawn request)]
+    (if (:ok res)
+      (:ok res)
+      (throw (ex-info (or (:message res) "spawn route refused")
+                      {:spawn/refusal res})))))
+
+(defn- spawn-request-context
+  "Collect the request-derived values of a spawn, in their original read order."
+  [{:keys [type name cwd presets model provider tier token_budget project_id] :as params}]
+  (let [agent-type (keyword type)
+        parent (effective-parent params)
+        {child-grant :grant grant-refusal :refused child-depth :depth}
+        (spawn-grant parent (:grant params))]
+    (when grant-refusal
+      (throw (ex-info grant-refusal {:grant/refused true})))
+    (let [worker-tier (normalize-tier tier)
+          token-budget (normalize-token-budget token_budget)
+          loop-params (loop-opts params)
+          {brief :brief brief-source :source card-refused :refused}
+          (resolve-brief params (some? (:resume loop-params)))
+          _ (when card-refused
+              (throw (ex-info (:message card-refused) {:spawn/refusal card-refused})))
+          {tier-model-id :model tier-choice :tier-route}
+          (tier-model worker-tier model *tier-chooser*)
+          routed (route-request {:provider (if tier-choice nil provider)
+                                 :model tier-model-id
+                                 :agent-type agent-type
+                                 :spawn-mode (:spawn_mode params)})
+          seed-model (:model routed)
+          seed-provider (:provider routed)
+          substrate (:substrate routed)
+          requested-model (when (and (:requested-model? routed)
+                                     (not (str/blank? tier-model-id)))
+                            tier-model-id)
+          available-models (:available-models? routed)
+          agent-id (or name (helpers/generate-agent-id agent-type))
+          effective-project-id (resolve-project-scope project_id cwd parent)]
+      {:params params :agent-type agent-type :parent parent
+       :requested-model requested-model :available-models available-models
+       :substrate substrate
+       :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
+       :token-budget token-budget :loop-params loop-params :brief brief
+       :effort (:effort loop-params)
+       :brief-source brief-source
+       :tier-route tier-choice
+       :seed-model seed-model :seed-provider seed-provider :agent-id agent-id
+       :presets presets :cwd cwd :project-id effective-project-id})))
+
+(defn- normalize-preset-names
+  [presets]
+  (cond
+    (nil? presets) []
+    (string? presets) [presets]
+    (sequential? presets) (vec presets)
+    :else [presets]))
+
+(defn- normalize-agent-definitions
+  [agents]
+  (when (map? agents)
+    (reduce-kv
+     (fn [m agent-name agent-spec]
+       (assoc m (clojure.core/name agent-name)
+              (if (map? agent-spec)
+                (reduce-kv (fn [m2 k v] (assoc m2 (keyword k) v)) {} agent-spec)
+                agent-spec)))
+     {} agents)))
+
+(defn- normalize-verbosity
+  [verbose]
+  (if (string? verbose) (= "true" verbose) (boolean verbose)))
+
+(defn- choose-spawn-mode!
+  "Resolve and validate the requested spawn mode, retaining chain logging."
+  [requested]
+  (let [chosen-mode (resolve-spawn-mode requested *editor-reachable?*)
+        effective-spawn-mode (:mode chosen-mode)]
+    (when (seq (:skipped chosen-mode))
+      (log/info "Spawn mode chosen through the :spawn chain"
+                (select-keys chosen-mode [:mode :resolved-by :skipped])))
+    (when-not (spawn-registry/valid-mode? effective-spawn-mode)
+      (throw (ex-info (str "spawn_mode must be one of: " (pr-str spawn-registry/mcp-modes))
+                      {:spawn-mode requested})))
+    effective-spawn-mode))
+
+(defn- ling-runtime-options
+  [opts {:keys [params loop-params token-budget]}]
+  (let [{:keys [max_budget_usd kg_compress verbose sliding_window_size]} params]
+    (cond-> opts
+      max_budget_usd (assoc :max-budget-usd max_budget_usd)
+      (some? kg_compress) (assoc :kg-compress? kg_compress)
+      (some? verbose) (assoc :verbose? (normalize-verbosity verbose))
+      (seq loop-params) (merge loop-params)
+      token-budget (assoc :token-budget token-budget)
+      sliding_window_size (assoc :sliding-window-size sliding_window_size))))
+
+(defn- ling-construction-options
+  [{:keys [params seed-model seed-provider substrate requested-model available-models] :as context}
+   {:keys [mode presets agents]}]
+  (let [{:keys [cwd project-id]} context
+        base (cond-> {:cwd cwd
+                      :presets presets
+                      :project-id project-id
+                      :spawn-mode mode
+                      :model seed-model
+                      :provider seed-provider}
+               substrate (assoc :substrate substrate)
+               requested-model (assoc :requested-model requested-model)
+               (seq available-models) (assoc :available-models available-models)
+               agents (assoc :agents agents)
+               (some? (:sandbox params))
+               (assoc :sandbox (normalize-sandbox (:sandbox params))))]
+    (ling-runtime-options base context)))
+
+(defn resume-task-id
+  "The task id a resumed run serves, in the host's dispatch shape
+   task-<NOW>-<first 8 of AGENT-ID>, or nil when the spawn is no resume or has
+   no brief. A resume given no task still starts on the resume brief, but its
+   caller was never told an id to collect it by; the backend adopts a :task-id
+   given in the spawn opts as the run's task id, so the id minted here is the
+   one the spawn answer hands back to `agent collect`. Pure: the caller
+   supplies the clock."
+  [resume brief agent-id now]
+  (when (and (some? resume) (not (str/blank? (str brief))))
+    (let [id (str agent-id)]
+      (str "task-" now "-" (subs id 0 (min 8 (count id)))))))
+
+(m/=> resume-task-id [:=> [:cat :any :any :any :int] [:maybe :string]])
+
+(defn- prepare-ling!
+  "Promote the collected request into a ling and its construction options."
+  [{:keys [params agent-id loop-params] :as context}]
+  (let [{:keys [presets spawn_mode agents]} params
+        presets-vec (normalize-preset-names presets)
+        mode (choose-spawn-mode! spawn_mode)
+        normalized-agents (normalize-agent-definitions agents)
+        construction {:mode mode :presets presets-vec :agents normalized-agents}
+        ling-agent (ling/->ling agent-id (ling-construction-options context construction))
+        run-id (spawn-impl/card-chat-run-id
+                (:kanban_task_id params) (:chat-run-id ling-agent)
+                (headless-registry/headless-capabilities (:spawn-mode ling-agent))
+                spawn-impl/new-chat-run-id)
+        ling-agent (cond-> ling-agent run-id (assoc :chat-run-id run-id))
+        task-id (resume-task-id (:resume loop-params) (:brief context) agent-id
+                                (System/currentTimeMillis))]
+    (cond-> (assoc context :ling-agent ling-agent :mode (:spawn-mode ling-agent)
+                   :presets-vec presets-vec)
+      run-id (assoc :run-id run-id)
+      task-id (assoc :task-id task-id))))
+
+(defn- ensure-ling-preflight!
+  [{:keys [mode loop-params]}]
+  (when-let [refusal (chat-point-refusal mode loop-params
+                                         (headless-registry/headless-capabilities mode))]
+    (throw (ex-info refusal {:spawn-mode mode})))
+  (when-let [refusal (effort-refusal mode loop-params
+                                     (headless-registry/headless-capabilities mode))]
+    (throw (ex-info refusal {:spawn-mode mode :error :reasoning/effort-unsupported
+                             :effort (:effort loop-params)})))
+  (when-let [refusal (editor-preflight-refusal mode *editor-reachable?*)]
+    (throw (ex-info refusal {:spawn-mode mode :fallback "headless"}))))
+
+(defn- seed-spawn-options
+  [{:keys [params parent child-depth child-grant brief mode task-id
+           seed-model seed-provider substrate requested-model available-models]}]
+  (let [{:keys [kanban_task_id max_budget_usd]} params]
+    (cond-> {:task brief
+             :parent parent
+             :depth child-depth
+             :spawned-by (spawner params)
+             :kanban-task-id kanban_task_id
+             :spawn-mode mode
+             :model seed-model
+             :provider seed-provider
+             :spawn/request params}
+      substrate (assoc :substrate substrate)
+      requested-model (assoc :requested-model requested-model)
+      (seq available-models) (assoc :available-models available-models)
+      max_budget_usd (assoc :max-budget-usd max_budget_usd)
+      task-id (assoc :task-id task-id)
+      child-grant (assoc :grant child-grant))))
+
+(defn- route-spawn!
+  "Route exactly once, then preflight the provider that will actually run."
+  [{:keys [params ling-agent] :as context}]
+  (let [routed-opts (spawn-impl/route-spawn-opts (seed-spawn-options context) ling-agent)
+        routed-provider (:provider routed-opts)]
+    (admission/admit! (admission/route-of ling-agent routed-opts))
+    (when-let [err (provider-preflight-refusal (:spawn-mode ling-agent) routed-provider)]
+      (throw (ex-info (str "Provider " (clojure.core/name routed-provider)
+                           " cannot serve this spawn: " (:fix err)) err)))
+    (when-let [refusal (kanban-claim-refusal params)]
+      (throw (ex-info refusal {:kanban/claim-refused (:kanban_task_id params)})))
+    (assoc context :routed-opts routed-opts :choice (:router/choice routed-opts)
+           :routed-model (:model routed-opts) :routed-provider routed-provider)))
+
+(defn- prepare-spawn!
+  [{:keys [agent-type] :as context}]
+  (case agent-type
+    :ling (let [prepared (prepare-ling! context)]
+            (ensure-ling-preflight! prepared)
+            (route-spawn! prepared))))
+
+(defn- spawn-at-boundary!
+  [{:keys [ling-agent routed-opts] :as context}]
+  (assoc context :slave-id (proto/spawn! ling-agent (dissoc routed-opts :spawn/request))))
+
+(defn- log-spawned-ling!
+  [{:keys [agent-id slave-id parent mode routed-provider routed-model choice
+           seed-model seed-provider worker-tier token-budget brief params presets-vec
+           project-id effort]}]
+  (log/info "Spawned ling" {:requested-id agent-id :slave-id slave-id :parent parent
+                            :spawn-mode mode :provider routed-provider :model routed-model
+                            :routed? (some? choice) :requested-model seed-model
+                            :requested-provider seed-provider :tier worker-tier
+                            :token-budget token-budget :task-attached (some? brief)
+                            :cwd (:cwd params) :presets presets-vec :project-id project-id}))
+
+(defn- pname [p] (cond (keyword? p) (clojure.core/name p) (some? p) (str p)))
+
+(defn route-why
+  "Pure: one sentence saying why a spawn runs PROVIDER:MODEL. TIER-ROUTE is
+   the tier chain's choice (nil without a tier), CHOICE the router overlay's
+   (nil when it had no opinion), REQUESTED the model the caller named."
+  [{:keys [requested worker-tier tier-route choice provider model]}]
+  (let [resolved (str (pname provider) ":" model)
+        tier-txt (when worker-tier (str "tier " (clojure.core/name worker-tier)))]
+    (cond
+      choice
+      (str (or tier-txt "the request") ": the router's " (pname (:pool choice))
+           " pool (" (pname (:strategy choice)) ", work class " (pname (:work-class choice))
+           ") chose " resolved)
+
+      tier-route
+      (str tier-txt ": "
+           (case (:source tier-route)
+             :config       (str "the configured chain " (pr-str (:path tier-route)))
+             :ling-default (str "the ling default " (pr-str (:path tier-route)))
+             :shipped      "the shipped chain (no [:ling :tiers] configured)"
+             "its chain")
+           " runs " resolved
+           (when (seq (:skipped tier-route))
+             (str ", after skipping " (str/join ", " (map :route (:skipped tier-route))))))
+
+      (not (str/blank? requested))
+      (str "requested model " requested " resolves to " resolved)
+
+      :else
+      (str "no model named: the backend default runs " resolved))))
+
+(m/=> route-why [:=> [:cat :map] :string])
+
+(defn- spawn-response
+  [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
+           seed-model seed-provider token-budget brief params presets-vec project-id
+           child-grant run-id task-id brief-source tier-route effort]}]
+  (mcp-json
+   (cond-> {:success true :agent-id slave-id :type :ling :parent parent
+            :spawn-mode mode :provider routed-provider :model routed-model
+            :tier worker-tier :routed? (some? choice)
+            ;; One name each: what the caller asked for, what runs, and why.
+            :requested-model (let [m (:model params)] (when-not (str/blank? m) m))
+            :requested-provider (pname (:provider params))
+            :resolved (str (pname routed-provider) ":" routed-model)
+            :why (route-why {:requested (:model params) :worker-tier worker-tier
+                             :tier-route tier-route :choice choice
+                             :provider routed-provider :model routed-model})
+            :token-budget token-budget
+            :task-attached (some? brief) :cwd (:cwd params) :presets presets-vec
+            :project-id project-id}
+     choice (assoc :router-choice (select-keys choice [:pool :strategy :work-class]))
+     effort (assoc :effort effort)
+     child-grant (assoc :grant child-grant)
+     run-id (assoc :run-id run-id)
+     task-id (assoc :task-id task-id)
+     (:kanban_task_id params) (assoc :kanban-task-id (:kanban_task_id params))
+     (= :card brief-source) (assoc :brief-source brief-source)
+     tier-route (assoc :tier-route (cond-> (select-keys tier-route [:source :path :fell-through?])
+                                     (seq (:skipped tier-route))
+                                     (assoc :skipped (mapv #(select-keys % [:route :reason]) (:skipped tier-route)))))
+     (nil? brief) (assoc :warning (str "Spawned with no task: the ling has no brief "
+                                       "and will idle until `agent dispatch` sends one.")))))
+
+(defn- handle-spawn-request!
+  [params]
+  (let [agent-type (keyword (:type params))]
+    (try
+      (-> params spawn-request-context prepare-spawn! spawn-at-boundary!
+          (doto log-spawned-ling!) spawn-response)
+      (catch Exception e
+        (if-let [refusal (:spawn/refusal (ex-data e))]
+          (do (log/warn "Spawn refused" (dissoc refusal :message))
+              (mcp-json refusal))
+          (do (log/error "Failed to spawn agent" {:type agent-type :error (ex-message e)})
+              (mcp-error (str "Failed to spawn " (clojure.core/name agent-type) ": "
+                              (ex-message e)))))))))
 
 (defn handle-spawn
   "Spawn a new ling agent.
@@ -158,120 +1007,113 @@
 
    The full request map rides on opts under :spawn/request for the
    :spawn/opts-overlay extension seam, and is stripped before planning."
-  [{:keys [type name cwd presets model provider tier token_budget project_id kanban_task_id spawn_mode agents max_budget_usd kg_compress sliding_window_size verbose llm_retries sandbox] :as params}]
-  ;; Layer 3: Defense-in-depth spawn guard
-  (if-let [_ (when (guards/child-ling?) :denied)]
+  [params]
+  (if (guards/child-ling?)
     (do
       (log/warn "Spawn denied: child ling attempted agent spawn"
                 {:role (guards/get-role) :depth (guards/ling-depth)})
       (mcp-error (build-spawn-denied-message)))
-    (if-let [defer (heap-pressure-defer)]
-      ;; Layer 4: heap-headroom backpressure — defer rather than launch.
+    (if-let [refusal (some-> (heap-admission/hard-pressure
+                              (or (ext/get-extension :agent/heap-probe)
+                                  heap-admission/heap-probe))
+                             heap-refusal)]
       (do
-        (log/warn "Spawn deferred: heap pressure backpressure" defer)
-        (mcp-json {:success  false
-                   :deferred true
-                   :reason   "heap-pressure"
-                   :level    (clojure.core/name (:level defer))
-                   :heap-pct (:heap-pct defer)
-                   :message  (str "Spawn deferred: JVM heap at " (:heap-pct defer)
-                                  "% (>= soft watermark). Best-effort OOM "
-                                  "backpressure — existing agents keep running; "
-                                  "retry once active lings drain.")}))
-      (let [agent-type (keyword type)]
-      (if-not (and (agent-type-registry/valid-type? agent-type)
-                   (agent-type-registry/spawnable? agent-type))
-        (mcp-error (str "type must be one of: " (pr-str (agent-type-registry/mcp-enum))))
-        (try
-          ;; Resolve provider+model via registry chain
-          (let [parent (effective-parent params)
-                worker-tier (normalize-tier tier)
-                token-budget (normalize-token-budget token_budget)
-                brief (spawn-brief params)
-                resolved (llm-registry/resolve-provider-model
-                           {:provider provider
-                            :model (if (= :cheap worker-tier) nil model)
-                            :agent-type agent-type})
-                effective-model (:model resolved)
-                effective-provider (:provider resolved)
-                agent-id (or name (helpers/generate-agent-id agent-type))
-                effective-project-id (resolve-project-scope project_id cwd parent)]
-            (case agent-type
-              :ling
-              (let [presets-vec (cond
-                                  (nil? presets) []
-                                  (string? presets) [presets]
-                                  (sequential? presets) (vec presets)
-                                  :else [presets])
-                    effective-spawn-mode (keyword (or spawn_mode "claude"))
-                    _ (when-not (spawn-registry/valid-mode? effective-spawn-mode)
-                        (throw (ex-info (str "spawn_mode must be one of: " (pr-str spawn-registry/mcp-modes))
-                                        {:spawn-mode spawn_mode})))
-                    normalized-agents (when (map? agents)
-                                        (reduce-kv
-                                         (fn [m agent-name agent-spec]
-                                           (assoc m (clojure.core/name agent-name)
-                                                  (if (map? agent-spec)
-                                                    (reduce-kv (fn [m2 k v]
-                                                                 (assoc m2 (keyword k) v))
-                                                               {} agent-spec)
-                                                    agent-spec)))
-                                         {} agents))
-                    ling-agent (ling/->ling agent-id (cond-> {:cwd cwd
-                                                              :presets presets-vec
-                                                              :project-id effective-project-id
-                                                              :spawn-mode effective-spawn-mode
-                                                              :model effective-model
-                                                              :provider effective-provider}
-                                                       normalized-agents (assoc :agents normalized-agents)
-                                                       max_budget_usd    (assoc :max-budget-usd max_budget_usd)
-                                                       (some? kg_compress) (assoc :kg-compress? kg_compress)
-                                                       (some? verbose)   (assoc :verbose? (if (string? verbose)
-                                                                                            (= "true" verbose)
-                                                                                            (boolean verbose)))
-                                                       llm_retries       (assoc :llm-retries (if (string? llm_retries)
-                                                                                               (parse-long llm_retries)
-                                                                                               llm_retries))
-                                                       token-budget      (assoc :token-budget token-budget)
-                                                       sliding_window_size (assoc :sliding-window-size sliding_window_size)
-                                                       (some? sandbox)   (assoc :sandbox (if (string? sandbox)
-                                                                                           (= "true" sandbox)
-                                                                                           (boolean sandbox)))))
-                    slave-id (proto/spawn! ling-agent (cond-> {:task brief
-                                                               :parent parent
-                                                               :kanban-task-id kanban_task_id
-                                                               :spawn-mode (:spawn-mode ling-agent)
-                                                               :model effective-model
-                                                               :provider effective-provider
-                                                               :spawn/request params}
-                                                        max_budget_usd (assoc :max-budget-usd max_budget_usd)))]
-                (log/info "Spawned ling" {:requested-id agent-id
-                                          :slave-id slave-id
-                                          :parent parent
-                                          :spawn-mode (:spawn-mode ling-agent)
-                                          :provider effective-provider
-                                          :model effective-model
-                                          :tier worker-tier
-                                          :token-budget token-budget
-                                          :task-attached (some? brief)
-                                          :cwd cwd :presets presets-vec
-                                          :project-id effective-project-id})
-                (mcp-json (cond-> {:success true
-                                   :agent-id slave-id
-                                   :type :ling
-                                   :parent parent
-                                   :spawn-mode (:spawn-mode ling-agent)
-                                   :provider effective-provider
-                                   :model effective-model
-                                   :tier worker-tier
-                                   :token-budget token-budget
-                                   :task-attached (some? brief)
-                                   :cwd cwd
-                                   :presets presets-vec
-                                   :project-id effective-project-id}
-                            (nil? brief)
-                            (assoc :warning (str "Spawned with no task: the ling has no brief "
-                                                 "and will idle until `agent dispatch` sends one.")))))))
-          (catch Exception e
-            (log/error "Failed to spawn agent" {:type agent-type :error (ex-message e)})
-            (mcp-error (str "Failed to spawn " (clojure.core/name agent-type) ": " (ex-message e))))))))))
+        (log/warn "Spawn refused: heap pressure" (dissoc refusal :message))
+        (mcp-json refusal))
+      (let [agent-type (keyword (:type params))]
+        (if-not (and (agent-type-registry/valid-type? agent-type)
+                     (agent-type-registry/spawnable? agent-type))
+          (mcp-error (str "type must be one of: "
+                          (pr-str (agent-type-registry/mcp-enum))))
+          (handle-spawn-request! params))))))
+
+;;; =============================================================================
+;;; Contracts
+;;; =============================================================================
+
+(def SpawnParams
+  "agent spawn params: an open map. Every key is validated (or defaulted) by
+   the body, which answers an MCP error for a bad one, so all are optional."
+  [:maybe [:map
+           [:type {:optional true} [:maybe [:or :string :keyword]]]
+           [:name {:optional true} [:maybe :string]]
+           [:cwd {:optional true} [:maybe :string]]
+           [:task {:optional true} [:maybe :string]]
+           [:prompt {:optional true} [:maybe :string]]
+           [:parent {:optional true} [:maybe :string]]
+           [:_caller_id {:optional true} :any]]])
+
+(def ResumeBackend
+  "A valid resume request as the kebab map the headless backend reads."
+  [:map
+   [:run-id [:string {:min 1}]]
+   [:at {:optional true} [:or [:map [:seq nat-int?]] [:map [:turn nat-int?]]]]
+   [:prompt {:optional true} :string]])
+
+(def LoopOpts
+  "Ling loop opts read from a spawn request; absent keys omitted."
+  [:map
+   [:llm-retries {:optional true} nat-int?]
+   [:resume {:optional true} ResumeBackend]
+   [:chat-run-id {:optional true} [:string {:min 1}]]
+   [:turn-budget {:optional true} :map]
+   [:time-budget-ms {:optional true} pos-int?]
+   [:effort {:optional true} [:maybe :keyword]]])
+
+(def SpawnMode
+  "A spawn mode keyword (open: addons register more), or nil."
+  [:maybe :keyword])
+
+(def GrantDecision
+  "spawn-grant's answer: a grant (nil = share) or a refusal message."
+  [:or
+   [:map [:grant [:maybe :map]] [:depth {:optional true} :int]]
+   [:map [:refused :string] [:depth {:optional true} :int]]])
+
+(m/=> effective-parent [:=> [:cat SpawnParams] [:maybe :string]])
+
+(m/=> caller-parent [:=> [:cat :any] [:maybe :string]])
+
+;; Never nil: the empty string records "root-level", so a lineage reader can
+;; tell a spawn whose spawner is known to be nobody from a row written before
+;; :slave/spawned-by existed.
+(m/=> spawner [:=> [:cat SpawnParams] :string])
+
+(m/=> request-caller [:=> [:cat SpawnParams] [:maybe :string]])
+
+(m/=> sandbox-decision [:=> [:cat :any] [:maybe [:or :boolean [:= :refused]]]])
+
+(m/=> normalize-sandbox [:=> [:cat :any] [:maybe :boolean]])
+
+(m/=> turn-budget-normalizer [:=> [:cat] [:maybe helpers/Port]])
+
+(m/=> turn-budget-opt [:=> [:cat [:maybe helpers/Port] :any] [:maybe :map]])
+
+(m/=> time-budget-opt [:=> [:cat :any] [:maybe pos-int?]])
+
+(m/=> loop-opts
+      [:function
+       [:=> [:cat [:maybe :map]] LoopOpts]
+       [:=> [:cat [:maybe :map] [:maybe helpers/Port]] LoopOpts]])
+
+(m/=> normalize-resume [:=> [:cat :any] [:maybe ResumeBackend]])
+
+(m/=> chat-point-refusal
+      [:=> [:cat SpawnMode [:maybe :map] [:maybe [:set :keyword]]] [:maybe :string]])
+
+(m/=> provider-preflight-refusal
+      [:=> [:cat SpawnMode [:maybe :keyword]]
+       [:maybe [:map [:error :keyword] [:message :string] [:fix :string]]]])
+
+(m/=> editor-preflight-refusal [:=> [:cat SpawnMode helpers/Port] [:maybe :string]])
+
+(m/=> resolve-spawn-mode
+      [:=> [:cat [:maybe [:or :string :keyword]] helpers/Port]
+       [:map [:mode :keyword] [:resolved-by [:enum :explicit :primary :fallback]]
+        [:skipped [:vector :map]]]])
+
+(m/=> spawn-brief [:=> [:cat SpawnParams] [:maybe :string]])
+
+(m/=> spawn-grant [:=> [:cat [:maybe :string] :any] GrantDecision])
+
+(m/=> handle-spawn [:=> [:cat SpawnParams] rb/McpResponse])

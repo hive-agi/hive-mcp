@@ -11,7 +11,8 @@
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.workflows.forge-belt :as forge-belt]
             [hive-mcp.dns.result :as result]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -68,21 +69,22 @@
    `ports` {:spark spark!-ports :smite smite!-ports} reaches the agent-ops effects;
    the 1-arity passes {} so every effect uses its default."
   ([params] (build-fsm-resources params {}))
-  ([{:keys [directory max_slots presets spawn_mode model
+  ([{:keys [directory max_slots presets spawn_mode model effort
             preset seeds ctx_refs kg_node_ids] :as params}
     ports]
    (let [effective-spawn-mode (when spawn_mode (keyword spawn_mode))
-         survey-opts          (dissoc params :directory :max_slots :presets :spawn_mode :model
+         survey-opts          (dissoc params :directory :max_slots :presets :spawn_mode :model :effort
                                       :preset :seeds :ctx_refs :kg_node_ids)]
      {:directory directory
-      :config    {:max-slots   (or max_slots 10)
-                  :presets     (or presets ["ling" "mcp-first" "saa"])
-                  :spawn-mode  effective-spawn-mode
-                  :model       model
-                  :preset      preset
-                  :seeds       seeds
-                  :ctx-refs    ctx_refs
-                  :kg-node-ids kg_node_ids}
+      :config    (cond-> {:max-slots   (or max_slots 10)
+                          :presets     (or presets ["ling" "mcp-first" "saa"])
+                          :spawn-mode  effective-spawn-mode
+                          :model       model
+                          :preset      preset
+                          :seeds       seeds
+                          :ctx-refs    ctx_refs
+                          :kg-node-ids kg_node_ids}
+                   (some? effort) (assoc :effort effort))
       :agent-ops (make-agent-ops {:cleanup-scope (select-keys params [:plan_id :task_ids])
                                   :spawn-mode effective-spawn-mode :model model
                                   :preset preset :seeds seeds
@@ -92,6 +94,21 @@
       :scope-fn   (fn [dir]
                     (when dir (scope/get-current-project-id dir)))
       :clock-fn   #(java.time.Instant/now)})))
+
+(def FsmResources
+  "The Forge Belt FSM resources map build-fsm-resources answers."
+  [:map
+   [:directory [:maybe :string]]
+   [:config [:map [:max-slots :int] [:presets [:sequential :string]]
+             [:spawn-mode [:maybe :keyword]]]]
+   [:agent-ops :map]
+   [:kanban-ops :map]
+   [:scope-fn ifn?]
+   [:clock-fn ifn?]])
+
+(m/=> build-fsm-resources [:function
+                           [:=> [:cat [:maybe :map]] FsmResources]
+                           [:=> [:cat [:maybe :map] [:maybe :map]] FsmResources]])
 
 ;; ── Forge Strike: Legacy (Imperative) ─────────────────────────────────────────
 
@@ -113,7 +130,7 @@
    forge-state]
   (log/info "FORGE STRIKE (legacy): Starting cycle" {:directory  directory
                                                      :max-slots  max_slots
-                                                     :spawn-mode (or spawn_mode "claude")
+                                                     :spawn-mode (or spawn_mode "default")
                                                      :model      model})
   (let [smite-result  (forge-ops/smite! params)
         _             (log/info "FORGE STRIKE: SMITE complete" {:killed (:count smite-result)})
@@ -129,7 +146,7 @@
     (result/ok {:success    true
                 :mode       :imperative
                 :deprecated true
-                :spawn-mode (or spawn_mode "claude")
+                :spawn-mode (or spawn_mode "default")
                 :model      model
                 :smite      smite-result
                 :survey     {:todo-count   (:count survey-result)
@@ -138,8 +155,12 @@
                 :summary    (str "DEPRECATED legacy: Smited " (:count smite-result)
                                  ", surveyed " (:count survey-result) " tasks"
                                  ", sparked " (:count spark-result) " lings"
-                                 " (mode: " (or spawn_mode "claude")
+                                 " (mode: " (or spawn_mode "default")
                                  ", model: " (or model "agent-defaults") ")")})))
+
+(m/=> forge-strike-legacy* [:=> [:cat [:maybe :map] hive-mcp.tools.consolidated.workflow.forge-ops/AtomRef]
+                            [:map [:ok [:map [:success [:= true]] [:mode [:= :imperative]]
+                                        [:deprecated [:= true]] [:summary :string]]]]])
 
 ;; ── Forge Strike: FSM ─────────────────────────────────────────────────────────
 
@@ -149,7 +170,7 @@
   [{:keys [directory max_slots spawn_mode model] :as params} forge-state]
   (log/info "FORGE STRIKE: Starting FSM cycle" {:directory  directory
                                                 :max-slots  max_slots
-                                                :spawn-mode (or spawn_mode "claude")
+                                                :spawn-mode (or spawn_mode "default")
                                                 :model      model})
   (let [resources  (build-fsm-resources params)
         fsm-result (forge-belt/run-single-strike resources)
@@ -174,7 +195,7 @@
                 :plan-complete? (boolean (:plan-complete? survey))
                 :outcome    outcome
                 :mode       :fsm
-                :spawn-mode (or spawn_mode "claude")
+                :spawn-mode (or spawn_mode "default")
                 :model      model
                 :smite      (:smite-result fsm-result)
                 :survey     (assoc (select-keys survey [:blocked :blocked-count :scoped-count
@@ -194,5 +215,9 @@
                                  "Smited " (:total-smited fsm-result 0)
                                  ", surveyed " (get-in fsm-result [:survey-result :count] 0) " tasks"
                                  ", sparked " (:total-sparked fsm-result 0) " lings"
-                                 " (mode: " (or spawn_mode "claude")
+                                 " (mode: " (or spawn_mode "default")
                                  ", model: " (or model "agent-defaults") ")")})))
+
+(m/=> fsm-forge-strike* [:=> [:cat [:maybe :map] hive-mcp.tools.consolidated.workflow.forge-ops/AtomRef]
+                         [:map [:ok [:map [:success :boolean] [:mode [:= :fsm]]
+                                     [:outcome :keyword] [:summary :string]]]]])

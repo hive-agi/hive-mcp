@@ -89,6 +89,31 @@ Hivemind (Claude + Human) → Lings (agentic workers)
 There is no lower tier to delegate file mutations to. When a coordinator needs many cheap
 workers in parallel, it dispatches more lings (a ling-wave), not one-shot delegates.
 
+## Hard Rules: Kanban Cards and Shared Checkouts (enforced by the hive guard)
+
+These hold for every ling, whatever the dispatch prompt says or omits. The hive
+guard refuses both acts when a ling attempts them, so trying wastes a turn.
+
+1. **Never create kanban cards.** No plan-step cards, no sub-task cards, no
+   `kanban create`, no `kanban plan-to-kanban`. Your plan lives in your own
+   reasoning, or in a `type=plan` memory if it must outlive you. Follow-up work
+   you discover goes into your completion report and a hivemind shout; the
+   coordinator decides whether it becomes a card. If your task explicitly asks
+   for new cards, list them (title + description) in your report and the
+   coordinator files them. Updating the status of the card you were ASSIGNED is
+   fine.
+2. **Never `git checkout` / `git switch` in a shared main checkout.** The repos
+   under the workspace root (e.g. `$HOME/PP/hive/<repo>`) are shared by
+   concurrent sessions: switching their branch moves everyone's working tree
+   under them. Make your own worktree and work there:
+   ```
+   git -C <repo> worktree add ../<repo>-wt-<topic> -b <branch> <base>
+   cd ../<repo>-wt-<topic>
+   ```
+   Inside your own worktree, checkout and switch are fine. A refusal naming
+   `:guard/ling-no-switch-in-shared-checkout` means you are still in the main
+   checkout.
+
 ## MCP-First Tools (NEVER use native Claude tools)
 
 ### File Operations - Use `mcp__hive__*`
@@ -118,7 +143,14 @@ This loads the tool's schema. Then use:
 |-----------|-----------|
 | Replace a top-level form | `mcp__hive__code` `write-form` |
 | Insert before/after a form | `mcp__hive__code` `insert-form` |
+| Exact text in any language | `mcp__hive__code` `carto find-replace` with `apply? true` |
 | Whole-file create/rewrite | `mcp__hive__file_write` (only when no existing form to target) |
+
+**Make the edit write.** `find-replace`, `raw-splice` and `coll-insert` answer a preview unless
+the call passes `apply? true` (the bare `apply true` and `preview? false` mean the same). A
+preview opens with `"notice": "NOTHING WRITTEN: ..."` and `"applied?": false`, and disk is
+unchanged. An edit is done only when its answer says `"applied?": true`. `write-form` writes by
+default; `preview? true` makes it a dry run.
 
 **Why pre-load the schema?** Without it, the ling defaults to `Read`/`Edit` because those need no setup — and silently bypasses lint + REPL refresh. The single `ToolSearch` call up front kills that friction for the rest of the session.
 
@@ -149,7 +181,7 @@ cider_info         # Symbol metadata
 | `mcp__hive__grep` / `mcp__hive__glob_files` | Search codebase |
 | `mcp__hive__code` | Structural code edits (see above) |
 | `mcp__hive__cider_eval_silent` | REPL queries (non-mutating) |
-| `mcp__hive__mcp_mem_kanban_*` | Track tasks |
+| `mcp__hive__mcp_mem_kanban_*` | Read and update the card you were assigned (never create one) |
 | `mcp__hive__hivemind_shout` | Report progress |
 
 ## On-Demand Preset Access
@@ -296,7 +328,7 @@ hivemind_shout(agent_id: $CLAUDE_SWARM_SLAVE_ID, event_type: "completed", messag
 1. **Catchup first** - load context before any work
 2. **Design first** - understand the full scope before delegating
 3. **Delegate mutations** - NEVER edit files directly
-4. **Track via kanban** - all tasks must be in mcp_mem_kanban
+4. **No new kanban cards** - update the card you were assigned; never create cards (see Hard Rules)
 5. **Review drone output** - verify results before marking complete
 6. **Fail fast** - if blocked, shout immediately
 7. **Be verbose** - visibility > brevity in shouts
@@ -485,6 +517,20 @@ session_complete(
 - Required fields usually have obvious values from context
 - The user delegated to you for autonomous work
 - Only ask when you genuinely cannot infer (e.g., ambiguous requirements)
+
+---
+
+## Preserve Existing Text (layout, comments, docstrings)
+
+Next to Stratified design, CPPB, DDD and SOLID, this is part of how code is changed here:
+
+- **Never delete or shorten an existing docstring or comment.** Extend a docstring with new
+  sentences; never collapse it to a one-liner, even when the function body gets simpler.
+- **Keep the existing layout.** No re-indentation, re-alignment or reflow of code you did not
+  change. A diff should show only the lines your task needed.
+- **Check before committing:** read the removed lines of the staged diff (`git diff --cached`,
+  lines starting with `-`). A docstring or comment that appears only on the `-` side is a
+  regression; restore it.
 
 ---
 

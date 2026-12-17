@@ -158,6 +158,26 @@
       (is (re-find #"validate" (:text result)))
       (is (re-find #"adapters" (:text result))))))
 
+(deftest test-help-is-documented-from-command-specs
+  (let [t (:text (c-migration/handle-migration {:command "help"}))]
+    (testing "every command with its purpose; past 12 commands is not reached, so params print"
+      (is (re-find #"  - backup: Write a timestamped snapshot\." t))
+      (is (re-find #"scope \(string; one of kg, memory, full; default \"kg\"\)" t))
+      (is (re-find #"  - switch: Change the KG backend" t))
+      (is (re-find #"target \(string; one of datascript, datalevin, datahike; required\)" t)))
+    (testing "the specs document exactly the commands the tree routes"
+      (is (= (set (map name (keys c-migration/handlers)))
+             (set (keys c-migration/command-specs))))))
+  (testing "restore states its exclusive pair and two examples"
+    (let [t (:text (c-migration/handle-migration {:command "restore help"}))]
+      (is (re-find #"not together: path, latest" t))
+      (is (re-find #"\"latest\": \"kg\", \"dry-run\": true" t))
+      (is (re-find #"\"path\": \"data/backups/kg-2026-11-30.edn\"" t))
+      (is (not (re-find #"  - backup" t)))))
+  (testing "every documented param is one the advertised schema declares"
+    (let [props (set (keys (get-in c-migration/tool-def [:inputSchema :properties])))]
+      (is (every? props (mapcat (comp keys :params val) c-migration/command-specs))))))
+
 (deftest test-cli-handler-unknown-command
   (testing "CLI handler returns error for unknown command"
     (let [result (c-migration/handle-migration {:command "nonexistent"})]

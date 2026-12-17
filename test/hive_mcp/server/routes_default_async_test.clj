@@ -9,7 +9,8 @@
    - Commands outside the set are untouched regardless of direction."
   (:require [clojure.test :refer [deftest is testing]]
             [hive-mcp.server.routes :as routes]
-            [hive-mcp.tools.consolidated.memory :as cmem]))
+            [hive-mcp.tools.consolidated.memory :as cmem]
+            [hive-mcp.tools.composite.default-async :as default-async]))
 
 (defn- capture-handler
   "Return [handler captured-ref] where captured-ref is an atom that
@@ -56,11 +57,38 @@
       (is (contains? props "async"))
       (is (= "boolean" (:type (get props "async")))))))
 
-(deftest tools-without-default-async-do-not-advertise-async
-  (testing "the property is injected only where the middleware can act on it"
+(deftest every-tool-advertises-async-opt-in
+  (testing "wrap-handler-async runs in every tool's chain, so every tool declares
+            `async`; without the declaration a client can never send it and a long
+            call holds the agent loop"
     (let [tool  (routes/make-tool (dissoc cmem/tool-def :default-async-commands))
           props (:properties (:inputSchema tool))]
-      (is (not (contains? props "async"))))))
+      (is (= "boolean" (:type (get props "async"))))
+      (is (re-find #"background" (:description (get props "async")))
+          "a sync-by-default tool gets the opt-in wording")
+      (is (= "integer" (:type (get props "async-timeout-ms")))))))
+
+(deftest a-tool-declaring-its-own-async-keeps-it
+  (let [own  {:type "boolean" :description "tool-specific"}
+        tool (routes/make-tool {:name "t" :description "d"
+                                :inputSchema {:type "object"
+                                              :properties {"async" own}}
+                                :handler (fn [_] "ok")})]
+    (is (= own (get-in tool [:inputSchema :properties "async"])))))
+
+(deftest a-contributed-default-async-verb-is-queued-by-default
+  (testing "the keyword a contribution's :default-async folds to is the one the
+            wrapper derives from the command string a caller sends"
+    (let [commands (default-async/contributed-commands
+                    {"ship" {:default-async [:land :watch]}})
+          [h cap]  (capture-handler)
+          wrapped  (routes/wrap-handler-default-async-for-commands h commands)]
+      (wrapped {:command "ship land"})
+      (is (true? (:async @cap)))
+      (wrapped {:command "ship status"})
+      (is (not (contains? @cap :async)) "an undeclared verb of the same command stays in-band")
+      (wrapped {:command "ship land" :async false})
+      (is (false? (:async @cap)) "the caller's opt-out wins"))))
 
 (deftest leaves-read-commands-synchronous
   (testing "read commands (not in set) pass through without :async key"
@@ -84,6 +112,18 @@
     (doseq [cmd [:query :metadata :get :search :expiring :batch-get]]
       (is (not (contains? cmem/write-commands cmd))
           (str cmd " must stay synchronous by default")))))
+
+(deftest edit-answers-in-the-same-turn-unless-async-is-asked-for
+  (testing "edit and batch-edit are not default-async: the caller reads the entry back
+            right after, and an async edit left no result it could see"
+    (doseq [cmd ["edit" "batch-edit"]]
+      (is (not (contains? cmem/write-commands (keyword cmd))))
+      (let [[h cap] (capture-handler)
+            wrapped (routes/wrap-handler-default-async-for-commands h cmem/write-commands)]
+        (wrapped {:command cmd :id "x"})
+        (is (not (contains? @cap :async)) (str cmd " must stay in-band by default"))
+        (wrapped {:command cmd :id "x" :async true})
+        (is (true? (:async @cap)) "an explicit async:true still queues it")))))
 
 (deftest command-string-coerced-to-keyword
   (testing "handler receives :command as string — shim keywordizes for membership check"

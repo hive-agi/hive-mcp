@@ -24,7 +24,8 @@
   (:require [hive-mcp.hivemind.core :as hivemind]
             [hive-mcp.channel.core :as channel]
             [clojure.string :as str]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -66,6 +67,8 @@
    Use this for simple boolean checks without path context."
   [tool-name]
   (contains? tier-3-tools tool-name)) ; data deletion
+
+(m/=> dangerous-tool? [:=> [:cat :any] :boolean])
 
 (def ^:private tier-3-operations
   "Operations that always require human approval regardless of tool"
@@ -133,6 +136,18 @@
       ;; Default: allowed
       :else :allowed)))
 
+(def ToolArguments
+  "A tool call's arguments as the transport hands them: string keys. The
+   path is read from \"file_path\", \"path\" or \"file\", a bash command from
+   \"command\". nil reads as no arguments."
+  [:maybe [:map-of :any :any]])
+
+(def Tier
+  "A permission tier."
+  [:enum :tier-1 :tier-2 :tier-3 :allowed])
+
+(m/=> get-tier [:=> [:cat :any ToolArguments] Tier])
+
 ;;; ============================================================
 ;;; Escalation Handlers
 ;;; ============================================================
@@ -148,8 +163,8 @@
 ;; TODO: Implement
 (defn- handle-tier-2
   "Request coordinator review for tier-2.
-   Returns diff preview, coordinator decides."
-  [_agent-id _tool-name arguments]
+   Returns diff preview, coordinator decides through the :ask! port."
+  [{:keys [ask!]} _agent-id _tool-name arguments]
   (let [path (extract-path arguments)
         ;; Show content preview for coordinator
         content-preview (when-let [content (or (get arguments "new_string")
@@ -163,7 +178,7 @@
                            _agent-id _tool-name path content-preview)
                    (format "TIER-2: Agent %s wants to %s on %s. Approve?"
                            _agent-id _tool-name path))
-        response (hivemind/ask! _agent-id question ["yes" "no"])]
+        response (ask! _agent-id question ["yes" "no"])]
     {:approved (= "yes" (:decision response))
      :tier :tier-2
      :reviewer :coordinator
@@ -173,8 +188,8 @@
 ;; TODO: Implement
 (defn- handle-tier-3
   "Request human approval for tier-3.
-   Blocks until human responds via channel."
-  [_agent-id _tool-name arguments]
+   Blocks until human responds via channel (the :emit! and :ask! ports)."
+  [{:keys [ask! emit!]} _agent-id _tool-name arguments]
   (let [path (extract-path arguments)
         ;; Format arguments for human review (truncate if too long)
         args-preview (let [code (or (get arguments "code")
@@ -195,13 +210,13 @@
         question (format "TIER-3 APPROVAL REQUIRED\n\nAgent: %s\nTool: %s\nPath: %s\n\nArguments:\n%s\n\nApprove this action?"
                          _agent-id _tool-name (or path "N/A") args-preview)]
     ;; Emit channel event for UI notification
-    (channel/emit-event! :approval-request
+    (emit! :approval-request
                          {:agent-id _agent-id
                           :tool _tool-name
                           :arguments arguments
                           :tier :tier-3})
     ;; Block waiting for human decision
-    (let [response (hivemind/ask! _agent-id question ["approve" "deny"])]
+    (let [response (ask! _agent-id question ["approve" "deny"])]
       {:approved (= "approve" (:decision response))
        :tier :tier-3
        :reviewer :human
@@ -215,17 +230,35 @@
      :approved - boolean
      :tier     - which tier was applied
      :reviewer - :auto, :coordinator, or :human
-     :reason   - explanation if denied"
-  [agent-id tool-name arguments]
-  (let [tier (get-tier tool-name arguments)]
+     :reason   - explanation if denied
+
+   Optional `ports` inject the reviewers: :ask! (fn [agent-id question options]
+   -> {:decision ...}, default hivemind/ask!) and :emit! (fn [event-type data],
+   default channel/emit-event!)."
+  [agent-id tool-name arguments & [ports]]
+  (let [tier  (get-tier tool-name arguments)
+        ports (merge {:ask! hivemind/ask! :emit! channel/emit-event!} ports)]
     (log/debug "Permission check:" tool-name "-> tier:" tier)
     (case tier
       :allowed {:approved true :tier :allowed :reviewer :none}
       :tier-1 (handle-tier-1 agent-id tool-name arguments)
-      :tier-2 (handle-tier-2 agent-id tool-name arguments)
-      :tier-3 (handle-tier-3 agent-id tool-name arguments)
+      :tier-2 (handle-tier-2 ports agent-id tool-name arguments)
+      :tier-3 (handle-tier-3 ports agent-id tool-name arguments)
       ;; Unknown tier = deny
       {:approved false :tier tier :reviewer :error :reason "Unknown tier"})))
+
+(def Escalation
+  "escalate!'s verdict. :reason is nil when approved."
+  [:map
+   [:approved :boolean]
+   [:tier Tier]
+   [:reviewer [:enum :none :auto :coordinator :human :error]]
+   [:reason {:optional true} [:maybe :string]]])
+
+(m/=> escalate! [:=> [:cat :any :any ToolArguments
+                         [:? [:maybe [:map [:ask! {:optional true} ifn?]
+                                      [:emit! {:optional true} ifn?]]]]]
+                 Escalation])
 
 ;;; ============================================================
 ;;; Integration Helpers
@@ -236,7 +269,11 @@
   [result]
   (:approved result))
 
+(m/=> approved? [:=> [:cat [:maybe [:map [:approved {:optional true} :any]]]] :any])
+
 (defn requires-escalation?
   "Check if a tool call needs escalation (tier > allowed)."
   [tool-name arguments]
   (not= :allowed (get-tier tool-name arguments)))
+
+(m/=> requires-escalation? [:=> [:cat :any ToolArguments] :boolean])

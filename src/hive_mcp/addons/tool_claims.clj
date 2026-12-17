@@ -197,10 +197,15 @@
                                      [(get-in holder [:contribution :addon-id])
                                       (get-in holder [:tool :name])])))
                            decisions)
+        claimed      (into #{} (keep (fn [{:keys [claim]}]
+                                       (when claim [(:addon-id claim) (:tool claim)])))
+                           decisions)
         installed    (vec (for [{:keys [addon-id tools]} contributions
                                 t (distinct-by-name tools)
                                 :when (contains? holders [addon-id (:name t)])]
-                            (assoc t :addon-source addon-id)))]
+                            (cond-> (assoc t :addon-source addon-id)
+                              (contains? claimed [addon-id (:name t)])
+                              (assoc :addon-claim true))))]
     {:installed installed
      :refused   (into (vec (mapcat :refused decisions)) (in-addon-duplicates contributions))
      :claims    (vec (keep :claim decisions))}))
@@ -220,3 +225,20 @@
 (def valid-resolution?
   "Malli validator for a Resolution."
   (m/validator Resolution))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(m/=> resolve-claims
+      [:=> [:cat [:sequential CoreTool] [:sequential Contribution]] Resolution])
+
+(m/=> refusals-by-addon
+      [:=> [:cat Resolution] [:map-of :any [:vector Refusal]]])
+
+(m/=> claimed-core-names
+      [:=> [:cat [:map [:claims [:sequential Claim]]]] [:set :string]])
+
+(malli.core/=> excludes? [:=> {:provenance/kind :inferred-static, :provenance/source "hive-carto.candidate.mallify.static"} [:cat :any :any] :boolean])
+
+(malli.core/=> refuse [:=> {:provenance/kind :inferred-static, :provenance/source "hive-carto.candidate.mallify.static"} [:cat :any :any :any] :map])

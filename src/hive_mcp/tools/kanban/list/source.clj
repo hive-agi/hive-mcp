@@ -6,7 +6,9 @@
    scoped board that carries the plan's required tags, up to the plan's
    window. The facade-backed adapter lives in
    hive-mcp.tools.memory-kanban.query (it is the boundary); this ns holds
-   the protocol and the in-memory adapter both are held to.")
+   the protocol and the in-memory adapter both are held to."
+  (:require [hive-mcp.tools.kanban.schema :as ks]
+            [malli.core :as m]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -24,6 +26,8 @@
               (when (and (string? t) (.startsWith ^String t "scope:project:"))
                 (subs t (count "scope:project:"))))
             (:tags entry))))
+
+(m/=> project-of [:=> [:cat [:maybe :map]] :any])
 
 (defrecord SeqBoardSource [entries]
   IBoardSource
@@ -43,3 +47,34 @@
   "In-memory board source over a seq of entries."
   [entries]
   (->SeqBoardSource (vec entries)))
+
+(defn merge-boards
+  "One scoped board from several `scoped-board` answers over the same scope:
+   entries unioned by id (first occurrence kept, in order); multi-project? when
+   any answer says so or the union spans more than one project, so a fanned-out
+   fetch answers the flag a single fetch of the union would."
+  [boards]
+  (let [seen    (volatile! #{})
+        entries (into []
+                      (comp (mapcat :entries)
+                            (filter (fn [e]
+                                      (let [id (:id e)]
+                                        (when-not (contains? @seen id)
+                                          (vswap! seen conj id)
+                                          true)))))
+                      boards)]
+    {:entries        entries
+     :multi-project? (boolean (or (some :multi-project? boards)
+                                  (next (distinct (map project-of entries)))))}))
+
+(m/=> merge-boards [:=> [:cat [:sequential [:map [:entries [:maybe [:sequential ks/EntryIn]]]
+                                                 [:multi-project? :boolean]]]]
+                    [:map [:entries [:vector ks/EntryIn]] [:multi-project? :boolean]]])
+
+(def BoardSource
+  "An `IBoardSource` adapter; generates an empty in-memory source."
+  [:fn {:gen/fmap (fn [_] (->SeqBoardSource []))
+        :gen/schema :nil}
+   #(satisfies? IBoardSource %)])
+
+(m/=> ->seq-source [:=> [:cat [:maybe [:sequential ks/EntryIn]]] BoardSource])

@@ -1,102 +1,20 @@
 #!/usr/bin/env bash
-# hive-mcp startup script
+# hive-mcp launcher: a thin shim around the bb launcher (hive-mcp.launch.main).
 #
-# Usage:
-#   bin/hive-mcp                     # desktop profile (default)
-#   bin/hive-mcp --profile k8s-headless
-#   HIVE_PROFILE=k8s-minimal bin/hive-mcp
+# The plan, the config precedence and the effect order live there; this file
+# only finds the checkout, insists on `bb`, and execs. `exec` keeps the pid, so
+# the JVM (and the supervised child) is this script's pid, which is what a
+# caller signalling the launcher expects.
 #
-# Profile precedence: --profile flag > HIVE_PROFILE env > "desktop"
+# stdout is NEVER written here: it is the stdio JSON-RPC channel.
 #
 # Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-# ── Profile resolution ──────────────────────────────────────────────
-# Parse --profile flag from args (consume it, pass rest to clj)
-PROFILE="${HIVE_PROFILE:-desktop}"
-PASSTHROUGH_ARGS=()
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --profile)
-      PROFILE="${2:?'--profile requires a value (desktop, k8s-headless, k8s-minimal)'}"
-      shift 2
-      ;;
-    --profile=*)
-      PROFILE="${1#*=}"
-      shift
-      ;;
-    *)
-      PASSTHROUGH_ARGS+=("$1")
-      shift
-      ;;
-  esac
-done
-
-export HIVE_PROFILE="$PROFILE"
-
-echo "hive-mcp: profile=$HIVE_PROFILE"
-
-# ── Local deps overlay ──────────────────────────────────────────────
-# Merge local.deps.edn (gitignored) via -Sdeps for sibling :local/root overrides.
-# The filename is local.deps.edn — matching .gitignore and the deps.edn comment.
-# (It was previously spelled deps.local.edn here, so the overlay never fired.)
-#
-# Must be a bash ARRAY: the EDN payload contains spaces, and an unquoted
-# "$SDEPS_ARG" scalar word-splits it into separate argv entries, so clj would
-# receive `-Sdeps` `{:deps` `{io.github…` and fail to read the map.
-SDEPS_ARG=()
-if [[ -f "$PROJECT_DIR/local.deps.edn" ]]; then
-  SDEPS_ARG=(-Sdeps "$(cat "$PROJECT_DIR/local.deps.edn")")
-  echo "hive-mcp: merging local.deps.edn"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! command -v bb >/dev/null 2>&1; then
+  echo "hive-mcp: bb (babashka) is not on PATH; see https://babashka.org" >&2
+  exit 127
 fi
-
-# ── AOT boot classes (opt-in) ───────────────────────────────────────
-# HIVE_FAST_BOOT=1 puts target/boot-classes on the classpath, so the addon
-# constructor namespaces load as .class files instead of being compiled at
-# boot. Build them with:
-#
-#   clojure -Sdeps "$(cat local.deps.edn)" -X:aot-boot
-#
-# Clojure loads a .class only when it is newer than its .clj, so a partly
-# stale directory boots a MIXED image — edited namespaces from source, the
-# protocols they were compiled against from class files. Staleness therefore
-# DECLINES the optimization instead of warning past it: the env var asks for
-# a faster boot, never for a different program.
-ALIASES=":mcp"
-STAMP="$PROJECT_DIR/target/boot-classes/.aot-stamp.edn"
-
-fast_boot_requested() {
-  [[ "${HIVE_FAST_BOOT:-}" == "1" || "${HIVE_FAST_BOOT:-}" == "true" ]]
-}
-
-source_newer_than() {
-  find "$PROJECT_DIR/src" "$PROJECT_DIR"/../*/src -type f \
-       \( -name '*.clj' -o -name '*.cljc' \) -newer "$1" -print -quit 2>/dev/null
-}
-
-if fast_boot_requested; then
-  if [[ ! -f "$STAMP" ]]; then
-    echo "hive-mcp: HIVE_FAST_BOOT set but no AOT classes — booting from source"
-    echo "hive-mcp:   build them: clojure -Sdeps \"\$(cat local.deps.edn)\" -X:aot-boot"
-  else
-    STALE="$(source_newer_than "$STAMP" || true)"
-    if [[ -n "$STALE" ]]; then
-      echo "hive-mcp: AOT classes are stale ($STALE is newer) — booting from source"
-      echo "hive-mcp:   rebuild them: clojure -Sdeps \"\$(cat local.deps.edn)\" -X:aot-boot"
-    else
-      ALIASES=":mcp:fast-boot"
-      echo "hive-mcp: fast boot — AOT classes from target/boot-classes"
-    fi
-  fi
-fi
-
-# ── Launch ──────────────────────────────────────────────────────────
-cd "$PROJECT_DIR"
-
-exec clj "${SDEPS_ARG[@]}" -M"$ALIASES" "${PASSTHROUGH_ARGS[@]}"
+exec bb --config "$DIR/../bb.edn" -m hive-mcp.launch.main "$@"

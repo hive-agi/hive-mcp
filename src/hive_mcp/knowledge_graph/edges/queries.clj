@@ -1,5 +1,7 @@
 (ns hive-mcp.knowledge-graph.edges.queries
-  (:require [hive-mcp.knowledge-graph.connection :as conn]))
+  (:require [hive-mcp.knowledge-graph.connection :as conn]
+            [malli.core :as m]
+            [hive-mcp.knowledge-graph.edges.schema :as es]))
 
 (declare get-edge get-edges-from get-edges-to get-edges-by-relation get-edges-by-scope find-edge find-edges-between pull-edge-batch get-all-edges get-all-edge-arcs count-edges)
 
@@ -88,13 +90,25 @@
 
 (defn get-edges-by-scope
   "Query all edges within a specific scope.
-   Returns all edges that have the given scope."
-  [scope]
-  (let [query '[:find [(pull ?e [*]) ...]
-                :in $ ?scope
-                :where
-                [?e :kg-edge/scope ?scope]]]
-    (conn/query query scope)))
+   Returns all edges that have the given scope.
+
+   With {:limit n}: at most n edges, the first n by entity id. The scope's
+   eids are read lazily from the :kg-edge/scope value index and only those n
+   are pulled (narrow `edge-pull-pattern`), so the read touches O(n) datoms
+   instead of materializing every edge of the scope."
+  ([scope]
+   (let [query '[:find [(pull ?e [*]) ...]
+                 :in $ ?scope
+                 :where
+                 [?e :kg-edge/scope ?scope]]]
+     (conn/query query scope)))
+  ([scope {:keys [limit]}]
+   (if (nil? limit)
+     (get-edges-by-scope scope)
+     (into []
+           (comp (partition-all default-edge-batch-size)
+                 (mapcat pull-edge-batch))
+           (take limit (conn/eids-with-value :kg-edge/scope scope))))))
 
 (defn find-edge
   "Find an edge between two nodes.
@@ -232,6 +246,39 @@
            (conn/query scoped-edge-arc-query scope)
            (conn/query edge-arc-query)))))
 
+(defn get-oldest-verified-edges
+  "The `limit` edges with the oldest :kg-edge/last-verified, oldest first
+   (ties by entity id), optionally restricted to `scope`.
+
+   Walks the last-verified value index (conn/attr-values-ascending, AVET -
+   norm 010) and stops after `limit` hits, so it touches O(limit) entities
+   for an unscoped read instead of pulling every edge and sorting in memory.
+   With :scope it reads each candidate's scope until `limit` match.
+
+   Same rows, same order as
+     (take limit (sort-by last-verified (filter in-scope (get-all-edges))))
+   for every edge that carries a last-verified datom. An edge with NO
+   last-verified is not in the index and is not returned; `add-edge!` always
+   stamps one (defaulting to creation time).
+
+   Options:
+     :scope - restrict to edges with this :kg-edge/scope
+     :limit - cap on edges returned (nil = all, which walks the whole index)
+
+   Returns a vector of edge maps shaped like `get-all-edges` rows."
+  [& [{:keys [scope limit]}]]
+  (let [eids     (map first (conn/attr-values-ascending :kg-edge/last-verified))
+        in-scope (if scope
+                   (filter #(= scope (:kg-edge/scope (conn/pull-entity [:kg-edge/scope] %))) eids)
+                   eids)]
+    (pull-edge-batch (cond->> in-scope limit (take limit)))))
+
+(m/=> get-oldest-verified-edges
+     [:=> [:cat [:? [:maybe [:map
+                             [:scope {:optional true} [:maybe es/Scope]]
+                             [:limit {:optional true} [:maybe nat-int?]]]]]]
+      [:vector es/Edge]])
+
 (defn count-edges
   "Count total edges, optionally filtered by scope.
    Uses aggregate query — does not load all edges into memory."
@@ -290,3 +337,31 @@
          (sort-by :kg-edge/created-at)
          (take limit)
          (map #(dissoc % :db/id)))))
+
+(m/=> get-edge [:=> [:cat :any] [:maybe es/Edge]])
+(m/=> get-edges-from [:function [:=> [:cat [:maybe :string]] es/Edges] [:=> [:cat [:maybe :string] es/Scope] es/Edges]])
+(m/=> get-edges-to [:function [:=> [:cat [:maybe :string]] es/Edges] [:=> [:cat [:maybe :string] es/Scope] es/Edges]])
+(m/=> get-edges-by-relation [:function
+                             [:=> [:cat es/Relation] es/Edges]
+                             [:=> [:cat es/Relation es/Scope] es/Edges]])
+(m/=> get-edges-by-scope [:function
+                          [:=> [:cat :string] es/Edges]
+                          [:=> [:cat :string [:maybe [:map [:limit {:optional true} [:maybe pos-int?]]]]]
+                           es/Edges]])
+(m/=> find-edge [:function
+                 [:=> [:cat :string :string] [:maybe es/Edge]]
+                 [:=> [:cat :string :string [:maybe es/Relation]] [:maybe es/Edge]]])
+;; membership is tested with contains?, so the ids must be a set
+(m/=> find-edges-between [:=> [:cat [:set :string]] [:vector es/Edge]])
+(m/=> pull-edge-batch [:=> [:cat [:sequential :int]] [:vector es/Edge]])
+(m/=> get-all-edges [:function
+                     [:=> [:cat] es/Edges]
+                     [:=> [:cat es/Scope] es/Edges]
+                     [:=> [:cat es/Scope es/AllEdgesOpts] es/Edges]])
+(m/=> get-all-edge-arcs [:function
+                         [:=> [:cat] [:vector es/Arc]]
+                         [:=> [:cat es/Scope] [:vector es/Arc]]])
+(m/=> count-edges [:function
+                   [:=> [:cat] es/Count]
+                   [:=> [:cat es/Scope] es/Count]])
+(m/=> get-edges-since [:=> [:cat es/Instant es/SinceOpts] es/Edges])

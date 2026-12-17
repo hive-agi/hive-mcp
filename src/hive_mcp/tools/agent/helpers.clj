@@ -4,7 +4,9 @@
             [hive-mcp.agent.type-registry :as agent-type-registry]
             [hive-spi.editor.services :as svc]
             [taoensso.timbre :as log]
-            [clojure.data.json :as json]))
+            [clojure.data.json :as json]
+            [hive-mcp.tools.agent.reconcile :as reconcile]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -15,7 +17,9 @@
   (str (name agent-type) "-" (java.util.UUID/randomUUID)))
 
 (defn format-agent
-  "Format agent data for response."
+  "Format agent data for response, exposing unverified restore liveness and,
+   for a ling on a registered headless backend, how long ago its loop last
+   made progress (`:liveness-age-ms`)."
   [agent-data]
   (when agent-data
     (let [base {:id (:slave/id agent-data)
@@ -25,8 +29,14 @@
                 :project-id (:slave/project-id agent-data)}]
       (cond-> base
         (:slave/parent agent-data) (assoc :parent (:slave/parent agent-data))
+        (:slave/grant agent-data) (assoc :grant (:slave/grant agent-data))
         (:slave/presets agent-data) (assoc :presets (:slave/presets agent-data))
-        (:slave/created-at agent-data) (assoc :created-at (:slave/created-at agent-data))))))
+        (:slave/created-at agent-data) (assoc :created-at (:slave/created-at agent-data))
+        (:slave/liveness agent-data) (assoc :liveness (:slave/liveness agent-data))
+        (:slave/orphan-reason agent-data) (assoc :reason (:slave/orphan-reason agent-data))
+        (:slave/last-event-at agent-data) (assoc :last-event-at (:slave/last-event-at agent-data))
+        (:ling/effort agent-data) (assoc :effort (:ling/effort agent-data))
+        (some? (:slave/liveness-age-ms agent-data)) (assoc :liveness-age-ms (:slave/liveness-age-ms agent-data))))))
 
 (defn format-agents
   "Format a list of agents for response."
@@ -41,7 +51,11 @@
      :by-status (frequencies (map :status formatted))}))
 
 (defn query-elisp-lings
-  "Query elisp for lings that may not be in DataScript."
+  "Query elisp for lings that may not be in DataScript. nil means unavailable,
+   while an empty sequence means a successful, empty membership query.
+   The vessel is asked only when one is registered (`swarm-core/vessel-registered?`),
+   so a headless host with no editor answers nil at once instead of waiting
+   out a vessel timeout."
   []
   (when (swarm-core/swarm-addon-available?)
     (let [{:keys [success result timed-out]}
@@ -55,25 +69,92 @@
                           {:slave/id (or (:slave-id ling) (:slave_id ling))
                            :slave/name (:name ling)
                            :slave/status (keyword (or (:status ling) "idle"))
-                           :slave/depth 1  ;; lings are depth 1
+                           ;; Emacs reports no parent: an elisp-only ling is depth 1.
+                           :slave/depth 1
                            :slave/cwd (:cwd ling)
                            :slave/project-id (:project-id ling)
                            :slave/presets (:presets ling)}))
-                   (filter :slave/id))))  ;; filter out invalid entries
+                   (filter :slave/id))))
           (catch Exception e
             (log/debug "Failed to parse elisp lings:" (ex-message e))
-            []))))))
+            nil))))))
 
 (defn merge-with-elisp-lings
-  "Merge DataScript agents with elisp lings, DataScript taking precedence."
-  [ds-agents]
-  (try
-    (let [elisp-lings (or (query-elisp-lings) [])
-          ds-ids (set (map :slave/id ds-agents))
-          new-lings (remove #(ds-ids (:slave/id %)) elisp-lings)]
-      (log/debug "Merging agents: DataScript=" (count ds-agents)
-                 "elisp-only=" (count new-lings))
-      (concat ds-agents new-lings))
-    (catch Exception e
-      (log/warn "Failed to merge elisp lings (returning DataScript only):" (ex-message e))
-      ds-agents)))
+  "Merge DataScript agents with elisp lings, DataScript taking precedence.
+   Elisp orphan rows are reconciled against `:probe` (an ILivenessEvidence,
+   default: live registries); dead orphans appear only with `:include-stale?`."
+  ([ds-agents] (merge-with-elisp-lings ds-agents {}))
+  ([ds-agents {:keys [probe include-stale? elisp-lings]}]
+   (try
+     (let [elisp-lings (or elisp-lings (query-elisp-lings) [])
+           ds-ids      (set (map :slave/id ds-agents))
+           elisp-only  (remove #(ds-ids (:slave/id %)) elisp-lings)
+           new-lings   (reconcile/reconcile (or probe (reconcile/live-evidence))
+                                            elisp-only
+                                            {:include-stale? include-stale?})]
+       (log/debug "Merging agents: DataScript=" (count ds-agents)
+                  "elisp-only=" (count new-lings))
+       (concat ds-agents new-lings))
+     (catch Exception e
+       (log/warn "Failed to merge elisp lings (returning DataScript only):" (ex-message e))
+       ds-agents))))
+
+;; =============================================================================
+;; Contracts (kept in this namespace: tools.agent is a frozen extraction prefix)
+;; =============================================================================
+
+(def Port
+  "A function-valued port argument (status fn, task lookup, normalizer...).
+   ifn?, never fn?: sets, keywords and maps are callable too."
+  [:fn {:gen/elements [(constantly nil) identity :slave/id]} ifn?])
+
+(def FormattedAgent
+  "One agent as `format-agent` reports it. The five base keys are always
+   present (nil when the row lacks them); the rest only when set."
+  [:map
+   [:id [:maybe :string]]
+   [:status [:maybe :keyword]]
+   [:type [:maybe :keyword]]
+   [:cwd [:maybe :string]]
+   [:project-id [:maybe :string]]
+   [:parent {:optional true} :string]
+   [:grant {:optional true} :map]
+   [:presets {:optional true} [:sequential :string]]
+   [:created-at {:optional true} :any]
+   [:liveness {:optional true} [:or :keyword :string]]
+   [:reason {:optional true} :string]
+   [:last-event-at {:optional true} :string]
+   [:effort {:optional true} [:maybe :keyword]]
+   [:liveness-age-ms {:optional true} number?]])
+
+(def AgentRows
+  "Agent rows as callers hand them: a seq of row maps, or nil."
+  [:maybe [:sequential [:maybe reconcile/AgentRow]]])
+
+(def FormattedAgents
+  "What `format-agents` answers."
+  [:map
+   [:agents [:vector FormattedAgent]]
+   [:count nat-int?]
+   [:by-type [:map-of [:maybe :keyword] pos-int?]]
+   [:by-status [:map-of [:maybe :keyword] pos-int?]]])
+
+(def MergeOpts
+  "merge-with-elisp-lings options; :elisp-lings bypasses the editor query."
+  [:maybe [:map
+           [:probe {:optional true} [:maybe reconcile/LivenessProbe]]
+           [:include-stale? {:optional true} :any]
+           [:elisp-lings {:optional true} [:maybe [:sequential reconcile/AgentRow]]]]])
+
+(m/=> generate-agent-id [:=> [:cat [:or :keyword :string]] [:string {:min 1}]])
+
+(m/=> format-agent [:=> [:cat [:maybe reconcile/AgentRow]] [:maybe FormattedAgent]])
+
+(m/=> format-agents [:=> [:cat AgentRows] FormattedAgents])
+
+(m/=> query-elisp-lings [:=> [:cat] [:maybe [:sequential reconcile/AgentRow]]])
+
+(m/=> merge-with-elisp-lings
+      [:function
+       [:=> [:cat AgentRows] [:maybe [:sequential [:maybe reconcile/AgentRow]]]]
+       [:=> [:cat AgentRows MergeOpts] [:maybe [:sequential [:maybe reconcile/AgentRow]]]]])

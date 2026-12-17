@@ -13,7 +13,10 @@
             [clojure.string :as str]
             [hive-mcp.multi.registry :as multi-registry]
             [hive-mcp.multi.registry.tools :as r-tools]
-            [hive-mcp.agent.context :as ctx]))
+            [hive-mcp.context.request :as ctx]
+            [hive-mcp.multi.param-coerce :as param-coerce]
+            [malli.core :as m]
+            [hive-spi.tool.contract :as tool-contract]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -24,6 +27,8 @@
   []
   (r-tools/all-names))
 
+(m/=> tool-names [:=> [:cat] [:sequential :string]])
+
 (defn get-tool-handler
   "Resolve a consolidated tool handler by name; nil for a nil or unknown tool.
    Routes through `multi.registry/resolve-tool-handler` (DIP) — covers the
@@ -32,6 +37,8 @@
   [tool-name]
   (when tool-name
     (multi-registry/resolve-tool-handler (name tool-name))))
+
+(m/=> get-tool-handler [:=> [:cat [:maybe [:or :string :keyword :symbol]]] [:maybe hive-mcp.tools.core/ToolHandler]])
 
 ;; ── Lazy Resolution Helpers ───────────────────────────────────────────────────
 
@@ -70,11 +77,14 @@
        "                         {\"id\": \"op2\", \"tool\": \"kg\", \"command\": \"edge\", \"depends_on\": [\"op1\"]}],\n"
        "         \"dry_run\": false}\n"
        "  Operations are topologically sorted by depends_on and executed in waves.\n"
-       "  Independent ops run in parallel within each wave.\n\n"
+       "  Independent ops run in parallel within each wave.\n"
+       "  In a node-id param (from/to/node_id/...), a value equal to a sibling's declared\n"
+       "  id expands to \"$ref:<id>.data.id\" and wires depends_on. There is NO positional\n"
+       "  $N here; a $-prefixed value naming no declared id fails the whole batch.\n\n"
        "== DSL Dispatch (verb syntax) ==\n"
        "  multi {\"dsl\": [[\"m+\", {\"c\": \"hello\", \"t\": \"note\"}],\n"
        "                   [\"k>\", {\"from\": \"$0\", \"to\": \"node-2\", \"rel\": \"implements\"}]]}\n"
-       "  Ops are numbered from $0. In a node-id param (from/to/node_id/...), a bare\n"
+       "  DSL only: the compiler names its ops $0..$n-1. In a node-id param (from/to/node_id/...), a bare\n"
        "  op id refers to that op's result id: \"$0\" expands to \"$ref:$0.data.id\".\n"
        "  Verbs: m+ m? m@ m/ (memory), k> k^ k! k# (kg), a+ a? a! ax (agent),\n"
        "         b+ b> b? b# (kanban), s. s~ s? s< (session), g? g+ g! g> (magit),\n"
@@ -138,6 +148,35 @@
           (format-fn result :compact compact-mode)
           {:type "text" :text (pr-str result)})))))
 
+(defn malformed-operations
+  "Entries of OPERATIONS that are not maps, as [{:index i :value v} ...]
+   (empty when every entry is a map). A string entry would otherwise reach
+   keywordize-map and leak 'nth not supported on this type: Character'
+   (kanban 20260915163543-5aac729f)."
+  [operations]
+  (into []
+        (keep-indexed (fn [i op]
+                        (when-not (map? op)
+                          {:index i :value op})))
+        operations))
+
+(def MalformedOperation
+  "A non-map entry of a batch, named by its index."
+  [:map [:index [:int {:min 0}]] [:value :any]])
+
+(m/=> malformed-operations [:=> [:cat [:maybe [:or [:sequential :any] :string]]] [:vector MalformedOperation]])
+
+(defn malformed-operations-message
+  "Human message naming each non-map entry of a batch by index."
+  [malformed]
+  (str "operations entries must be {id, tool, command, ...} objects; got "
+       (str/join ", " (map (fn [{:keys [index value]}]
+                             (str "index " index " = " (pr-str value)))
+                           malformed))
+       ". For verb sentences use the 'dsl' param: [[verb, params], ...]."))
+
+(m/=> malformed-operations-message [:=> [:cat [:sequential MalformedOperation]] [:string {:min 1}]])
+
 (defn- handle-batch
   "Handle batch dispatch mode with dependency-ordered wave execution.
    Supports async: true for non-blocking dispatch."
@@ -151,6 +190,9 @@
 
     (empty? operations)
     (mcp-error "operations array is empty. Provide at least one operation.")
+
+    (seq (malformed-operations operations))
+    (mcp-error (malformed-operations-message (malformed-operations operations)))
 
     :else
     (let [normalized-ops (thread-caller-directory operations params)]
@@ -281,6 +323,64 @@
 ;; Main Router
 ;; =============================================================================
 
+(defn- target-input-schema
+  "The inputSchema TOOL-NAME advertises, with addon schema extensions merged,
+   or nil when the tool has no flat definition (a multi-only consolidated
+   tool). Resolved lazily: hive-mcp.tools.registry requires this namespace."
+  [tool-name]
+  (rescue nil
+          (when-let [tool-def ((requiring-resolve 'hive-mcp.tools.registry/get-tool-by-name)
+                               tool-name)]
+            (let [schema-ext ((requiring-resolve 'hive-mcp.extensions.registry/get-schema-extensions)
+                              tool-name)]
+              (cond-> (:inputSchema tool-def)
+                (seq schema-ext) (update :properties merge schema-ext))))))
+
+(defn- dispatch-to-tool
+  "Call HANDLER with PARAMS decoded against TOOL-NAME's own schema.
+
+   Params multi does not declare reach it as JSON text, because the client
+   typed them against multi's schema, not the target's (see
+   hive-mcp.multi.param-coerce). A value that cannot be decoded is refused
+   here rather than handed on as the text the target would misread."
+  [tool-name handler params]
+  (let [coerced (param-coerce/coerce-params (target-input-schema tool-name) params)]
+    (if (contains? coerced :ok)
+      (handler (:ok coerced))
+      (mcp-error (str "Parameter error for tool " tool-name ": " (:message coerced))))))
+
+(defn batch-route
+  "Decide whether NORMALIZED params are an `operations` batch. PURE.
+
+   Returns the params to hand to handle-batch, or nil when the call is not a
+   batch. A top-level :tool alongside :operations used to fall through to
+   single dispatch, which called the target with none of the ops' params and
+   ran nothing. Now :operations always means batch, EXCEPT when the command is
+   the target tool's own `batch-*` command, which takes :operations itself.
+   Ops that carry no :tool / :command inherit the top-level ones."
+  [{:keys [tool command operations] :as normalized}]
+  (when (some? operations)
+    (let [tool-blank? (or (nil? tool) (str/blank? (str tool)))
+          own-batch?  (and (not tool-blank?)
+                           (str/starts-with? (str command) "batch-"))]
+      (cond
+        tool-blank? normalized
+        own-batch?  nil
+        :else
+        (let [inherit (fn [op]
+                        (if (map? op)
+                          (cond-> op
+                            (str/blank? (str (:tool op)))
+                            (assoc :tool tool)
+                            (and (some? command) (str/blank? (str (:command op))))
+                            (assoc :command command))
+                          op))]
+          (-> normalized
+              (dissoc :tool :command)
+              (update :operations #(if (sequential? %) (mapv inherit %) %))))))))
+
+(m/=> batch-route [:=> [:cat [:maybe :map]] [:maybe :map]])
+
 (defn handle-multi
   "Route to consolidated tool by :tool param, forwarding remaining params.
 
@@ -320,8 +420,10 @@
       (handle-run normalized)
 
       ;; Batch mode: operations present, no tool specified
-      (and (some? operations) (or (nil? tool) (str/blank? (str tool))))
-      (handle-batch normalized)
+      ;; A top-level tool is a default for ops that omit theirs, not a
+      ;; single dispatch that would drop every op (see batch-route).
+      (some? (batch-route normalized))
+      (handle-batch (batch-route normalized))
 
       ;; No tool and no operations -- show help
       (or (nil? tool) (str/blank? (str tool)))
@@ -337,9 +439,11 @@
       (let [tool-str (str/lower-case (str tool))
             handler  (get-tool-handler tool-str)]
         (if handler
-          (handler (dissoc normalized :tool))
+          (dispatch-to-tool tool-str handler (dissoc normalized :tool))
           (mcp-error (str "Unknown tool: " tool-str
                           ". Available: " (str/join ", " (tool-names)))))))))
+
+(m/=> handle-multi [:=> [:cat [:maybe :map]] :map])
 
 (def tool-def
   {:name "multi"
@@ -358,6 +462,7 @@
                      "kg: start_node, node_id, from, to, relation, direction, max_depth, from_node, to_node, confidence; "
                      "session: commit_msg, task_ids, ctx_id, data, ttl_ms, scope; "
                      "magit: target, count, all, set_upstream, remote; "
+                     "transcript: agent_id, n, turn, full (whole entry content), max_chars; command report = a ling's final text in full; list/find/digest filter by agent (prefix or glob), project, parent, since (2h or ISO), limit; find takes query (substring or /re/), role, tool; list/find card=<kanban id> select exactly that card's exchanges (query optional, full/max_chars give literal text); "
                      "emacs: code, buffer, file, line, text, level, function_name, variable_name, pattern. DSL aliases: c=content, t=type, #=tags, d=directory, q=query, n=name, id=id, p=prompt, f=files.")
    :inputSchema {:type "object"
                  :properties {"tool"    {:type "string"
@@ -402,6 +507,10 @@
                               "operations" {:type "array"
                                             :items {:type "object"}
                                             :description (str "Batch operation array. Each op: {id, tool, command, ...params, depends_on?: [ids]}. "
+                                                              "Cross-op refs: in a node-id param (from/to/node_id/...), a value equal to a sibling op's "
+                                                              "declared id expands to \"$ref:<id>.data.id\" and wires depends_on; anywhere else use the "
+                                                              "explicit \"$ref:<id>.<path>\" form. There is NO positional $N on this surface ($0..$n-1 "
+                                                              "is DSL-only): a $-prefixed value naming no declared id fails the whole batch. "
                                                               "Mutually exclusive with 'dsl'.")}
                               "dsl"        {:type "array"
                                             :items {:type "array"}
@@ -418,7 +527,8 @@
                                                               "c? (config get), c! (set), c* (list). "
                                                               "Param aliases: c=content, t=type, #=tags, d=directory, "
                                                               "q=query, n=name, id=id, p=prompt, f=files. "
-                                                              "Ops are numbered from $0. In a node-id param (from/to/node_id/...), "
+                                                              "DSL only: the compiler names its ops $0..$n-1 in order (the 'operations' "
+                                                              "surface has no positional $N). In a node-id param (from/to/node_id/...), "
                                                               "a bare op id refers to that op's result id: \"$0\" expands to "
                                                               "\"$ref:$0.data.id\". Anywhere else, use the explicit \"$ref:$0.<path>\" form. "
                                                               "Example: [[\"m+\", {\"c\": \"note text\", \"t\": \"note\"}], "
@@ -439,10 +549,16 @@
                                           :description "[session/workflow] Kanban task IDs"}
                               "add_tags" {:type "array"
                                           :items {:type "string"}
-                                          :description "[kanban retag] Extra tags to add"}
+                                          :description "[kanban retag|update] Extra tags to add; on update, in the same commit as new_status"}
                               "remove_tags" {:type "array"
                                              :items {:type "string"}
-                                             :description "[kanban retag] Tags to remove"}
+                                             :description "[kanban retag|update] Tags to remove; on update, in the same commit as new_status"}
+                              "tags_a" {:type "array"
+                                        :items {:type "string"}
+                                        :description "[kanban diff] Run A tags, e.g. [\"run:AGT-1125R3\"]; read across every status"}
+                              "tags_b" {:type "array"
+                                        :items {:type "string"}
+                                        :description "[kanban diff] Run B tags, e.g. [\"run:AGT-1125R4\"]; cards matched on scenario:<x> + persona:<p>"}
                               "exclude_tags" {:type "array"
                                               :items {:type "string"}
                                               :description "[memory query/search] Tags to exclude from results"}
@@ -523,5 +639,10 @@
                  :additionalProperties true
                  :required []}
    :handler #'handle-multi})
+
+(defmethod tool-contract/tool-presentation "multi" [_]
+  ;; multi reaches every other root, so it carries the union of their effects.
+  {:title "Any hive operation, or several at once"
+   :annotations {:destructiveHint true :openWorldHint true}})
 
 (def tools [tool-def])

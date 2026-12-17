@@ -29,7 +29,10 @@
             [hive-mcp.tools.catchup.axiom-cache :as axc]
             [hive-mcp.tools.catchup.bucket-types :as bt]
             [hive-mcp.dns.result :refer [rescue rescue-log]]
-            [clojure.tools.logging :as log])
+            [clojure.tools.logging :as log]
+            [malli.core :as m]
+            [hive-mcp.tools.catchup.shapes :as shapes]
+            [hive-weave.single-flight :as sf])
   (:import [java.lang.ref WeakReference]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -72,7 +75,7 @@
 (defonce ^:private bundles    (atom {}))
 (defonce ^:private content    (atom {}))
 (defonce ^:private refreshing (atom #{}))
-(defonce ^:private in-flight  (atom {}))
+(defonce ^:private in-flight  (sf/registry))
 (defonce ^:private counters   (atom {:hit 0 :stale 0 :miss 0 :content-hit 0 :content-miss 0
                                      :invalidations 0}))
 
@@ -100,30 +103,16 @@
 ;; Single flight
 ;; =============================================================================
 
-(defrecord ^:private Failed [cause])
-
 (defn single-flight
   "Run `compute-fn` for `key` unless a computation for `key` is already in
    flight, in which case wait for it and return its result. A failure is
    re-thrown to the computing caller and surfaced to waiters as an ex-info
-   carrying the cause."
+   carrying the cause.
+
+   Delegates to hive-weave.single-flight/run, the single definition, against
+   this cache's own registry so `stats` can count what is in flight."
   [key compute-fn]
-  (let [p        (promise)
-        [old _]  (swap-vals! in-flight (fn [m] (if (contains? m key) m (assoc m key p))))]
-    (if-let [existing (get old key)]
-      (let [v @existing]
-        (if (instance? Failed v)
-          (throw (ex-info "single-flight compute failed" {:key key} (:cause v)))
-          v))
-      (try
-        (let [v (compute-fn)]
-          (deliver p v)
-          v)
-        (catch Throwable t
-          (deliver p (->Failed t))
-          (throw t))
-        (finally
-          (swap! in-flight dissoc key))))))
+  (sf/run in-flight key compute-fn))
 
 ;; =============================================================================
 ;; Bundle tier
@@ -175,32 +164,46 @@
 
 (declare ensure-subscribed!)
 
+(def ^:dynamic *private-view*
+  "True while the current caller's view of memory is private to it (e.g. it
+   is bound to an enclave, so the store decrypts and shows entries other
+   callers cannot see). Both tiers are then bypassed, read and write: a
+   bundle or entry computed under a private view must never be served to
+   another caller, and a shared one may hide what this caller should see.
+   Bound by catchup (hive-mcp.tools.catchup.private-view); conveyed onto
+   pool threads like every binding."
+  false)
+
 (defn cached-bundle
   "The catchup bundle for `project-id`, computing it with `compute-fn`
    (0-arity) when the cache holds nothing usable for the current store.
 
+     private (*private-view*)               -> compute; nothing read or stored
      fresh  (age < fresh-ttl-ms)            -> cached value
      stale  (fresh-ttl-ms <= age < max-age) -> cached value; refresh in background
      cold   (absent, other store, age >= max-age) -> compute under single-flight"
   [project-id compute-fn]
-  (ensure-subscribed!)
-  (let [now   (now-ms)
-        store (current-store)
-        hit   (let [e (get @bundles project-id)]
-                (when (and e (same-store? e store)) e))
-        age   (when hit (age-ms hit now))]
-    (cond
-      (and hit (< age fresh-ttl-ms))
-      (do (count! :hit) (:value hit))
+  (if *private-view*
+    (do (count! :private) (compute-fn))
+    (do
+      (ensure-subscribed!)
+      (let [now   (now-ms)
+            store (current-store)
+            hit   (let [e (get @bundles project-id)]
+                    (when (and e (same-store? e store)) e))
+            age   (when hit (age-ms hit now))]
+        (cond
+          (and hit (< age fresh-ttl-ms))
+          (do (count! :hit) (:value hit))
 
-      (and hit (< age max-age-ms))
-      (do (count! :stale)
-          (refresh-in-background! project-id compute-fn)
-          (:value hit))
+          (and hit (< age max-age-ms))
+          (do (count! :stale)
+              (refresh-in-background! project-id compute-fn)
+              (:value hit))
 
-      :else
-      (do (count! :miss)
-          (single-flight [:bundle project-id] #(compute-and-store! project-id compute-fn))))))
+          :else
+          (do (count! :miss)
+              (single-flight [:bundle project-id] #(compute-and-store! project-id compute-fn))))))))
 
 ;; =============================================================================
 ;; Content tier
@@ -230,27 +233,31 @@
   "{id -> entry} for `ids`. Ids fresh in the content tier for the current
    store are answered from it; the rest are fetched in one call to
    `fetch-fn` (ids -> seq of entry maps) and stored. Ids the fetch does not
-   return are absent from the result and are not cached."
+   return are absent from the result and are not cached. Under
+   *private-view* every id is fetched and nothing is stored."
   [ids fetch-fn]
-  (let [ids      (vec (distinct (remove nil? ids)))
-        now      (now-ms)
-        store    (current-store)
-        snapshot @content
-        hits     (into {}
-                       (keep (fn [id]
-                               (when-let [e (get snapshot id)]
-                                 (when (and (same-store? e store)
-                                            (< (age-ms e now) max-age-ms))
-                                   [id (:value e)]))))
-                       ids)
-        missing  (vec (remove #(contains? hits %) ids))
-        fetched  (if (seq missing)
-                   (into {} (map (juxt :id identity)) (rescue [] (fetch-fn missing)))
-                   {})]
-    (swap! counters update :content-hit  (fnil + 0) (count hits))
-    (swap! counters update :content-miss (fnil + 0) (count missing))
-    (when (seq fetched) (store-content! fetched now store))
-    (merge hits fetched)))
+  (let [ids (vec (distinct (remove nil? ids)))]
+    (if *private-view*
+      (do (count! :private-content)
+          (into {} (map (juxt :id identity)) (rescue [] (fetch-fn ids))))
+      (let [now      (now-ms)
+            store    (current-store)
+            snapshot @content
+            hits     (into {}
+                           (keep (fn [id]
+                                   (when-let [e (get snapshot id)]
+                                     (when (and (same-store? e store)
+                                                (< (age-ms e now) max-age-ms))
+                                       [id (:value e)]))))
+                           ids)
+            missing  (vec (remove #(contains? hits %) ids))
+            fetched  (if (seq missing)
+                       (into {} (map (juxt :id identity)) (rescue [] (fetch-fn missing)))
+                       {})]
+        (swap! counters update :content-hit  (fnil + 0) (count hits))
+        (swap! counters update :content-miss (fnil + 0) (count missing))
+        (when (seq fetched) (store-content! fetched now store))
+        (merge hits fetched)))))
 
 ;; =============================================================================
 ;; Invalidation
@@ -304,3 +311,38 @@
   "True once `invalidate!` is registered with write-events."
   []
   (contains? (write-events/listener-keys) ::invalidate))
+
+;; =============================================================================
+;; Contracts
+;; =============================================================================
+
+(def Stats
+  "`stats`: the counters (named by the tiers that bumped them) plus the tier
+   sizes, every value a count."
+  [:map
+   [:bundles nat-int?] [:content nat-int?] [:refreshing nat-int?] [:in-flight nat-int?]
+   [:hit nat-int?] [:stale nat-int?] [:miss nat-int?]])
+
+(def ComputeFn
+  "A 0-arity computation the cache runs at most once per key."
+  [:fn {:gen/schema [:enum {} {:axioms [{:id "e1"}]}] :gen/fmap constantly} ifn?])
+
+(def FetchFn
+  "ids -> seq of entry maps, the batch read the content tier falls back to."
+  [:fn {:gen/schema [:vector {:gen/max 2} shapes/Entry] :gen/fmap constantly} ifn?])
+
+(def Ids
+  "Entry ids to resolve; nils are dropped, duplicates collapse."
+  [:maybe [:or {:gen/schema [:vector {:gen/max 4} shapes/EntryId]}
+           [:sequential :any] [:set :any]]])
+
+(m/=> now-ms [:=> [:cat] :int])
+(m/=> stats [:=> [:cat] Stats])
+(m/=> reset-cache! [:=> [:cat] :nil])
+(m/=> single-flight [:=> [:cat [:any {:gen/schema :keyword}] ComputeFn] :any])
+(m/=> cached-bundle [:=> [:cat shapes/ProjectId ComputeFn] :any])
+(m/=> cached-entries [:=> [:cat Ids FetchFn] [:map-of :any shapes/Entry]])
+(m/=> invalidate! [:=> [:cat shapes/MemoryWrite] :nil])
+(m/=> evict-stale! [:=> [:cat] nat-int?])
+(m/=> ensure-subscribed! [:=> [:cat] :nil])
+(m/=> subscribed? [:=> [:cat] :boolean])

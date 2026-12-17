@@ -10,10 +10,13 @@
 
    Registry (register-store!/get-store/set-store!) + id utils stay here."
   (:require [clojure.string]
+            [hive-spi.memory.contract :as contract]
             [hive-spi.memory.ids :as ids]
             [hive-spi.memory.ports :as ports]
             [malli.core :as m]
-            [hive-spi.memory.registry :as sreg]))
+            [hive-spi.memory.registry :as sreg]
+            [hive-mcp.protocols.memory-read :as mread]
+            [hive-mcp.resilience.swallow :as swallow]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -70,14 +73,18 @@
   (ports/delete-entry! store id))
 
 (defn query-entries
-  "See `hive-spi.memory.ports/query-entries`."
+  "See `hive-spi.memory.ports/query-entries`.
+   A store error Result (e.g. :milvus/read-incomplete) answers as an empty
+   vector marked incomplete (`hive-mcp.protocols.memory-read/read-answer`)."
   [store opts]
-  (ports/query-entries store opts))
+  (mread/read-answer :query-entries (ports/query-entries store opts)))
 
 (defn search-similar
-  "See `hive-spi.memory.ports/search-similar`."
+  "See `hive-spi.memory.ports/search-similar`.
+   A store error Result (e.g. :milvus/read-incomplete) answers as an empty
+   vector marked incomplete (`hive-mcp.protocols.memory-read/read-answer`)."
   [store query-text opts]
-  (ports/search-similar store query-text opts))
+  (mread/read-answer :search-similar (ports/search-similar store query-text opts)))
 
 (defn supports-semantic-search?
   "See `hive-spi.memory.ports/supports-semantic-search?`."
@@ -152,16 +159,31 @@
   "Check if a default memory store has been configured."
   sreg/store-set?)
 
+(def StoreIds
+  "The ids a batch read takes: any sequential or set of ids."
+  [:maybe [:or [:sequential :any] [:set :any]]])
+
+(def StoreEntries
+  "What a batch read answers: a seq of entry maps, missing ids omitted."
+  [:maybe [:sequential :map]])
+
+(def ProjectionOpts
+  "Options `get-entries-projected` reads; nil and a nil :output-fields mean no
+   projection."
+  [:maybe [:map [:output-fields {:optional true}
+                 [:maybe [:or [:sequential [:or :string :keyword]]
+                          [:set [:or :string :keyword]]]]]]])
+
 (defn reset-active-store!
   "Disconnect the :default store and drop it from the registry. Leaves other
    registry entries untouched. Never deletes store data."
   []
   (when-let [store (:default (registered-stores))]
-    (try
-      (disconnect! store)
-      (catch Exception _)))
+    (swallow/attempt-ex (disconnect! store)))
   (unregister-store! :default)
   nil)
+
+(m/=> reset-active-store! [:=> [:cat] :nil])
 
 ;;; ============================================================================
 ;;; Lifecycle Convenience Functions
@@ -176,9 +198,12 @@
    store is registered, false when the health check throws."
   []
   (when (store-set?)
-    (try
-      (:healthy? (health-check (get-store)))
-      (catch Exception _ false))))
+    ;; a vector box keeps a nil :healthy? distinct from a throw (false)
+    (if-let [[healthy?] (swallow/attempt-ex [(:healthy? (health-check (get-store)))])]
+      healthy?
+      false)))
+
+(m/=> active-store-healthy? [:=> [:cat] [:maybe :boolean]])
 
 (defn active-store-status
   "Get comprehensive status of the active store: `store-status` merged with
@@ -190,6 +215,8 @@
              (try (health-check store)
                   (catch Exception e
                     {:healthy? false :errors [(.getMessage e)]}))))))
+
+(m/=> active-store-status [:=> [:cat] [:maybe :map]])
 
 ;;; --- IMemoryStoreWithAnalytics ---
 
@@ -215,19 +242,25 @@
   [store]
   (satisfies? ports/IMemoryStoreWithAnalytics store))
 
+(m/=> analytics-store? [:=> [:cat :any] :boolean])
+
 ;;; --- IMemoryStoreBatch (batched reads) ---
 
 (def IMemoryStoreBatch ports/IMemoryStoreBatch)
 
 (defn get-entries
-  "See `hive-spi.memory.ports/get-entries`."
+  "See `hive-spi.memory.ports/get-entries`.
+   A store error Result answers as an empty vector marked incomplete
+   (`hive-mcp.protocols.memory-read/read-answer`)."
   [store ids]
-  (ports/get-entries store ids))
+  (mread/read-answer :get-entries (ports/get-entries store ids)))
 
 (defn batch-read-store?
   "Check if the store can fetch many entries in one backend round-trip."
   [store]
   (satisfies? ports/IMemoryStoreBatch store))
+
+(m/=> batch-read-store? [:=> [:cat :any] :boolean])
 
 ;;; --- IMemoryStoreMetadataWrite (no-embed metadata writes) ---
 
@@ -242,6 +275,8 @@
   "Check if the store supports the no-embed metadata write surface."
   [store]
   (satisfies? ports/IMemoryStoreMetadataWrite store))
+
+(m/=> metadata-write-store? [:=> [:cat :any] :boolean])
 
 ;;; --- IMemoryStoreWithStaleness ---
 
@@ -267,10 +302,14 @@
   [store]
   (satisfies? ports/IMemoryStoreWithStaleness store))
 
+(m/=> staleness-store? [:=> [:cat :any] :boolean])
+
 (defn batch-store?
   "Check if the store supports batched reads."
   [store]
   (satisfies? ports/IMemoryStoreBatch store))
+
+(m/=> batch-store? [:=> [:cat :any] :boolean])
 
 (defn get-entries-projected
   "Batch-fetch entries by IDs, then trim to `output-fields` when provided.
@@ -287,6 +326,12 @@
        (let [ks (set (map keyword output-fields))]
          (mapv #(select-keys % ks) entries))
        entries))))
+
+;; The store input is loose: protocol dispatch rejects a value that does not
+;; extend IMemoryStoreBatch.
+(m/=> get-entries-projected [:function
+                             [:=> [:cat :any StoreIds] StoreEntries]
+                             [:=> [:cat :any StoreIds ProjectionOpts] StoreEntries]])
 
 ;;; --- IMemoryStoreWithRouting (multi-container routing) ---
 
@@ -306,6 +351,8 @@
   "Check if the store supports container-routing introspection + relocation."
   [store]
   (satisfies? ports/IMemoryStoreWithRouting store))
+
+(m/=> routing-store? [:=> [:cat :any] :boolean])
 
 ;;; --- IMemoryStoreTemporal (bitemporal queries) ---
 
@@ -336,6 +383,8 @@
   [store]
   (satisfies? ports/IMemoryStoreTemporal store))
 
+(m/=> temporal-store? [:=> [:cat :any] :boolean])
+
 ;;; IMemoryStoreLiveness lives in its own ns to keep this file from
 ;;; needing reloads. See `hive-mcp.protocols.memory-liveness`.
 
@@ -357,10 +406,86 @@
 
 (def MemoryStore
   "Any value satisfying the canonical hive-spi.memory.ports/IMemoryStore protocol."
-  [:fn #(satisfies? ports/IMemoryStore %)])
+  [:fn {:gen/schema :nil
+        :gen/fmap (fn [_] ((requiring-resolve 'hive-spi.memory.stub/create-store)))}
+   #(satisfies? ports/IMemoryStore %)])
 
 (m/=> get-store [:function
                  [:=> [:cat] MemoryStore]
                  [:=> [:cat :keyword] MemoryStore]])
 
 (m/=> store-set? [:=> [:cat] :boolean])
+
+;;; ============================================================================
+;;; Port-method re-export contracts
+;;; ============================================================================
+;;; Each re-export answers what the hive-spi.memory.ports docstring of the same
+;;; method promises (executable as hive-spi.memory.conformance). The store
+;;; input names the port it dispatches on; it generates the hive-spi reference
+;;; stub, or a null implementation for the ports the stub does not extend.
+
+(defn- store-of
+  "A store schema: a value extending `port`, generated by `make`."
+  [port make]
+  [:fn {:gen/schema :nil :gen/fmap (fn [_] (make))} #(satisfies? port %)])
+
+(defn- stub-store [] ((requiring-resolve 'hive-spi.memory.stub/create-store)))
+
+(def ^:private AnalyticsStore (store-of ports/IMemoryStoreWithAnalytics stub-store))
+(def ^:private MetadataStore (store-of ports/IMemoryStoreMetadataWrite stub-store))
+(def ^:private StalenessStore (store-of ports/IMemoryStoreWithStaleness stub-store))
+(def ^:private BatchStore (store-of ports/IMemoryStoreBatch stub-store))
+
+(def ^:private RoutingStore
+  (store-of ports/IMemoryStoreWithRouting
+            #(reify ports/IMemoryStoreWithRouting
+               (target-collection-for [_ _] nil)
+               (relocate-entry! [_ id] {:moved? false :id id}))))
+
+(def ^:private TemporalStore
+  (store-of ports/IMemoryStoreTemporal
+            #(reify ports/IMemoryStoreTemporal
+               (asof-entry [_ _ _] nil)
+               (history-entry [_ _] [])
+               (asof-query [_ _ _] [])
+               (between-query [_ _ _ _] []))))
+
+(def ^:private EntryId :string)
+(def ^:private Entries [:sequential :map])
+(def ^:private AddResult [:and {:gen/schema contract/Id} contract/AddResult])
+(def ^:private UpdateResult [:and {:gen/schema [:maybe [:map [:id contract/Id]]]} contract/UpdateResult])
+(def ^:private DeleteResult [:and {:gen/schema [:= true]} contract/DeleteResult])
+
+(m/=> connect! [:=> [:cat MemoryStore [:maybe :map]] [:map [:success? :boolean]]])
+(m/=> disconnect! [:=> [:cat MemoryStore] :any])
+(m/=> connected? [:=> [:cat MemoryStore] :boolean])
+(m/=> health-check [:=> [:cat MemoryStore] [:map [:healthy? :boolean]]])
+(m/=> add-entry! [:=> [:cat MemoryStore :map] AddResult])
+(m/=> get-entry [:=> [:cat MemoryStore EntryId] [:maybe :map]])
+(m/=> update-entry! [:=> [:cat MemoryStore EntryId :map] UpdateResult])
+(m/=> delete-entry! [:=> [:cat MemoryStore EntryId] DeleteResult])
+(m/=> query-entries [:=> [:cat MemoryStore [:maybe :map]] Entries])
+(m/=> search-similar [:=> [:cat MemoryStore :string [:maybe :map]] Entries])
+(m/=> supports-semantic-search? [:=> [:cat MemoryStore] :boolean])
+(m/=> cleanup-expired! [:=> [:cat MemoryStore] [:map [:count :int] [:deleted-ids [:sequential :any]]]])
+(m/=> entries-expiring-soon [:=> [:cat MemoryStore number? [:maybe :map]] Entries])
+(m/=> find-duplicate [:=> [:cat MemoryStore [:maybe [:or :keyword :string]] [:maybe :string] [:maybe :map]]
+                      [:maybe :map]])
+(m/=> store-status [:=> [:cat MemoryStore] [:map [:backend :string]]])
+(m/=> reset-store! [:=> [:cat MemoryStore] [:fn {:gen/elements [true]} boolean]])
+
+(m/=> log-access! [:=> [:cat AnalyticsStore EntryId] :any])
+(m/=> record-feedback! [:=> [:cat AnalyticsStore EntryId :any] :any])
+(m/=> get-helpfulness-ratio [:=> [:cat AnalyticsStore EntryId] [:maybe [:or :map number?]]])
+(m/=> get-entries [:=> [:cat BatchStore StoreIds] StoreEntries])
+(m/=> update-metadata! [:=> [:cat MetadataStore EntryId :map] UpdateResult])
+(m/=> update-staleness! [:=> [:cat StalenessStore EntryId :map] :any])
+(m/=> get-stale-entries [:=> [:cat StalenessStore number? [:maybe :map]]
+                         [:maybe [:or [:sequential :map] [:set :map]]]])
+(m/=> propagate-staleness! [:=> [:cat StalenessStore EntryId :int] [:maybe :int]])
+(m/=> target-collection-for [:=> [:cat RoutingStore :map] [:maybe :string]])
+(m/=> relocate-entry! [:=> [:cat RoutingStore EntryId] [:map [:moved? :boolean]]])
+(m/=> asof-entry [:=> [:cat TemporalStore EntryId :any] [:maybe :map]])
+(m/=> history-entry [:=> [:cat TemporalStore EntryId] [:sequential [:tuple :any :any]]])
+(m/=> asof-query [:=> [:cat TemporalStore [:maybe :map] :any] Entries])
+(m/=> between-query [:=> [:cat TemporalStore [:maybe :map] :any :any] Entries])

@@ -5,7 +5,7 @@
             [hive-mcp.hivemind.messaging :as messaging]
             [hive-mcp.hivemind.status :as status]
             [hive-mcp.hivemind.event-registry :as event-registry]
-            [hive-mcp.agent.context :as ctx]
+            [hive-mcp.context.request :as ctx]
             [hive-spi.swarm.protocol :as proto]
             [hive-mcp.swarm.datascript.registry :as registry]
             [hive-mcp.project.scope :as project-scope]
@@ -14,10 +14,97 @@
             [taoensso.timbre :as log]
             [hive-dsl.bounded-atom :refer [bkeys]]
             [clojure.string :as str]
-            [hive-mcp.channel.piggyback :as piggyback]))
+            [hive-mcp.channel.piggyback :as piggyback]
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+(def ^:private payload-keys
+  "Payload params a caller may nest under `data` by mistake."
+  [:task :message])
+
+(defn- present-text
+  "`v` when it is a non-blank string, else nil."
+  [v]
+  (when (and (string? v) (not (str/blank? v))) v))
+
+(defn lift-nested-payload
+  "Normalize a shout's payload params. `task` and `message` are top-level
+   params; a caller that nests them under `data` (keyword or string key) has
+   them lifted out. A non-blank top-level value always wins, and the nested
+   copy is removed from `data` either way so it cannot override it.
+   -> {:task :message :data :lifted [\"task\"? \"message\"?]}"
+  [{:keys [task message data]}]
+  (let [m? (map? data)
+        nested (fn [k] (when m? (present-text (or (get data k) (get data (name k))))))
+        lifts (filterv (fn [[k top]] (and (nil? (present-text top)) (nested k)))
+                       [[:task task] [:message message]])
+        lifted-keys (set (map first lifts))
+        value (fn [k top] (if (contains? lifted-keys k) (nested k) top))
+        strip (fn [d k] (if (or (contains? lifted-keys k)
+                                (and (present-text (get {:task task :message message} k))
+                                     (nested k)))
+                          (dissoc d k (name k))
+                          d))]
+    {:task (value :task task)
+     :message (value :message message)
+     :data (if m? (reduce strip data payload-keys) data)
+     :lifted (mapv (comp name first) lifts)}))
+
+(m/=> lift-nested-payload
+      [:=> [:cat [:map [:task {:optional true} :any] [:message {:optional true} :any] [:data {:optional true} :any]]]
+       [:map [:task :any] [:message :any] [:data :any] [:lifted [:vector :string]]]])
+
+(def empty-payload-error
+  "What a ling reads when its shout carried nothing to send."
+  "Shout NOT sent: empty payload. Pass `message` (and optionally `task`) as TOP-LEVEL params, not only as keys under `data`.")
+
+(defn ask-refusal
+  "Pure: the refusal an ask gets before any popup opens, or nil when it can be
+   asked. An ask with no question text shows the human only option buttons, so
+   it is refused and the reply names the param the caller probably meant."
+  [{:keys [question message help] :as _args}]
+  (when-not (present-text question)
+    {:type "text"
+     :isError true
+     :text (json/write-str
+            {:error "question is required: an ask without question text shows the human nothing to answer"
+             :hint (cond
+                     (present-text message)
+                     "hivemind ask takes `question`, not `message` (`message` is for shout). Nothing was asked."
+                     (or (true? help) (= "true" help))
+                     "ask has no `help` param. Params: question (required), context, expects, options, cc, timeout_ms. Nothing was asked."
+                     :else
+                     "Pass `question` (one line) and optionally context, expects, options, cc, timeout_ms. Nothing was asked.")})}))
+
+(m/=> ask-refusal [:=> [:cat [:maybe :map]] [:maybe :map]])
+
+(def ^:private default-status-message-limit
+  "Messages kept per agent in a hivemind status answer unless the caller asks
+   for more. A whole-roster read with every ring in full passed 116k chars."
+  5)
+
+(defn shape-status
+  "Pure: bound a `get-status` answer for the wire. `summary?` drops every
+   agent's messages (keeping :message-count); otherwise each agent keeps its
+   last `message-limit` messages (default 5). :message-count always carries the
+   true count."
+  [status {:keys [summary? message-limit]}]
+  (let [n (if (and (integer? message-limit) (<= 0 message-limit))
+            message-limit
+            default-status-message-limit)]
+    (update status :agents
+            (fn [agents]
+              (into {}
+                    (map (fn [[id agent]]
+                           (let [msgs (vec (:messages agent))]
+                             [id (-> agent
+                                     (assoc :message-count (count msgs))
+                                     (assoc :messages (if summary? [] (vec (take-last n msgs)))))]))
+                         agents))))))
+
+(m/=> shape-status [:=> [:cat :map :map] :map])
 
 (def tools
   [{:name "hivemind_shout"
@@ -85,8 +172,7 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                      ;; process's CLAUDE_SWARM_SLAVE_ID. For headless lings this is
                      ;; the correct ling identity. env-agent reads from the SERVER
                      ;; process env, which is wrong for child lings.
-                     effective-id (or agent_id
-                                      _caller_id
+                     effective-id (or (ctx/session-agent-id agent_id _caller_id)
                                       ctx-agent
                                       env-agent
                                       "unknown-agent")
@@ -107,16 +193,21 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                  ;; that asked to broadcast has to learn it was refused, and a
                  ;; sender that opened a conversation needs the id to continue
                  ;; under. Reporting only :success would hide both.
-                 (let [verdict (messaging/shout-with-verdict!
-                                effective-id (keyword event_type)
-                                (merge {:task task :message message :deliberate? true}
-                                       (when to {:to to})
-                                       (when context_id {:context-id context_id})
-                                       (when broadcast {:broadcast? true})
-                                       (when broadcast_reason {:broadcast-reason broadcast_reason})
-                                       (when directory {:directory directory})
-                                       (when project_id {:project-id project_id})
-                                       data))]
+                 (let [{:keys [task message data lifted]}
+                       (lift-nested-payload {:task task :message message :data data})
+                       verdict (if (messaging/empty-shout? (merge (when (map? data) data)
+                                                                  {:task task :message message}))
+                                 {:delivered false :reason :empty-payload}
+                                 (messaging/shout-with-verdict!
+                                  effective-id (keyword event_type)
+                                  (merge {:task task :message message :deliberate? true}
+                                         (when to {:to to})
+                                         (when context_id {:context-id context_id})
+                                         (when broadcast {:broadcast? true})
+                                         (when broadcast_reason {:broadcast-reason broadcast_reason})
+                                         (when directory {:directory directory})
+                                         (when project_id {:project-id project_id})
+                                         data)))]
                    {:type "text"
                     :text (json/write-str
                            (cond-> {:success (boolean (:delivered verdict))
@@ -125,6 +216,12 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                              (:context-id verdict) (assoc :context_id (:context-id verdict))
                              (:to verdict) (assoc :to (:to verdict))
                              (:ref verdict) (assoc :payload_ref (:ref verdict))
+                             (seq lifted)
+                             (assoc :lifted_from_data lifted
+                                    :lifted_note (str "Lifted " (str/join ", " lifted)
+                                                      " out of `data`; pass them as top-level params."))
+                             (= :empty-payload (:reason verdict))
+                             (assoc :error "empty-payload" :hint empty-payload-error)
                              (:to-unresolved verdict)
                              (assoc :to_unresolved (:to-unresolved verdict)
                                     :to_warning (str "No agent named " (:to-unresolved verdict)
@@ -142,16 +239,30 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                                                   ". Lings should always pass agent_id explicitly for status sync."))))})))}
 
    {:name "hivemind_ask"
-    :description "Request a decision from the human coordinator.
+    :description "Ask the human coordinator a question and wait for the answer.
 
-USE THIS when you need human approval or guidance:
-- Before destructive operations
-- When multiple valid approaches exist
-- When requirements are ambiguous
+USE THIS when you need a human:
+- Before destructive operations (expects: confirm)
+- When multiple valid approaches exist (options, expects: choice)
+- When requirements are ambiguous and you need them explained (expects: text)
 
-BLOCKS until human responds (up to timeout).
+Give the human what they need to answer in `context`: what you found, what
+you tried, what each option costs. The question itself stays one line.
 
-Example: hivemind_ask('Should I delete these 50 files?', ['yes', 'no', 'show me first'])
+The answer is TEXT. With expects=text (the default without options) the human
+types a free-form reply. With options the human may pick one or type
+something else, so read the answer, do not only match it against the options.
+
+`cc` names other agents waiting on the same answer; each is told it, so ask
+once instead of once per agent.
+
+BLOCKS until the human answers (up to timeout).
+
+Examples:
+- hivemind_ask('Delete these 50 files?', expects='confirm')
+- hivemind_ask('Which schema should the migration target?',
+               context='v1 has 3 consumers; v2 has none yet but is the plan',
+               cc=['ling-b'])
 
 IMPORTANT: Lings MUST pass agent_id explicitly (use your $CLAUDE_SWARM_SLAVE_ID).
 The env var fallback reads from MCP server process, NOT your ling process!"
@@ -159,10 +270,18 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                   :properties {"agent_id" {:type "string"
                                            :description "REQUIRED for lings: Pass your $CLAUDE_SWARM_SLAVE_ID. Without this, coordination may fail."}
                                "question" {:type "string"
-                                           :description "What decision do you need?"}
+                                           :description "What you need answered, in one line"}
+                               "context" {:type "string"
+                                          :description "What the human should read before answering: findings, trade-offs, what you tried"}
+                               "expects" {:type "string"
+                                          :enum ["confirm" "choice" "text"]
+                                          :description "The answer you want: confirm (yes/no), choice (one of options, typed text still accepted) or text (free-form). Default: choice with options, text without"}
                                "options" {:type "array"
                                           :items {:type "string"}
-                                          :description "Available options (or omit for free-form)"}
+                                          :description "Suggested answers (omit for free-form text)"}
+                               "cc" {:type "array"
+                                     :items {:type "string"}
+                                     :description "Other agent ids that are told the answer"}
                                "timeout_ms" {:type "integer"
                                              :description "Timeout in ms (default 300000 = 5 min)"}
                                "directory" {:type "string"
@@ -170,26 +289,33 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                                "project_id" {:type "string"
                                              :description "Explicit project-id override. Wins over directory-derivation."}}
                   :required ["question"]}
-    :handler (fn [{:keys [agent_id _caller_id question options timeout_ms directory project_id]}]
-               (let [effective-id (or agent_id
-                                      _caller_id
-                                      (ctx/current-agent-id)
-                                      (System/getenv "CLAUDE_SWARM_SLAVE_ID")
-                                      "unknown-agent")
-                     effective-dir (or directory
-                                       (ctx/current-directory))
-                     effective-project-id (or project_id
-                                              (when effective-dir (project-scope/get-current-project-id effective-dir)))
-                     result (messaging/ask! effective-id question options
-                                            :timeout-ms (or timeout_ms 300000))]
-                 {:type "text"
-                  :text (json/write-str
-                         (if (:timeout result)
-                           {:timeout true :message "No response within timeout"}
-                           {:decision (:decision result)
-                            :by (:by result)
-                            :directory effective-dir
-                            :project-id effective-project-id}))}))}
+    :handler (fn [{:keys [agent_id _caller_id question context expects options cc
+                          timeout_ms directory project_id] :as args}]
+               (if-let [refusal (ask-refusal args)]
+                 refusal
+                 (let [effective-id (or (ctx/session-agent-id agent_id _caller_id)
+                                        (ctx/current-agent-id)
+                                        (System/getenv "CLAUDE_SWARM_SLAVE_ID")
+                                        "unknown-agent")
+                       effective-dir (or directory
+                                         (ctx/current-directory))
+                       effective-project-id (or project_id
+                                                (when effective-dir (project-scope/get-current-project-id effective-dir)))
+                       result (messaging/ask! effective-id question options
+                                              :timeout-ms (or timeout_ms 300000)
+                                              :project-id effective-project-id
+                                              :context context
+                                              :expects expects
+                                              :cc cc)]
+                   {:type "text"
+                    :text (json/write-str
+                           (if (:timeout result)
+                             {:timeout true :message "No response within timeout"}
+                             {:answer (:answer result (:decision result))
+                              :decision (:decision result)
+                              :by (:by result)
+                              :directory effective-dir
+                              :project-id effective-project-id}))})))}
 
    {:name "hivemind_status"
     :description "Get current hivemind coordinator status.
@@ -205,31 +331,44 @@ This prevents cross-project pollution in multi-project hivemind sessions."
                   :properties {"directory" {:type "string"
                                             :description "Working directory to scope results to a specific project. Pass your cwd to see only agents from your project."}
                                "project_id" {:type "string"
-                                             :description "Explicit project-id override. Wins over directory-derivation; use when caller already knows the project (e.g. cross-project audits)."}}
+                                             :description "Explicit project-id override. Wins over directory-derivation; use when caller already knows the project (e.g. cross-project audits)."}
+                               "summary" {:type "boolean"
+                                          :description "Drop every agent's message ring (message-count stays). Use for a roster census."}
+                               "message_limit" {:type "integer"
+                                                :description "Messages kept per agent (default 5, newest). 0 keeps none."}}
                   :required []}
-    :handler (fn [{:keys [directory project_id]}]
+    :handler (fn [{:keys [directory project_id summary message_limit]}]
                (let [effective-dir (or directory (ctx/current-directory))
                      project-id (or project_id
                                     (when effective-dir (project-scope/get-current-project-id effective-dir)))]
                  {:type "text"
-                  :text (json/write-str (status/get-status project-id))}))}
+                  :text (json/write-str
+                         (shape-status (status/get-status project-id)
+                                       {:summary? (or (true? summary) (= "true" summary))
+                                        :message-limit message_limit}))}))}
 
    {:name "hivemind_respond"
-    :description "Respond to a pending ask from an agent.
+    :description "Answer a pending ask from an agent.
 
-Used by the coordinator to answer agent questions."
+The answer is any text: one of the ask's options, yes/no, or a typed reply.
+The asking agent resumes with it, and every agent the ask copied (cc) is told
+the same answer. The first answer wins; a second one is refused."
     :inputSchema {:type "object"
                   :properties {"ask_id" {:type "string"
                                          :description "ID of the ask to respond to"}
+                               "answer" {:type "string"
+                                         :description "The answer: an option, yes/no, or free text"}
                                "decision" {:type "string"
-                                           :description "The decision/response"}}
-                  :required ["ask_id" "decision"]}
-    :handler (fn [{:keys [ask_id decision]}]
-               {:type "text"
-                :text (json/write-str
-                       (if (messaging/respond-ask! ask_id decision)
-                         {:success true}
-                         {:error "No pending ask with that ID"}))})}
+                                           :description "Alias of answer, kept for existing callers"}}
+                  :required ["ask_id"]}
+    :handler (fn [{:keys [ask_id answer decision]}]
+               (let [reply (or answer decision)]
+                 {:type "text"
+                  :text (json/write-str
+                         (cond
+                           (str/blank? reply) {:error "answer is required"}
+                           (messaging/respond-ask! ask_id reply) {:success true}
+                           :else {:error "No pending ask with that ID"}))}))}
 
    {:name "hivemind_messages"
     :description "Get recent messages from a specific agent.
@@ -316,3 +455,6 @@ The specific agent lookup is still allowed even if agent is from another project
   [register-fn]
   (doseq [tool tools]
     (register-fn tool)))
+
+(m/=> register-tools!
+      [:=> [:cat [:fn {:error/message "an invocable register fn" :gen/elements [(fn [_] nil)]} ifn?]] :nil])

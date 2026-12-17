@@ -88,6 +88,27 @@
       (is (str/includes? (:text result) "list"))
       (is (str/includes? (:text result) "reload")))))
 
+(deftest test-help-is-documented-from-command-specs
+  (let [t (:text (config-tool/handle-config {:command "help"}))]
+    (testing "every command with its purpose, params and an example"
+      (is (str/includes? t "  - get: Read the value at a dotted key path"))
+      (is (str/includes? t "key (string; min length 1; required): Dotted key path"))
+      (is (str/includes? t "value (any; required)"))
+      (is (str/includes? t "e.g. config {\"command\":\"get\",\"key\":\"<key>\"}"))
+      (is (str/includes? t "  - path: Show where config.edn lives.")))
+    (testing "the specs document exactly the commands the tree routes"
+      (is (= (set (map name (keys config-tool/handlers)))
+             (set (keys config-tool/command-specs))))))
+  (testing "one command alone, in either spelling"
+    (doseq [cmd ["set help" "help set"]]
+      (let [t (:text (config-tool/handle-config {:command cmd}))]
+        (is (str/starts-with? t "  - set: Write a value") cmd)
+        (is (str/includes? t "\"key\": \"memory.async\", \"value\": false}") cmd)
+        (is (not (str/includes? t "  - get")) cmd))))
+  (testing "the advertised schema is unchanged"
+    (is (= ["command" "key" "value"]
+           (vec (keys (get-in config-tool/tool-def [:inputSchema :properties])))))))
+
 (deftest test-cli-handler-unknown-command
   (testing "unknown command returns error"
     (let [result (config-tool/handle-config {:command "bogus"})]

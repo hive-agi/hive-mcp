@@ -17,7 +17,11 @@
  ;; classpath: on 1.12.6 the server dies loading clojure.core.async with
  ;; NoClassDefFoundError before a single namespace finishes. Lift this only
  ;; together with a deep-diamond build made against the newer Clojure.
- :deps {org.clojure/clojure {:mvn/version "1.12.5"}
+ ;; LIFTED 2026-10-17: hive-knowledge (a55fbc0) and hive-carto (f9229cf) dropped
+ ;; deep-diamond from :deps. Measured: the resolved :test:test-swarm classpath
+ ;; (committed deps.edn, and with local.deps.edn merged) holds no deep-diamond
+ ;; jar, and no jar on it references clojure.core$seq_QMARK___5492.
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         org.clojure/data.json {:mvn/version "2.5.2"}
         org.clojure/core.async {:mvn/version "1.9.865"}
 
@@ -27,15 +31,16 @@
         {:git/tag "v0.1.1" :git/sha "49203a6"
          :exclusions [org.apache.logging.log4j/log4j-slf4j2-impl]}
 
-        ;; Python interop for Claude Agent SDK bridge
-        clj-python/libpython-clj {:mvn/version "2.026"}
+        ;; JNA: server/log_sink.clj calls libc (stat/open/write) through it.
+        ;; Declared directly; it used to arrive transitively via libpython-clj.
+        net.java.dev.jna/jna {:mvn/version "5.12.1"}
 
         ;; nREPL client support
         nrepl/bencode {:mvn/version "1.2.0"}
 
         ;; Compile-time dep of main src (server/transport/nrepl.clj,
         ;; nrepl/classloader_gc.clj). cider-nrepl stays in :mcp — that one is tooling.
-        nrepl/nrepl {:mvn/version "1.7.0"}
+        nrepl/nrepl {:mvn/version "1.8.0"}
 
         ;; Aleph for robust async TCP/networking (replaces custom sockets)
         aleph/aleph {:mvn/version "0.9.11"}
@@ -62,25 +67,32 @@
 
         ;; sci pinned to latest ecosystem-wide. Requires overarch consumed as
         ;; source (hive-overarch), not its AOT uberjar which bundles older sci.
-        org.babashka/sci {:mvn/version "0.15.58"}
+        org.babashka/sci {:mvn/version "0.15.59"}
 
         ;; Logging - SLF4J with Logback backend
         ;; clojure.tools.logging provides the Clojure facade
         ;; logback-classic is the SLF4J implementation
         ;; logstash-encoder provides JSON output for Loki/ELK ingestion
         org.clojure/tools.logging {:mvn/version "1.3.1"}
-        ch.qos.logback/logback-classic {:mvn/version "1.6.3"}
+        ch.qos.logback/logback-classic {:mvn/version "1.6.5"}
         net.logstash.logback/logstash-logback-encoder {:mvn/version "9.0"}
         ;; Keep Timbre for gradual migration (existing code uses it)
         ;; It will log to its own backend, not SLF4J
         com.taoensso/timbre {:mvn/version "6.8.0"}
 
         ;; Schema validation (malli)
-        metosin/malli {:mvn/version "0.20.1"}
+        metosin/malli {:mvn/version "0.20.2"}
 
-        ;; Chroma vector database client - BuddhiLW fork with v2 API support
-        io.github.buddhilw/clojure-chroma-client
-        {:git/tag "v0.1.0-hive" :git/sha "e575d5a"}
+        ;; propolis: the single source of the agent wire contracts. The MCP
+        ;; HTTP, WebSocket and stdio-bridge transports build their JSON-RPC
+        ;; envelopes through propolis.core.jsonrpc; the seed pack validates
+        ;; SKILL.md through propolis.skills (0.1.5 carries the Agent Skills
+        ;; spec, frontmatter reader and conformance cases).
+        io.github.hive-agi/propolis {:mvn/version "0.1.5"}
+
+        ;; Chroma is the hive-chroma IAddon (github.com/hive-agi/hive-chroma),
+        ;; which carries clojure-chroma-client. Like every backend it is NOT
+        ;; declared here: a deployment supplies it via local.deps.edn.
 
         ;; for openrouter integration
         clj-http/clj-http {:mvn/version "3.13.1"}
@@ -89,7 +101,7 @@
         clj-commons/clj-yaml {:mvn/version "1.0.30"}
 
         ;; Development - tracing (hot reload via hive-hot)
-        org.clojure/tools.trace {:mvn/version "0.9.0"}
+        org.clojure/tools.trace {:mvn/version "0.9.1"}
 
         ;; clj-kondo for code analysis (call graphs, linting)
         ;; Exclude log4j-slf4j2-impl to avoid conflict with slf4j-timbre
@@ -101,11 +113,11 @@
         ;; 0.5.10 publishes the router registry API (get-event, get-interceptors,
         ;; append-interceptor!, get-fx) that hive-mcp.events.registry delegates to.
         io.github.hive-agi/hive-events
-        {:mvn/version "0.5.17"}
+        {:mvn/version "0.6.2"}
 
         ;; hive-hot - unified hot-reload with events integration
         io.github.hive-agi/hive-hot
-        {:mvn/version "0.1.19"}
+        {:mvn/version "0.2.5"}
 
         ;; Prometheus metrics - iapetos wrapper; hotspot collector adds
         ;; JVM metrics (memory, GC, threads).
@@ -113,7 +125,7 @@
         io.prometheus/simpleclient_hotspot {:mvn/version "0.16.0"}
 
         ;; NATS client for push-based drone notifications
-        io.nats/jnats {:mvn/version "2.26.3"}
+        io.nats/jnats {:mvn/version "2.26.4"}
 
         ;; java-diff-utils for proper unified diff computation (hunks, context)
         ;; Used by drone diff protocol for token-efficient diff storage
@@ -125,7 +137,7 @@
 
         ;; hive-dsl — Result monad, rescue/guard DSL, error taxonomy
         io.github.hive-agi/hive-dsl
-        {:mvn/version "0.5.31"}
+        {:mvn/version "0.7.2"}
 
         ;; hive-spi — pure SPI contract leaf (protocols + schemas + ADTs).
         ;; Required at compile time by core namespaces. Pinned to the published
@@ -134,7 +146,9 @@
         ;; local.deps.edn :local/root override.
         ;; 1.0.0: the ports carry a published stability promise, which is what
         ;; lets this host make one of its own. See hive-spi's CHANGELOG.
-        io.github.hive-agi/hive-spi {:mvn/version "1.3.0"}
+        ;; 1.6.2: hive-spi.tool.contract (tool title, ToolAnnotations hints and
+        ;; result contracts as open multimethods), which the roots register on.
+        io.github.hive-agi/hive-spi {:mvn/version "1.6.2"}
 
         ;; NO CONCRETE BACKEND BELONGS HERE. hive-milvus / hive-qdrant /
         ;; clj-qdrant depend on hive-mcp for their addon surface, so declaring
@@ -156,36 +170,38 @@
         ;; hive-help — required directly by hive-mcp.embeddings.routing. It used
         ;; to arrive transitively through hive-milvus; once the backend left
         ;; :deps that route vanished, so the real dependency is declared here.
-        io.github.hive-agi/hive-help {:mvn/version "0.1.4"}
+        io.github.hive-agi/hive-help {:mvn/version "0.2.2"}
 
         ;; hive-addon — standalone IAddon contract (leaf lib) + plug/mount/compose.
         ;; hive-mcp.addons.protocol re-exports it via def-aliases so the ~30
         ;; monorepo addon implementors can depend on hive-addon instead of
         ;; compile-depending on hive-mcp.
-        io.github.hive-agi/hive-addon {:mvn/version "1.0.14"}
+        ;; 1.1.7 is the first Clojars release carrying hive-addon.resources.
+        io.github.hive-agi/hive-addon {:mvn/version "1.1.14"}
 
         ;; hive-di — declarative typed config resolution (defconfig/env/literal)
         ;; Used by hive-mcp.embeddings.env-config and downstream addons.
-        io.github.hive-agi/hive-di {:mvn/version "0.4.16"}
+        io.github.hive-agi/hive-di {:mvn/version "0.5.3"}
 
         ;; hive-weave — Parallel utilities (bounded-pmap) used by project/tree.clj;
         ;; hive-weave.retry/with-recovery used by knowledge-graph/store/datahike.clj
         ;; (first released in 0.2.6 — 0.2.5 does not contain the retry ns).
-        io.github.hive-agi/hive-weave {:mvn/version "0.4.0"}
+        io.github.hive-agi/hive-weave {:mvn/version "0.4.8"}
 
         ;; hive-schemas — pinned at the TOP level, not only in :test/:test-unit.
         ;; Transitive callers can pull 0.1.6, which exists on Gitea only (404 on
         ;; Clojars and Central), so the default tree cannot resolve from a public
         ;; runner. :use-top makes this pin win everywhere.
-        io.github.hive-agi/hive-schemas {:mvn/version "0.1.37"}
+        io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}
 
         ;; hive-ttracking — telemetry/timing (timed-query, track*, bench*).
         ;; Consumed by catchup.clj and siblings (bundle/hydration/hierarchy).
-        io.github.hive-agi/hive-ttracking {:mvn/version "0.1.22"}
+        io.github.hive-agi/hive-ttracking {:mvn/version "0.2.3"}
 
         ;; hive-system — system-level abstractions (IProcess, INetwork,
-        ;; process liveness, secrets, shell, redaction).
-        io.github.hive-agi/hive-system {:mvn/version "0.3.10"}
+        ;; process liveness, secrets, shell, redaction) plus hive-system.path,
+        ;; .env and .xdg, which the launcher reads. Pinned to bb.edn's version.
+        io.github.hive-agi/hive-system {:mvn/version "0.4.5"}
 
         ;; Integrant — lifecycle framework for component-based systems
         ;; Replaces monolithic start! with declarative system map + profile merging
@@ -198,7 +214,7 @@
  {:mcp
   {:exec-fn hive-mcp.server.core/start!
    :exec-args {}
-   :extra-deps {nrepl/nrepl {:mvn/version "1.7.0"}
+   :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
                 cider/cider-nrepl {:mvn/version "0.62.2"}}
    ;; Heap cap, G1GC tuning, string dedup for prompt/response data,
    ;; bounded core.async pool, Netty access, aggressive GC return-to-OS
@@ -217,7 +233,9 @@
               "-Dclojure.core.async.pool-size=8"
               "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED"
               "--add-opens=java.base/java.nio=ALL-UNNAMED"
-              "-Dio.netty.tryReflectionSetAccessible=true"]}
+              "-Dio.netty.tryReflectionSetAccessible=true"
+              ;; See :dev: soft refs pin eval classloaders in metaspace.
+              "-XX:SoftRefLRUPolicyMSPerMB=50"]}
 
   ;; One-off KG datahike rebuild (drops legacy structural edges).
   ;; Run STANDALONE with hive-mcp STOPPED:
@@ -237,7 +255,7 @@
 
   :dev
   {:extra-paths ["dev" "test"]
-   :extra-deps {nrepl/nrepl {:mvn/version "1.7.0"}
+   :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
                 cider/cider-nrepl {:mvn/version "0.62.2"}
                 refactor-nrepl/refactor-nrepl {:mvn/version "3.14.0"}
                 ;; --- Heap/RAM diagnostics (clojure-goes-fast). Toggleable via
@@ -294,11 +312,28 @@
               ;; Cost: that sweep's GC becomes a full STW pause (~1s at this heap).
               "-XX:SoftMaxHeapSize=4g"
               "-XX:+ParallelRefProcEnabled"
-              "-XX:-ExplicitGCInvokesConcurrent"]}
+              "-XX:-ExplicitGCInvokesConcurrent"
+              ;; --- Metaspace containment ---
+              ;; Every nREPL eval (one per bb-mcp tool call) compiles classes
+              ;; into a fresh DynamicClassLoader, and DynamicClassLoader's class
+              ;; cache holds them by SoftReference. The default policy keeps a
+              ;; soft ref alive 1000 ms per MB of free heap, so with ~4g free
+              ;; every loader lives ~70 min. Measured 2026-10-20 after 4h:
+              ;; 73,805 loaders reachable after a full GC, 1 GB metaspace,
+              ;; growing ~10 loaders/s. 50 ms/MB keeps them ~3 min instead.
+              ;; The same policy governs datahike's index nodes, which the
+              ;; persistent-sorted-set holds by SoftReference: measured
+              ;; 2026-10-22 at -Xmx10g, 49M datoms (~3.5 GB of a 5.1 GB live
+              ;; set) stayed reachable after a full GC.
+              "-XX:SoftRefLRUPolicyMSPerMB=50"
+              ;; Ceiling above the measured 1.2 GB committed peak: with
+              ;; ExitOnOutOfMemoryError a lower cap exits the coordinator.
+              "-XX:MaxMetaspaceSize=2g"
+              "-XX:NativeMemoryTracking=summary"]}
 
   :nrepl
   {:extra-paths ["dev" "test"]
-   :extra-deps {nrepl/nrepl {:mvn/version "1.7.0"}
+   :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
                 cider/cider-nrepl {:mvn/version "0.62.2"}
                 refactor-nrepl/refactor-nrepl {:mvn/version "3.14.0"}
                 ;; --- Heap/RAM diagnostics (clojure-goes-fast). Toggleable via
@@ -350,7 +385,11 @@
               ;; it, 780MB -> 256MB without.
               "-XX:SoftMaxHeapSize=4g"
               "-XX:+ParallelRefProcEnabled"
-              "-XX:-ExplicitGCInvokesConcurrent"]
+              "-XX:-ExplicitGCInvokesConcurrent"
+              ;; Metaspace containment: see :dev.
+              "-XX:SoftRefLRUPolicyMSPerMB=50"
+              "-XX:MaxMetaspaceSize=2g"
+              "-XX:NativeMemoryTracking=summary"]
    ;; Same main as the container. The system's :hive/nrepl component is the
    ;; nREPL (HIVE_MCP_NREPL_PORT, default 7910); it resolves CIDER and
    ;; refactor-nrepl from the classpath this alias supplies.
@@ -366,6 +405,19 @@
    :exec-args {:host "http://localhost:11434"
                :model "qwen3-embedding:4b"}}
 
+  ;; The A2A v1 server is the hive.a2a addon (propolis modules/hive-a2a), never
+  ;; a dependency of hive-mcp. This alias puts it on a TEST classpath so
+  ;; hive-mcp.server.transport.a2a-mount-test also runs its port conformance
+  ;; and agent-card cases against the real addon:
+  ;;   clojure -M:test:a2a-module --namespace hive-mcp.server.transport.a2a-mount-test
+  ;; Pinned to the propolis commit that merged the module (PR #6) until
+  ;; io.github.hive-agi/hive-a2a is released.
+  :a2a-module
+  {:extra-deps {io.github.hive-agi/hive-a2a
+                {:git/url "https://github.com/hive-agi/propolis.git"
+                 :git/sha "ff5fa308b1f312fbfad9d4bcadc2d6544652fe8d"
+                 :deps/root "modules/hive-a2a"}}}
+
   :test
   {:extra-paths ["test" "test/resources"]
    :extra-deps {io.github.cognitect-labs/test-runner
@@ -373,13 +425,13 @@
                 ;; Generative testing for spec validation
                 org.clojure/test.check {:mvn/version "1.1.3"}
                 ;; Trifecta macro: golden + property + mutation facets
-                io.github.hive-agi/hive-test {:mvn/version "0.4.9"}
+                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
                 ;; hive-schemas.test — a malli schema drives hive-test property +
                 ;; mutation facets with no hand-written generator, oracle, or
                 ;; mutant. Must come from the JAR, not :local/root — the macros
                 ;; live in src/synth, which ships but is not on the project's
                 ;; :paths.
-                io.github.hive-agi/hive-schemas {:mvn/version "0.1.37"}}
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}}
                 ;; hive-spi now lives in :deps (core nses require it) — no
                 ;; :test-alias override needed.
    ;; Backend drivers are NOT here — the default cold-CI test path is
@@ -398,9 +450,35 @@
    ;; everything minus a known exception.
    ;; KG test isolation: force ephemeral in-memory DataScript so a cold test
    ;; JVM never opens (and konserve-lock-contends) the prod datahike store.
-   :jvm-opts ["-Dhive.kg.backend=datascript"]
-   :main-opts ["-m" "cognitect.test-runner"
-               "-r" "^hive-mcp\\.(?!backends\\.).*-test$"]}
+   ;; Heap cap: an uncapped test JVM sizes its heap from host RAM (a quarter
+   ;; of it), and on 2026-10-17 a 14 GB test JVM pushed the host into the
+   ;; OOM killer twice, taking the serving hive-mcp with it. -Xmx2g is the
+   ;; figure CI already loads the core under (.github/workflows/ci.yml), so a
+   ;; plain `clojure -M:test` is safe on a shared host. Every :test* alias
+   ;; carries the same cap so any composition keeps it; a -J-Xmx on the
+   ;; command line comes after alias :jvm-opts and still overrides it.
+   ;; OOM rank: an alias cannot set oom_score_adj, so a plain `clojure -M:test*`
+   ;; runs at the caller's adj (0, the same as the server). bin/clj-test (any
+   ;; `clojure` args) and bin/test-sandboxed.sh raise it to 800 so the test JVM
+   ;; dies before hive-mcp. Use one of them on a shared host.
+   ;; THE DEFAULT TIER. Stubs and fakes only (convention 20261111105238).
+   ;; :integration and :e2e are excluded here exactly as in :test-unit: a
+   ;; plain `clojure -M:test` used to run every ^:integration test, so a dev
+   ;; host with Chroma on :8000 or a hive-mcp on :7911 saw the suite reach
+   ;; them, while CI (which runs :test-unit) stayed green. hive-mcp.test-runner
+   ;; is cognitect's runner plus a network tripwire: a connection to a
+   ;; non-loopback host or a live-service port is refused and fails the run.
+   ;; Live suites live in test-e2e/ and run under :test-e2e only.
+   :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
+   ;; :bb-only excludes the suites that need babashka on PATH (the launcher's
+   ;; argv/parity tests). They belong to `bb test:launch`, run by CI's Launcher
+   ;; job; the Unit Tests job installs no bb, so selecting them here would fail
+   ;; a JVM run over a missing binary.
+   ;; No -r here: the DEFAULT-TIER UNIVERSE lives in hive-mcp.test-runner, so a
+   ;; caller's -n (or -v, or -r) NARROWS the run instead of being unioned with a
+   ;; whole-suite regex. See `hive-mcp.test-runner/selection`.
+   :main-opts ["-m" "hive-mcp.test-runner" "-e" ":integration" "-e" ":e2e"
+               "-e" ":bb-only"]}
 
   ;; CI-friendly: Run only unit tests (excludes tests requiring Emacs)
   ;; :extra-paths and :extra-deps MUST track :test. Anything :test can load, this
@@ -412,19 +490,56 @@
    :extra-deps {io.github.cognitect-labs/test-runner
                 {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                 org.clojure/test.check {:mvn/version "1.1.3"}
-                io.github.hive-agi/hive-test {:mvn/version "0.4.9"}
+                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
                 ;; Must match :test. The runner LOADS every test namespace before
                 ;; it filters by selector, so a test ns requiring hive-schemas.test
                 ;; aborts this whole alias — all 405 namespaces — if the dep is
                 ;; only declared on :test. This is the CI alias; it is the one that
                 ;; must not be able to fail at load.
-                io.github.hive-agi/hive-schemas {:mvn/version "0.1.37"}}
-   :jvm-opts ["-Dhive.kg.backend=datascript"]
-   :main-opts ["-m" "cognitect.test-runner" "-e" ":integration"
-               "-r" "^hive-mcp\\.(?!backends\\.).*-test$"]
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}}
+   :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
+   ;; :bb-only excludes the suites that need babashka on PATH (the launcher's
+   ;; argv/parity tests, ^:bb-only). They belong to `bb test:launch`, run by
+   ;; CI's Launcher job; this job installs no bb, so selecting them here would
+   ;; fail a JVM run over a missing binary. The exclusion is the SAME mechanism
+   ;; :integration and :e2e already use.
+   ;; No -r: the runner supplies the default-tier regex when the caller names no
+   ;; namespace selector (see :test above).
+   :main-opts ["-m" "hive-mcp.test-runner" "-e" ":integration" "-e" ":e2e"
+               "-e" ":bb-only"]
    :exec-fn cognitect.test-runner.api/test
-   :exec-args {:excludes [:integration]
+   :exec-args {:excludes [:integration :e2e :bb-only]
                :patterns ["^hive-mcp\\.(?!backends\\.).*-test$"]}}
+
+  ;; THE E2E TIER: suites that need a real service. They live in test-e2e/
+  ;; (never on the default tier's path, so the default runner cannot even load
+  ;; them) and each builds its own sandbox: a throwaway docker container on a
+  ;; random loopback port (Chroma, NATS), or an operator-named config file
+  ;; (-Dhive.e2e.recall.config=... for the live recall tier). None of them
+  ;; points at the live instance by default.
+  ;;   clojure -M:test-e2e                      ; every e2e suite (needs docker)
+  ;;   clojure -M:test-e2e -n hive-mcp.e2e.memory-chroma-test
+  :test-e2e
+  {:extra-paths ["test" "test/resources" "test-e2e"]
+   :extra-deps {io.github.cognitect-labs/test-runner
+                {:git/tag "v0.5.1" :git/sha "dfb30dd"}
+                org.clojure/test.check {:mvn/version "1.1.3"}
+                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}}
+   :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
+   :main-opts ["-m" "cognitect.test-runner" "-d" "test-e2e" "-i" ":e2e"
+               "-r" "^hive-mcp\\..*-test$"]}
+
+  ;; Focused run: one or more namespaces, nothing else.
+  ;;   clojure -M:test-unit -n hive-mcp.foo-test      ; the plain command
+  ;;   clojure -M:test-unit:test-focus -n hive-mcp.foo-test
+  ;; The alias is no longer NEEDED for focusing — hive-mcp.test-runner applies
+  ;; the default-tier universe itself, so -n on :test or :test-unit narrows.
+  ;; It is kept so the command in older notes keeps working, and it now goes
+  ;; through hive-mcp.test-runner too (same network tripwire, empty universe).
+  :test-focus
+  {:jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn"]
+   :main-opts ["-m" "hive-mcp.test-runner" "-e" ":integration"]}
 
   ;; Run only integration tests (requires Emacs with emacs-mcp loaded)
   :test-integration
@@ -432,11 +547,11 @@
    :extra-deps {io.github.cognitect-labs/test-runner
                 {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                 org.clojure/test.check {:mvn/version "1.1.3"}
-                io.github.hive-agi/hive-test {:mvn/version "0.4.9"}
+                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
                 ;; Same reason as :test-unit — this alias also puts test/ on the
                 ;; path, so it loads every test ns before selecting :integration.
-                io.github.hive-agi/hive-schemas {:mvn/version "0.1.37"}}
-   :jvm-opts ["-Dhive.kg.backend=datascript"]
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}}
+   :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
    :main-opts ["-m" "cognitect.test-runner" "-i" ":integration"
                "-r" "^hive-mcp\\.(?!backends\\.).*-test$"]
    :exec-fn cognitect.test-runner.api/test
@@ -467,7 +582,8 @@
   ;; Drivers (datalevin/datahike) + the KG-store siblings are NOT declared here
   ;; — the user's local.deps.edn brings whichever backend they run against.
   :test-backends
-  {:main-opts ["-m" "cognitect.test-runner"
+  {:jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn"]
+   :main-opts ["-m" "cognitect.test-runner"
                "-r" "^hive-mcp\\.backends\\..*-test$"]}
 
   ;; Swarm-coupled suites: hive-mcp's integration tests of the swarm addon,
@@ -483,6 +599,7 @@
   ;; supplies its own main and is unaffected.
   :test-swarm
   {:extra-paths ["test-swarm"]
+   :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn"]
    :main-opts ["-m" "cognitect.test-runner"
                "-d" "test-swarm"
                "-r" "^hive-mcp\\..*-test$"]}
@@ -500,7 +617,7 @@
   ;; There is NO `uber` task; the server runs from source everywhere,
   ;; including the container (see Dockerfile and bin/docker-entrypoint.sh).
   :build
-  {:deps {io.github.hive-agi/hive-build {:mvn/version "0.1.22"}}
+  {:deps {io.github.hive-agi/hive-build {:mvn/version "0.3.5"}}
    :ns-default hive-build.api}
   :aot-boot {:extra-paths ["target/boot-classes"]
              :exec-fn hive-mcp.scripts.aot-boot/compile-boot-closure!
@@ -524,7 +641,7 @@
   ;; or -M:nrepl, or connect to 7910 by hand.
   :dev-repl
   {:extra-paths ["dev" "test"]
-   :extra-deps {nrepl/nrepl {:mvn/version "1.7.0"}
+   :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
                 cider/cider-nrepl {:mvn/version "0.62.2"}
                 refactor-nrepl/refactor-nrepl {:mvn/version "3.14.0"}}
    :main-opts ["-m" "nrepl.cmdline"

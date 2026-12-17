@@ -159,6 +159,17 @@
       (is (= "ephemeral" new-duration))
       (is (not changed?)))))
 
+(deftest duration-shift-duration-store-shapes-test
+  (testing "a keyword or padded duration from a store promotes one tier, never down to ephemeral"
+    (doseq [shape [:short "short" " Short " 'short]]
+      (let [{:keys [new-duration changed?]} (dur/shift-duration shape +1)]
+        (is (= "medium" new-duration) (pr-str shape))
+        (is changed?))))
+  (testing "an unknown duration reads as the default long tier on promote and demote"
+    (is (= "permanent" (:new-duration (dur/shift-duration "bogus" +1))))
+    (is (= "medium" (:new-duration (dur/shift-duration "bogus" -1))))
+    (is (= "permanent" (:new-duration (dur/shift-duration "bogus" +1))))))
+
 (deftest duration-valid-duration-test
   (testing "valid-duration? accepts valid values"
     (is (dur/valid-duration? "ephemeral"))

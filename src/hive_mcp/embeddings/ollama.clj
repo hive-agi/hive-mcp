@@ -19,13 +19,13 @@
      ;; Or specify model
      (chroma/set-embedding-provider! 
        (ollama/->provider {:model \"mxbai-embed-large\"}))"
-  (:require [hive-mcp.concurrency.pool :as pool]
-            [hive-mcp.embeddings.env-config :as env-cfg]
+  (:require [hive-mcp.embeddings.env-config :as env-cfg]
             [hive-mcp.embeddings.http-client :as http]
             [hive-mcp.embeddings.model-spec :as spec]
             [hive-mcp.embeddings.protocol :as emb-proto]
             [clojure.data.json :as json]
-            [taoensso.timbre :as log])
+            [taoensso.timbre :as log]
+            [malli.core :as m])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.time Duration]))
@@ -108,14 +108,18 @@
         (throw e)))))
 
 (defn- get-embeddings-batch
-  "Embeddings for TEXTS, one request per text, fanned out over the shared IO
-   pool. Returns a vector aligned with TEXTS.
-
-   Ollama's /api/embed DOES accept an `input` array; the fan-out is measured
-   faster than one array request, not a workaround for a missing API."
+  "Embed TEXTS in one Ollama /api/embed request under one provider permit.
+   An array input avoids spawning one HTTP connection per item while a batch
+   holds the shared gate; the returned vectors retain input order."
   [host model texts num-ctx]
-  (let [futures (mapv (fn [text] (pool/with-io (get-embedding host model text num-ctx))) texts)]
-    (mapv deref futures)))
+  (if (empty? texts)
+    []
+    (:embeddings
+      (make-request host "/api/embed"
+                    {:model model
+                     :input (vec texts)
+                     :keep_alive "24h"
+                     :options {:num_ctx num-ctx}}))))
 
 (defn- executor-embed-one
   "Route a single embed call through executor-fn. Returns the embedding
@@ -198,12 +202,72 @@
                "executor-routed?" (some? executor-fn))
      (->OllamaEmbedder host model resolved executor-fn))))
 
+(def ProviderOpts
+  "Options of `->provider`, per its docstring. Every key is optional; the
+   model may come from the environment instead."
+  [:map
+   [:host {:optional true} [:maybe :string]]
+   [:model {:optional true} [:maybe :string]]
+   [:declared {:optional true} [:maybe [:map-of :keyword :any]]]
+   [:catalog {:optional true} :any]
+   [:executor-fn {:optional true} [:maybe [:=> [:cat :map] :map]]]])
+
+(m/=> ->provider [:function
+                  [:=> [:cat] emb-proto/Provider]
+                  [:=> [:cat ProviderOpts] emb-proto/Provider]])
+
 (defn list-models
   "List available models on the Ollama server."
   ([] (list-models (:host (resolve-config! {}))))
   ([host]
    (let [response (make-request host "/api/tags" nil)]
      (mapv :name (:models response)))))
+
+(m/=> list-models [:function
+                   [:=> [:cat] [:vector :string]]
+                   [:=> [:cat :string] [:vector :string]]])
+
+(defn- tags-request
+  "GET /api/tags at `host`: the served models, each with its exact :digest."
+  [host]
+  (let [request  (-> (HttpRequest/newBuilder)
+                     (.uri (URI/create (str host "/api/tags")))
+                     (.GET)
+                     (.timeout (Duration/ofSeconds 10))
+                     (.build))
+        response (http/send-with-retry http-client request (HttpResponse$BodyHandlers/ofString))]
+    (if (= 200 (.statusCode response))
+      (json/read-str (.body response) :key-fn keyword)
+      (throw (ex-info "Ollama API error" {:status (.statusCode response)
+                                          :url    (str host "/api/tags")})))))
+
+(defn digest-in-tags
+  "Pure. The digest of `model` in an /api/tags response, or nil. A bare model
+   name matches its :latest tag, as Ollama resolves it."
+  [tags model]
+  (let [model  (str model)
+        wanted (if (re-find #":" model) #{model} #{model (str model ":latest")})]
+    (some (fn [{:keys [name digest] :as m}]
+            (when (or (contains? wanted name) (contains? wanted (:model m)))
+              digest))
+          (:models tags))))
+
+(m/=> digest-in-tags [:=> [:cat [:maybe [:map-of :keyword :any]] [:maybe :string]]
+                      [:maybe :string]])
+
+(defn model-digest
+  "Exact digest of `model` as the Ollama at `host` serves it (GET /api/tags),
+   or nil when the server is unreachable or does not serve that model. The
+   digest names the weights: a re-pulled tag with new weights is a new
+   embedding space even though its name did not change."
+  [host model]
+  (try
+    (digest-in-tags (tags-request host) model)
+    (catch Exception e
+      (log/warn "Could not read Ollama digest for" model "at" host "-" (.getMessage e))
+      nil)))
+
+(m/=> model-digest [:=> [:cat :string [:maybe :string]] [:maybe :string]])
 
 (defn pull-model
   "Pull a model from Ollama (downloads if not present).
@@ -212,3 +276,8 @@
   ([host model]
    (log/info "Pulling model:" model "(this may take a while...)")
    (make-request host "/api/pull" {:name model :stream false})))
+
+;; The parsed /api/pull response body, e.g. {:status "success"}.
+(m/=> pull-model [:function
+                  [:=> [:cat :string] [:map-of :keyword :any]]
+                  [:=> [:cat :string :string] [:map-of :keyword :any]]])
