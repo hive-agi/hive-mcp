@@ -234,12 +234,13 @@
 (m/=> ref-of [:=> [:cat :any] :any])
 
 (defn- entry-content
-  "The content map of a card entry: a map passes through; a JSON-object STRING
-   is decoded with keyword keys; anything else is nil. Same rule as
+  "The content map of a card entry, read from `:content` or the string key
+   \"content\" (a JSON-decoded entry): a map passes through; a JSON-object
+   STRING is decoded with keyword keys; anything else is nil. Same rule as
    `transitions/entry-content`, kept local so this namespace stays a leaf
    (transitions requires it)."
   [card]
-  (let [raw (:content card)]
+  (let [raw (if (contains? card :content) (:content card) (get card "content"))]
     (cond
       (map? raw) raw
       (string? raw) (let [v (swallow/attempt-ex (json/read-str raw :key-fn keyword))]

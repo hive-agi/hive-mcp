@@ -51,8 +51,10 @@
     ;; 162 = 159 + editor-free wrap/generate work (cards 20261215211614-2a2573a7,
     ;; 20261215211633-44b5383b): tools.crystal/gather-context,
     ;; tools.hive-project/implicit-write-verdict, tools.hive-project/local-type->project-type
-    (is (= 162 (count (:universe report))) "every public defn of the batch")
-    (is (= 162 (count (:covered report))))))
+    ;; 164 = 162 + memory-kanban phase-agents-param, reset-context-param
+    ;; (L1216-PHASE-AGENTS: the snake/kebab readers of kanban create/update)
+    (is (= 164 (count (:universe report))) "every public defn of the batch")
+    (is (= 164 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss

@@ -20,7 +20,11 @@
             [hive-mcp.tools.kanban.predicates :as pred]
             [hive-mcp.tools.kanban.port :as port]
             [hive-mcp.tools.kanban.update :as kanban-update]
-            [hive-mcp.tools.kanban.events :as kanban-events]))
+            [hive-mcp.test.stub.memory-store :as ms]
+            [hive-mcp.tools.consolidated.kanban :as ck]
+            [hive-mcp.tools.agent.spawn :as spawn]
+            [hive-spi.kanban :as spi-kanban]
+            [hive-mcp.tools.memory-kanban]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -235,21 +239,85 @@
       (is (true? (:reset-context c)))
       (is (string? (:reset-context-at c))))))
 
+;; =============================================================================
+;; Live-shaped fixtures: a card as the kanban store holds it
+;; =============================================================================
+
+(def live-card-id
+  "Id of the live card these fixtures are modelled on ([L1216-PI-DRIVER])."
+  "20261216190432-63a1d985")
+
+(defn live-card
+  "A kanban entry shaped like `kanban get` answers 20261216190432-63a1d985 from
+   the live store: memory-entry envelope (type note, permanent, project-id,
+   knowledge-gaps), ZonedDateTime strings with a [Zone/Id] suffix on the
+   envelope, a -0300 kanban timestamp in the content, and the content a
+   JSON-OBJECT STRING with string keys (what a JSON-writing backend holds).
+   CONTENT-EXTRA is merged into that content (string keys) before encoding."
+  ([] (live-card {}))
+  ([content-extra]
+   {:id                live-card-id
+    :type              "note"
+    :duration          "permanent"
+    :expires           ""
+    :project-id        "hive-agent"
+    :abstraction-level 2
+    :knowledge-gaps    []
+    :created           "2026-12-16T19:04:32.120394-03:00[America/Bahia]"
+    :updated           "2026-12-16T19:04:32.120394-03:00[America/Bahia]"
+    :tags              ["kanban" "doing" "priority-medium" "scope:project:hive-agent"
+                        "agent:coordinator" "agent-session:coordinator:000d5ca0"]
+    :content           (json/write-str
+                        (merge {"task-type"   "kanban"
+                                "title"       "[L1216-PI-DRIVER] hive-agent: run Pi as a ling backend"
+                                "status"      "doing"
+                                "priority"    "medium"
+                                "created"     "2026-12-16T19:04:32-0300"
+                                "started"     nil
+                                "context"     nil
+                                "description" "Origin: [LANDSCAPE-1216] 20261216185152-768cb830."}
+                               content-extra))}))
+
+(defn- with-live-store
+  "Run (F store) with a stub memory store seeded with ENTRIES installed as the
+   :default store, reads decoding the JSON content like the real backend. The
+   prior registry is restored afterwards."
+  [entries f]
+  (let [store (ms/->stub entries {:decode-content? true})]
+    (ms/with-stub-store
+      (fn []
+        (ms/install! store)
+        (f store)))))
+
+(defn- stored-content
+  "The content of entry ID in STORE, decoded from its JSON string."
+  [store id]
+  (let [c (get-in (ms/entries store) [id :content])]
+    (if (string? c) (json/read-str c :key-fn keyword) c)))
+
 (deftest the-port-transition-is-not-a-user-move
-  (testing "port/transition! hands the move :internal? true, no flag"
-    (let [seen (atom nil)]
-      (with-redefs [kanban-events/dispatch-move!
-                    (fn [p] (reset! seen p)
-                      {:ok {:kanban/facade-update {:payload {:content {:task-type "kanban" :status "done"}
-                                                            :tags ["kanban" "done"]}}}})]
-        ;; the port implements hive-spi.kanban/IKanbanWrite: call the protocol
-        ;; method the way a consumer does
-        (.transition! (port/->CoreKanban) {:task-id "t" :new-status "done"}))
-      (is (true? (:internal? @seen)) "the port's move is internal")
-      (is (nil? (:reset-context @seen)) "and carries no flag")
-      (is (false? (events/reset-context-clear? @seen nil))
-          "so no clear signal is raised: the stamp survives")))
-  (testing "a user move with no flag DOES raise the clear signal"
+  (testing "IKanbanWrite/transition! (the spawn-side move) keeps a user's reset-context stamp"
+    (with-live-store [(live-card {"reset-context" true
+                                  "reset-context-at" "2026-12-16T19:10:00-0300"})]
+      (fn [store]
+        (let [res (spi-kanban/transition! (port/->CoreKanban)
+                                          {:task-id live-card-id :new-status "review"})
+              c   (stored-content store live-card-id)]
+          (is (= "inreview" (get-in res [:ok :status])) "the port moved the card")
+          (is (= "review" (:status c)))
+          (is (true? (:reset-context c)) "the stamp survives the internal move")
+          (is (= "2026-12-16T19:10:00-0300" (:reset-context-at c)))))))
+  (testing "a user move through the MCP handler with no flag clears it"
+    (with-live-store [(live-card {"reset-context" true
+                                  "reset-context-at" "2026-12-16T19:10:00-0300"})]
+      (fn [store]
+        (let [resp (ck/handle-kanban {:command "update" :task_id live-card-id :new_status "todo"})
+              c    (stored-content store live-card-id)]
+          (is (not (:isError resp)) (str (:text resp)))
+          (is (= "todo" (:status c)))
+          (is (not (contains? c :reset-context)))
+          (is (not (contains? c :reset-context-at)))))))
+  (testing "the clear signal: a user move with no flag only"
     (is (true? (events/reset-context-clear? {:task-id "t" :new-status "todo"} nil)))
     (is (false? (events/reset-context-clear? {:task-id "t" :new-status "todo"} true))
         "a move that sets the flag clears nothing")
@@ -300,60 +368,127 @@
           "the edit audit names the field it wrote"))))
 
 (defn- run-kanban-create
-  "The consolidated `kanban create` handler with the store write recorded.
-   Answers [result call] where CALL is the mem-crud/handle-add args, the
-   `:content` a JSON string like the real one."
+  "The consolidated `kanban create` MCP handler, run against a fresh stub
+   memory store (no redefinition: the real write path through the memory
+   port). Answers [result stored-content] where STORED-CONTENT is the card's
+   content decoded from the JSON string the handler wrote, nil when nothing
+   was written."
   [params]
-  (let [calls (atom [])]
-    (with-redefs [hive-mcp.vectordb.kanban-facade/query-entries (fn [& _] [])
-                  hive-mcp.tools.memory.scope/get-current-project-id (fn [& _] "cwd-project")
-                  hive-mcp.tools.memory.crud/handle-add
-                  (fn [args] (swap! calls conj args) {:type "text" :text "stub-id"})]
-      [(hive-mcp.tools.consolidated.kanban/handle-kanban
-        (assoc params :command "create"))
-       (first @calls)])))
+  (with-live-store []
+    (fn [store]
+      (let [result (ck/handle-kanban (assoc params :command "create" :directory "/tmp/hive-agent"))
+            [id e] (first (ms/entries store))]
+        [result (when e (stored-content store id))]))))
 
 (def ^:private profiles
   {:plan {:provider :anthropic :model :opus :effort :high}
    :review {:profile/ref :card-reviewer}})
 
 (deftest kanban-create-accepts-phase-agents-under-both-spellings
-  (doseq [[label k] [["the advertised snake param" :phase_agents]
-                     ["the kebab key" :phase-agents]]]
+  (doseq [[label k v] [["the advertised snake param, JSON-shaped (what an MCP call carries)"
+                        :phase_agents {"plan" {"provider" "anthropic" "model" "opus" "effort" "high"}
+                                       "review" {"profile/ref" "card-reviewer"}}]
+                       ["the advertised snake param, keyword-shaped" :phase_agents profiles]
+                       ["the kebab key a Clojure caller passes" :phase-agents profiles]]]
     (testing label
-      (let [[result call] (run-kanban-create {:title "card" k profiles})
-            stored  (json/read-str (:content call) :key-fn keyword)]
-        (is (= "stub-id" (:text result)) "the create succeeded")
-        (is (pa/valid? (:phase-agents stored))
-            "the profile map landed in the card content, and reads back valid")
+      (let [[result stored] (run-kanban-create {:title "card" k v})]
+        (is (not (:isError result)) (str (:text result)))
+        (is (some? stored) "the card was written")
         (is (= {:plan {:provider "anthropic" :model "opus" :effort "high"}
                 :review {:profile/ref "card-reviewer"}}
                (pa/shape (:phase-agents stored)))
-            "JSON stores strings; the ref's lost namespace is restored on read")
-        (is (= {:p {:provider "sk-model"}} (pa/shape {:p {:provider "sk-model"}}))
-            "a non-secret name is still a name")
-        (is (nil? (pa/shape {:p {:provider "sk-ant-api03-abcdefgh12345678"}}))
-            "a credential-shaped value never stores")
-        (is (nil? (pa/shape {:p {:presets []}})) "an empty presets list never stores")
-        (is (nil? (pa/shape {:p {:presets nil}})) "a nil presets never stores")))))
+            "the profile map landed in the card content; JSON loses the ref's namespace, restored on read"))))
+  (testing "the schema refuses credential-shaped values and empty presets"
+    (is (= {:p {:provider "sk-model"}} (pa/shape {:p {:provider "sk-model"}}))
+        "a non-secret name is still a name")
+    (is (nil? (pa/shape {:p {:provider "sk-ant-api03-abcdefgh12345678"}})))
+    (is (nil? (pa/shape {:p {:presets []}})))
+    (is (nil? (pa/shape {:p {:presets nil}})))))
 
 (deftest kanban-create-refuses-an-invalid-phase-agents-under-both-spellings
   (doseq [[label k] [["the advertised snake param" :phase_agents]
                      ["the kebab key" :phase-agents]]]
     (testing label
-      (let [[result call] (run-kanban-create {:title "card" k {:plan {:bogus 1}}})]
+      (let [[result stored] (run-kanban-create {:title "card" k {"plan" {"bogus" 1}}})]
         (is (:isError result) "the create is refused")
         (is (re-find #"Invalid :phase-agents" (str (:text result))) "naming the field")
-        (is (nil? call) "and nothing is written")))))
+        (is (nil? stored) "and nothing is written")))))
 
 (deftest kanban-create-refuses-a-credential-shaped-profile-value
   (doseq [[label k] [["snake" :phase_agents] ["kebab" :phase-agents]]]
     (testing label
-      (let [[result call] (run-kanban-create {:title "card" k
-                                              {:plan {:provider "sk-ant-api03-abcdefgh12345678"}}})]
+      (let [[result stored] (run-kanban-create {:title "card" k
+                                                {"plan" {"provider" "sk-ant-api03-abcdefgh12345678"}}})]
         (is (:isError result))
         (is (re-find #"Invalid :phase-agents" (str (:text result))))
-        (is (nil? call))))))
+        (is (nil? stored) "the key never reaches the store")))))
+
+(deftest kanban-update-edits-phase-agents-alone-through-the-handler
+  (testing "an edit-only update carrying only snake phase_agents is accepted and written"
+    (with-live-store [(live-card)]
+      (fn [store]
+        (let [resp (ck/handle-kanban {:command "update" :task_id live-card-id
+                                      :phase_agents {"implement" {"provider" "openai" "model" "gpt-5"}}})
+              c    (stored-content store live-card-id)]
+          (is (not (:isError resp)) (str (:text resp)))
+          (is (= "doing" (:status c)) "no status named, no move")
+          (is (= {:implement {:provider "openai" :model "gpt-5"}} (pa/shape (:phase-agents c))))))))
+  (testing "an invalid snake value on an edit-only update is refused, card untouched"
+    (with-live-store [(live-card)]
+      (fn [store]
+        (let [before (stored-content store live-card-id)
+              resp   (ck/handle-kanban {:command "update" :task_id live-card-id
+                                        :phase_agents {"plan" {}}})]
+          (is (:isError resp))
+          (is (re-find #"phase-agents" (str (:text resp))))
+          (is (= before (stored-content store live-card-id))))))))
+
+(deftest kanban-update-records-reset-context-through-the-handler
+  (doseq [[label v] [["boolean" true] ["string spelling" "true"]]]
+    (testing label
+      (with-live-store [(live-card)]
+        (fn [store]
+          (let [resp (ck/handle-kanban {:command "update" :task_id live-card-id
+                                        :new_status "review" :reset_context v
+                                        :phase_agents {"review" {"profile/ref" "card-reviewer"}}})
+                c    (stored-content store live-card-id)]
+            (is (not (:isError resp)) (str (:text resp)))
+            (is (= "review" (:status c)))
+            (is (true? (:reset-context c)) "the snake flag is recorded on the card")
+            (is (re-find #"^\d{4}-\d{2}-\d{2}T" (str (:reset-context-at c))))
+            (is (= {:review {:profile/ref "card-reviewer"}} (pa/shape (:phase-agents c)))
+                "move + flag + profiles in one call"))))))
+  (testing "a non-boolean snake flag is refused at the handler"
+    (with-live-store [(live-card)]
+      (fn [store]
+        (let [resp (ck/handle-kanban {:command "update" :task_id live-card-id
+                                      :new_status "review" :reset_context "maybe"})]
+          (is (:isError resp))
+          (is (= "doing" (:status (stored-content store live-card-id)))))))))
+
+(deftest a-spawned-brief-renders-the-live-cards-phase-agents
+  (testing "spawn/default-card-brief (the :spawn/card-brief production seam) reads the
+            card through the kanban port and renders its phase-agents block"
+    (with-live-store [(live-card {"phase-agents" {"plan" {"provider" "anthropic" "model" "opus" "effort" "high"}
+                                                  "review" {"ref" "card-reviewer"}}})]
+      (fn [_]
+        (binding [spawn/*card-edges* (fn [_] [])
+                  spawn/*card-plans* (fn [_ _] [])]
+          (let [{:keys [brief refused]} (spawn/default-card-brief live-card-id {})]
+            (is (nil? refused) (pr-str refused))
+            (is (str/includes? brief "Phase agents:\n- plan: effort=high model=opus provider=anthropic\n- review: ref=card-reviewer"))))))))
+
+(deftest agent-for-reads-a-raw-store-entry
+  (testing "the read helper answers for the entry as the store returns it (content a JSON string)"
+    (let [entry (live-card {"phase-agents" {"plan" {"provider" "anthropic"} "review" {"ref" "card-reviewer"}}})]
+      (is (string? (:content entry)))
+      (is (= {:provider "anthropic"} (pa/agent-for entry :plan)))
+      (is (= {:profile/ref "card-reviewer"} (pa/agent-for entry "review")))
+      (is (= [:plan :review] (pa/phases entry)))
+      (is (= {:provider "anthropic"}
+             (pa/agent-for (json/read-str (json/write-str entry)) :plan))
+          "and a fully string-keyed entry (\"content\")")
+      (is (nil? (pa/agent-for (live-card) :plan)) "a live card that declares none answers nil"))))
 
 (deftest dispatch-move-refuses-a-non-boolean-reset-context
   (is (= :kanban/invalid-reset-context
