@@ -12,7 +12,8 @@
             [hive-mcp.tools.memory :as mem]
             [hive-mcp.tools.memory.batch :as memory-batch]
             [hive-mcp.batch.cli-adapter :as bca]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -454,6 +455,11 @@
                               "tag-filter" {:type "string" :description "[migrate-scoped] Tag filter"}}
                  :required ["command"]}
    :handler #'handle-memory})
+
+(defmethod tool-contract/tool-presentation "memory" [_]
+  ;; edit and expire change or drop an entry.
+  {:title "Memory and knowledge graph"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (defn tool-defs
   "Advertisement-time tool-defs for the memory supertool.

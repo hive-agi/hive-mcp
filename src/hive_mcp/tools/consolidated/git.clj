@@ -8,7 +8,8 @@
  :refer
  [mcp-error emacs-timeout-ms-property git-files-property]]
             [hive-mcp.tools.magit :as magit-handlers]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-spi.tool.contract :as tool-contract]))
 
 (defn parallel-refusal
   "Pure: the refusal message for a batch-commit asked to run in parallel, or nil.
@@ -109,5 +110,11 @@
                               emacs-timeout-ms-property)
                  :required ["command"]}
    :handler #'handle-git})
+
+(defmethod tool-contract/tool-presentation "git" [_]
+  ;; pull overwrites the work tree and contributed verbs delete branches;
+  ;; push, pull and fetch reach a remote.
+  {:title "Git"
+   :annotations {:destructiveHint true :openWorldHint true}})
 
 (def tools [tool-def])

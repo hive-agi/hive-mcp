@@ -18,7 +18,7 @@
             [hive-addon.tool-contract :as tool-contract]
             [hive-mcp.tools.schema-keys :as schema-keys]
             [hive-mcp.tools.async-params :as async-params]
-            [hive-mcp.tools.presentation :as presentation]
+            [hive-spi.tool.contract :as tool-presentation]
             [malli.core :as m]
             [hive-mcp.server.routes.wire-coerce :as wire-coerce]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -105,7 +105,7 @@
    advertised as its `preview_` alias.
 
    The emitted def carries the tool's :title and :annotations
-   (`presentation/presentation`), as `tools/get-advertised-tools` does. An
+   (`hive-spi.tool.contract/presentation`), as `tools/get-advertised-tools` does. An
    :outputSchema is NOT emitted here: the MCP SDK answers a tool that has one
    with the content array as structuredContent, which is not an object.
 
@@ -128,7 +128,7 @@
                                :description description
                                :inputSchema merged-schema}
                         deprecated (assoc :deprecated true)))
-                     (presentation/presentation checked))
+                     (tool-presentation/presentation checked))
         wire-schema {:properties (merge (:properties merged-schema)
                                         (get-in legal [:inputSchema :properties]))}]
     (assoc legal :handler (mw/build-middleware-chain
