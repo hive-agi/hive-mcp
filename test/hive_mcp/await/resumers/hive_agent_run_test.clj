@@ -50,7 +50,7 @@
 (deftest spawn-params-resume-the-chat-point-and-inherit-authority
   (let [p (har/spawn-params owner "01234567-89ab" "go")]
     (testing "the run is continued at its chat point, under the same identity"
-      (is (= {:type "ling" :name "ling-7-w-01234567-1" :cwd "/tmp" :spawn_mode "hive-agent"
+      (is (= {:type "ling" :name "ling-7-wg1" :cwd "/tmp" :spawn_mode "hive-agent"
               :resume {:run_id "run-abc" :prompt "go"} :model "sonnet" :parent "coord-1"
               :spawned_by "coord-1" :kanban_task_id "card-1" :sandbox true
               :presets ["ling"] :token_budget 40000 :time_budget_ms 900000
@@ -94,8 +94,8 @@
           (is (= "run-abc" (get-in p [:resume :run_id])) "arm bound the parked run id")
           (is (.startsWith ^String (get-in p [:resume :prompt]) "Review the CI verdict."))
           (is (.contains ^String (get-in p [:resume :prompt]) "\"green\""))
-          (is (= "ling-7-w-parked-1-1" (:name p)))))
-      (is (= {:ok? true :value {:spawned "ling-7-w-parked-1-1" :run-id "run-abc" :attempt 1}
+          (is (= "ling-7-wg1" (:name p)))))
+      (is (= {:ok? true :value {:spawned "ling-7-wg1" :run-id "run-abc" :attempt 1}
               :attempt 1}
              (dissoc (registry/resume-result reg "parked-1") :give-up?)))
       (finally (registry/shutdown! reg)))))

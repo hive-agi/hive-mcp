@@ -24,6 +24,7 @@
             [hive-mcp.knowledge-graph.store.datalevin-config :as dlc]
             [hive-mcp.knowledge-graph.store.datahike-config :as dhc]
             [hive-mcp.config.core :as config]
+            [hive-mcp.config.path :as config-path]
             [malli.core :as m]
             [hive-mcp.knowledge-graph.slots.schema :as ss]))
 
@@ -56,11 +57,13 @@
    the query planner samples lazily on first use anyway."
   [opts]
   (let [cfg (let [res (dlc/resolve-DatalevinKGConfig)] (if (r/ok? res) (:ok res) {}))]
-    (merge {:db-path     (:db-path cfg)
-            :cache-limit (:cache-limit cfg)
-            :base-schema (schema/full-schema)
-            :conn-opts   {:background-sampling? false}}
-           opts)))
+    (let [merged (merge {:db-path     (:db-path cfg)
+                         :cache-limit (:cache-limit cfg)
+                         :base-schema (schema/full-schema)
+                         :conn-opts   {:background-sampling? false}}
+                        opts)]
+      (config-path/refuse-operator-store! :datalevin (:db-path merged))
+      merged)))
 
 (defn- datahike-opts
   "Host-owned injection for the domain-agnostic datahike sibling. :store-name +
@@ -78,14 +81,17 @@
         policy (cond-> {}
                  (some? (:keep-history? declared)) (assoc :keep-history? (:keep-history? declared))
                  (some? (:value-caps declared))    (assoc :value-caps (:value-caps declared)))]
-    (merge {:db-path             (:db-path cfg)
-            :backend             (:backend cfg)
-            :id                  (:store-id cfg)
-            :store-name          "hive-mcp-kg"
-            :index               :datahike.index/persistent-set
-            :core-norms-resource "hive_mcp/norms/kg"}
-           policy
-           opts)))
+    (let [merged (merge {:db-path             (:db-path cfg)
+                         :backend             (:backend cfg)
+                         :id                  (:store-id cfg)
+                         :store-name          "hive-mcp-kg"
+                         :index               :datahike.index/persistent-set
+                         :core-norms-resource "hive_mcp/norms/kg"}
+                        policy
+                        opts)]
+      (when-not (#{:mem :memory} (:backend merged))
+        (config-path/refuse-operator-store! :datahike (:db-path merged)))
+      merged)))
 
 ;; -----------------------------------------------------------------------------
 ;; Per-backend factories — multimethod gives OCP for new backends

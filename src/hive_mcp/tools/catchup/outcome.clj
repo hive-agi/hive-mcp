@@ -15,6 +15,8 @@
    [:value {:optional true} :any]
    [:warnings [:vector Warning]]])
 
+(def ^:private query-outcome? (m/validator QueryOutcome))
+
 (defn ok [value]
   {:status :ok :value value :warnings []})
 
@@ -27,7 +29,7 @@
                 message (assoc :message message))]})
 
 (defn outcome? [candidate]
-  (m/validate QueryOutcome candidate))
+  (query-outcome? candidate))
 
 (defn available? [outcome]
   (contains? #{:ok :degraded} (:status outcome)))

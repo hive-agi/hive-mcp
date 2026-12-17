@@ -15,13 +15,29 @@
             [hive-mcp.tools.swarm.batch :as swarm-batch]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.tools.core :refer [mcp-error]]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.agent.ling.spawn :as ling-spawn]
+            [hive-mcp.extensions.effort :as effort]
+            [hive-spi.agent.spawn-route.registry :as spawn-route]
+            [clojure.data.json :as json]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (def ^:private deprecated-aliases
   {:list :status})
+
+(def ^:private effort-property
+  "The spawn `effort` inputSchema property: a string whose enum is the levels
+   `hive-mcp.extensions.effort` answers at load, or an unenumerated string
+   when none are registered."
+  (cond-> {:type "string"
+           :description (str "[spawn] Reasoning effort level for the ling's model requests "
+                             "(the canonical levels the headless backend names). "
+                             "An unknown level is refused at spawn, never silently dropped. "
+                             "Reaches the backend's spawn ctx as :effort; a backend that "
+                             "cannot carry it reports that it ignores it.")}
+    (effort/enum) (assoc :enum (effort/enum))))
 
 (defn- wrap-deprecated
   [alias-kw canonical-kw handler-fn]
@@ -53,13 +69,35 @@
 (m/=> spawn-gate-refusal
       [:=> [:cat [:enum :spawn :batch-spawn] [:maybe :map]] [:maybe :string]])
 
+(defn with-preset-report
+  "RESPONSE with REPORT (hive-mcp.presets.resolve/spawn-report: the preset
+   names that resolved to nothing and the places searched) merged into its
+   JSON payload. RESPONSE unchanged when REPORT is nil, when it is an error,
+   or when its text is not a JSON object."
+  [response report]
+  (if (or (nil? report) (:isError response) (not (string? (:text response))))
+    response
+    (let [payload (try (json/read-str (:text response)) (catch Exception _ nil))]
+      (if (map? payload)
+        (assoc response :text (json/write-str
+                               (merge payload {"presets-missing" (:presets-missing report)
+                                               "preset-dirs-searched" (:preset-dirs-searched report)})))
+        response))))
+
+(m/=> with-preset-report [:=> [:cat :map [:maybe :map]] :map])
+
 (defn handle-gated-spawn
   "`agent spawn`: refused with the gate's message, nothing spawned, when
-   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn."
+   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn. A
+   headless spawn that named a preset found nowhere answers
+   :presets-missing and :preset-dirs-searched beside its usual keys."
   [params]
   (if-let [refusal (spawn-gate-refusal :spawn params)]
     (mcp-error refusal)
-    (spawn/handle-spawn params)))
+    (let [report (atom nil)
+          response (binding [ling-spawn/*preset-report* report]
+                     (spawn/handle-spawn params))]
+      (with-preset-report response @report))))
 
 (m/=> handle-gated-spawn [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
 
@@ -126,10 +164,35 @@
 (def handle-cleanup #'lifecycle/handle-cleanup)
 (def handle-list (get handlers :list))
 
+(def ^:private neutral-model-description
+  "The model help text shown when the installed spawn router documents none.
+   Core names no vendor and no model family."
+  "Model override for the ling, resolved by the agent backend from the model name (and any provider:model prefix). Omit to let the backend choose its default.")
+
+(def ^:private neutral-provider-description
+  "The provider help text shown when the installed spawn router documents none.
+   Core names no vendor."
+  "Explicit LLM provider, resolved by the agent backend. Usually unnecessary: the backend routes a provider from the model name.")
+
+(defn param-docs
+  "The model and provider help text the agent tool shows, asked of the
+   installed spawn router through the hive-spi spawn-route slot
+   (`hive-spi.agent.spawn-route.registry/param-docs`). With no router
+   installed, or one that documents nothing, the neutral sentences stand, so
+   core carries no vendor or model-family name in these descriptions. The
+   slot resolves its adapter on every call, so a router installed by an addon
+   documents these parameters without a core change."
+  []
+  (let [docs (spawn-route/param-docs)]
+    {:model    (or (:model docs) neutral-model-description)
+     :provider (or (:provider docs) neutral-provider-description)}))
+
+(m/=> param-docs [:=> [:cat] [:map [:model :string] [:provider :string]]])
+
 (def tool-def
   {:name "agent"
    :consolidated true
-   :description "Unified agent operations: spawn (create ling), status (query agents), digest (compact per-agent progress roster — turn, last event, idle time — the PULL view now that shouts reach only the spawner; pass agent_id for just your own children, verbose for rendered text), kill (terminate), kill-batch (terminate multiple agents in one call; an id lands in :killed only once its run loop has exited, an id whose loop is still finishing its turn lands in :aborting and stays registered, so kill it again), batch-spawn (spawn multiple agents at once via operations array), dispatch (send task — also the way to STEER a running agent), interrupt (interrupt current query of agent-sdk ling), claims (file ownership), list (deprecated alias for status), collect (get task result; task_id, or agent_id alone for its latest task), broadcast (prompt only caller's children by default; scope=project or all explicitly expands recipients, response lists recipient-ids), cleanup (remove orphan agents after Emacs restart). Type: 'ling' (agentic worker). Nested: dag (start/stop/status DAGWave scheduler). Use command='help' to list all."
+   :description "Unified agent operations: spawn (create ling), status (query agents), digest (compact per-agent progress roster — turn, last event, idle time — the PULL view now that shouts reach only the spawner; pass agent_id for just your own children, verbose for rendered text), kill (terminate), kill-batch (terminate multiple agents in one call; an id lands in :killed only once its run loop has exited, an id whose loop is still finishing its turn lands in :aborting and stays registered, so kill it again), batch-spawn (spawn multiple agents at once via operations array), dispatch (send task — also the way to STEER a running agent), interrupt (ends the ling's whole run, like kill but without unregistering it: it does NOT cancel one query or tool call and leave the ling alive to steer. A loop still inside a tool call reads :aborting; once the run has ended the ling no longer takes a dispatch. To steer a live ling use dispatch; to cancel one stuck call there is no verb, so interrupt then respawn), claims (file ownership), list (deprecated alias for status), collect (get task result; task_id, or agent_id alone for its latest task), broadcast (prompt only caller's children by default; scope=project or all explicitly expands recipients, response lists recipient-ids), cleanup (remove orphan agents after Emacs restart). Type: 'ling' (agentic worker). Nested: dag (start/stop/status DAGWave scheduler). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command" {:type "string"
                                          :enum ["spawn" "status" "digest" "batch-spawn" "dispatch" "interrupt" "claims" "list" "collect" "broadcast" "cleanup" "dag start" "dag stop" "dag status" "help"]
@@ -146,19 +209,29 @@
                                          :items {:type "string"}
                                          :description "Preset names for ling (ling only)"}
                               "model" {:type "string"
-                                       :description "Model override for the ling: 'claude' (default, Claude Code CLI) or a model ID (auto-forces headless spawn mode). Claude, ChatGPT and Kimi names run only on their OAuth subscriptions: claude-*, claude, opus, sonnet, haiku, fable -> :anthropic; gpt-*, o3, chatgpt, codex -> :chatgpt; kimi-*, kimi -> :kimi. Supports 'provider:model' prefix, e.g. 'venice:qwen3-coder-480b-a35b-instruct', 'groq:llama-3.3-70b-versatile'; a keyed provider refuses the subscription-only families."}
+                                       :description (:model (param-docs))}
                               "tier" {:type "string"
                                       :enum ["cheap" "frontier"]
                                       :description "[spawn] Economy role. cheap delegates model selection to configured ling defaults; frontier permits explicit model selection. Omit to preserve legacy direct-spawn behavior."}
+                              "effort" effort-property
                               "token_budget" {:type "integer"
                                                :description "[spawn] Context-reconstruction token ceiling for this ling."}
                               "turn_budget" {:type "object"
-                                             :description "[spawn] Turn lease for the ling (hive-agent headless backend): {initial, hard_cap?, max_extensions?, judge? (policy|llm|hivemind), wrap_up?, judge_model?, warn_pct?, escalation_ladder?, escalate_after?, ask_timeout_ms?}. snake or kebab keys. Omitted = the backend default (50 turns, policy judge, cap 4x initial). judge hivemind routes request_turns to the parent as an ask answered by `ss reply`."}
+                                             :properties {"initial"        {:type "integer" :description "First grant of turns (default 50)."}
+                                                          "hard_cap"       {:type "integer" :description "Ceiling for policy/llm grants (default 4x initial). The vitals judge grows the lease past it, up to ceiling, while the run reads live."}
+                                                          "ceiling"        {:type "integer" :description "Absolute turn limit even for a live run under the vitals judge (default 20x initial)."}
+                                                          "max_extensions" {:type "integer" :description "How many grants may be recorded (default 3)."}
+                                                          "judge"          {:type "string" :enum ["vitals" "policy" "llm" "hivemind"]
+                                                                            :description "Who decides. vitals (default): read the run's vitals; grant a live one, send a stuck or unclear one to the parent hivemind (TURN BUDGET REQUEST ask; silence is a deny). policy: rule chain, denies unasked extensions. llm: a second agent reads the transcript tail. hivemind: always ask the parent coordinator."}
+                                                          "judge_to"       {:type "array" :items {:type "string"}
+                                                                            :description "Coordinator ids to ask, in order, instead of the parent (one id as a plain string is accepted too); an asked hivemind may defer to another (at most 4 hops)."}
+                                                          "wrap_up"        {:type "boolean" :description "One tool-less report turn when finally exhausted (default true)."}
+                                                          "judge_model"    {:type "string" :description "Model the llm judge uses (default: the router's default)."}}
+                                             :description "[spawn] Turn lease for the ling (hive-agent headless backend). Also read: warn_pct, escalation_ladder, escalate_after, ask_timeout_ms. snake or kebab keys. Omitted = the backend default (50 turns, vitals judge). A vitals or hivemind judge routes request_turns to the parent (or judge_to) as an ask answered by `ss reply`."}
                               "time_budget_ms" {:type "integer"
                                                 :description "[spawn] Wall-clock budget in ms for the ling's run (hive-agent headless backend), counted from the run's start. Once it passes, the run gets one tool-less wrap-up turn and ends with termination time-budget (announced truncated, collectable). Must be a positive integer; omitted, 0 or negative = no deadline."}
                               "provider" {:type "string"
-                                          :enum ["openrouter" "venice" "groq" "together" "fireworks" "openai" "ollama-compat" "anthropic" "chatgpt" "codex" "kimi"]
-                                          :description "Explicit LLM provider (overrides any 'provider:' prefix in model). anthropic, chatgpt, codex and kimi are OAuth subscriptions; the others are API-key providers, which refuse Claude, GPT and Kimi models. Usually unnecessary: the subscription families route from the model name."}
+                                          :description (:provider (param-docs))}
                               "task" {:type "string"
                                       :description "Initial task to dispatch on spawn (prompt is accepted as an alias). Without one the ling idles; the response then carries task-attached false and a warning."}
                               "spawn_mode" {:type "string"
@@ -186,14 +259,14 @@
                                        :description "[spawn] Limit the child to a SUBSET of your own grant. Omit to share your grant unchanged. Keys (each optional; an omitted key is shared): tools (array of \"tool\" or \"tool:command\", or \"all\"), memory_read, memory_write, seal_kids, enclaves (arrays of names, or \"all\"), may_spawn (boolean), max_depth (lineage depth ceiling, coordinator = 0), budget_usd (number). A request wider than your grant is refused with a denial naming what was wider. The effective grant is returned in the response and in agent status."}
                               ;; common params
                               "agent_id" {:type "string"
-                                          :description "Agent ID for status/kill/dispatch/claims"}
+                                          :description "Agent ID for status/kill/dispatch/claims/interrupt. For interrupt it names the ling whose whole run is ended (not just its current query)."}
                               "agent_ids" {:type "array"
                                            :items {:type "string"}
                                            :description "Array of agent IDs for kill-batch"}
                               ;; batch-spawn params
                               "operations" {:type "array"
                                             :items {:type "object"}
-                                            :description "Array of spawn parameter objects for batch-spawn. Each object: {type, name, cwd, presets, model, task, spawn_mode, parent, kanban_task_id, llm_retries, resume, chat_run_id, token_budget, turn_budget, time_budget_ms}"}
+                                            :description "Array of spawn parameter objects for batch-spawn. Each object: {type, name, cwd, presets, model, effort, task, spawn_mode, parent, kanban_task_id, llm_retries, resume, chat_run_id, token_budget, turn_budget, time_budget_ms}"}
                               "parallel" {:type "boolean"
                                           :description "Run batch operations in parallel (default: false)"}
                               "project_id" {:type "string"

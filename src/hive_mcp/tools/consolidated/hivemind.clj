@@ -66,14 +66,14 @@ Addressing, for shout: `to` names ONE peer and the message reaches that agent an
                               "message" {:type "string"
                                          :description "Status message"}
                               "to" {:type "string"
-                                    :description "shout: address ONE peer by agent id. The message reaches that agent and nobody else - not the coordinator, not your spawner. Prefer this over broadcasting for anything that concerns a single peer."}
+                                    :description "[shout] Address ONE peer by agent id. The message reaches that agent and nobody else - not the coordinator, not your spawner. Prefer this over broadcasting for anything that concerns a single peer."}
                               "context_id" {:type "string"
                                             :description "The A2A conversation id. On shout, replying to a row you received means passing that row's :ctx (omit it to start an exchange; the reply carries the new id). On messages, read only that conversation."}
                               "broadcast" {:type "boolean"
-                                           :description "shout: ask to reach every reader. Requires broadcast_reason, is refused without an admissible one, and is refused on volume once the project's broadcast budget is spent."}
+                                           :description "[shout] Ask to reach every reader. Requires broadcast_reason, is refused without an admissible one, and is refused on volume once the project's broadcast budget is spent."}
                               "broadcast_reason" {:type "string"
                                                   :enum ["halt" "membership" "shared-discovery" "coordinator-directive"]
-                                                  :description "Why every reader needs this. halt: peers must stop. membership: the roster changed. shared-discovery: a finding that invalidates a shared assumption. coordinator-directive: the coordinator addressing its swarm."}
+                                                  :description "[shout] Why every reader needs this. halt: peers must stop. membership: the roster changed. shared-discovery: a finding that invalidates a shared assumption. coordinator-directive: the coordinator addressing its swarm."}
                               "data" {:type "object"
                                       :description "Additional event data"}
                               "directory" {:type "string"
@@ -81,26 +81,30 @@ Addressing, for shout: `to` names ONE peer and the message reaches that agent an
                               "project_id" {:type "string"
                                             :description "Explicit project-id override. Wins over directory-derivation across shout/ask/status/messages."}
                               "question" {:type "string"
-                                          :description "ask: what you need the human to answer, in one line"}
+                                          :description "[ask] What you need the human to answer, in one line"}
                               "context" {:type "string"
-                                         :description "ask: what the human should read before answering (findings, trade-offs, what you tried)"}
+                                         :description "[ask] What the human should read before answering (findings, trade-offs, what you tried)"}
                               "expects" {:type "string"
                                          :enum ["confirm" "choice" "text"]
-                                         :description "ask: confirm (yes/no), choice (one of options; typed text still accepted) or text (free-form). Default: choice with options, text without"}
+                                         :description "[ask] confirm (yes/no), choice (one of options; typed text still accepted) or text (free-form). Default: choice with options, text without"}
                               "options" {:type "array"
                                          :items {:type "string"}
-                                         :description "ask: suggested answers (omit for free-form text)"}
+                                         :description "[ask] Suggested answers (omit for free-form text)"}
                               "cc" {:type "array"
                                     :items {:type "string"}
-                                    :description "ask: other agent ids that are told the answer"}
+                                    :description "[ask] Other agent ids that are told the answer"}
                               "timeout_ms" {:type "integer"
                                             :description "Timeout in ms (default 300000)"}
+                              "summary" {:type "boolean"
+                                         :description "[status] Drop every agent's message ring (message-count stays). Use for a roster census."}
+                              "message_limit" {:type "integer"
+                                               :description "[status] Messages kept per agent (default 5, newest). 0 keeps none."}
                               "ask_id" {:type "string"
-                                        :description "respond: ID of the ask to answer"}
+                                        :description "[respond] ID of the ask to answer"}
                               "answer" {:type "string"
-                                        :description "respond: the answer, any text (an option, yes/no, or a typed reply)"}
+                                        :description "[respond] The answer, any text (an option, yes/no, or a typed reply)"}
                               "decision" {:type "string"
-                                          :description "respond: alias of answer"}
+                                          :description "[respond] Alias of answer"}
                               "agent_id" {:type "string"
                                           :description "Agent identifier"}}
                  :required ["command"]}

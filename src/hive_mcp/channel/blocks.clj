@@ -44,6 +44,7 @@
 
    Total: an emitter that throws costs its own block and nothing else."
   (:require [clojure.string :as str]
+            [hive-mcp.channel.activation :as activation]
             [hive-mcp.extensions.registry :as ext]
             [taoensso.timbre :as log]
             [malli.core :as m]))
@@ -71,6 +72,49 @@
 
 (defonce ^{:private true :doc "Rendered but undelivered blocks, by caller and emitter key."}
   pending-blocks (atom {}))
+
+(def ^:dynamic *lane*
+  "The lane a strict `render` delivers on: :mcp (the middleware, the default)
+   or :headless (the piggyback tap, bound by `render-on-lane`). It is only
+   recorded, so the other lane never repeats a block; it never changes what
+   `render` answers."
+  :mcp)
+
+(defonce ^{:private true
+           :doc "caller -> lane -> {:n order :seen #{[tag body-hash]}}: what each lane
+                 delivered to a caller on its latest strict render."}
+  delivered (atom {}))
+
+(def max-delivered-callers
+  "Callers whose latest deliveries are remembered for the cross-lane check;
+   past it the oldest are forgotten."
+  512)
+
+(defn- record-delivered!
+  "Record the [tag body] pairs a strict render delivered to `caller` on
+   `*lane*`, ordered by a JVM-wide counter. Bounded to `max-delivered-callers`."
+  [caller blks]
+  (let [n (System/nanoTime)
+        seen (into #{} (map (fn [[tag body]] [tag (hash body)])) blks)]
+    (swap! delivered
+           (fn [m]
+             (let [m (assoc-in m [caller *lane*] {:n n :seen seen})]
+               (if (<= (count m) max-delivered-callers)
+                 m
+                 (let [newest (fn [[_ by-lane]] (reduce max 0 (map :n (vals by-lane))))]
+                   (into {} (take max-delivered-callers)
+                         (sort-by (comp - newest) m)))))))))
+
+(defn- delivered-elsewhere
+  "[tag body-hash] pairs another lane delivered to `caller` after `lane`'s own
+   latest delivery to it."
+  [caller lane]
+  (let [by-lane (get @delivered caller)
+        mine (get-in by-lane [lane :n] Long/MIN_VALUE)]
+    (into #{} (comp (remove (fn [[l _]] (= l lane)))
+                    (filter (fn [[_ {:keys [n]}]] (> n mine)))
+                    (mapcat (comp :seen val)))
+          by-lane)))
 
 (defn emitter-keys
   "Registered block-emitter keys, sorted, so block ORDER in a response is
@@ -182,7 +226,8 @@
                                    (let [still (into {} (concat (remove (fn [[k _]]
                                                                         (some #(= k (first %)) included)) saved)
                                                                  deferred))]
-                                     (if (seq still) (assoc m caller still) (dissoc m caller))))))
+                                     (if (seq still) (assoc m caller still) (dissoc m caller)))))
+           (record-delivered! caller (mapv second included)))
          (mapv second included))
        [])
      (catch Throwable t
@@ -195,3 +240,75 @@
        [:=> [:cat BlockCtx] Blocks]
        [:=> [:cat BlockCtx :int] Blocks]
        [:=> [:cat BlockCtx :int :boolean] Blocks]])
+
+;; -----------------------------------------------------------------------------
+;; The headless lane: the same `render`, the same strict budget, time-bounded.
+;; -----------------------------------------------------------------------------
+
+(def lane-deadline-ms
+  "Longest a tool answer on the headless lane waits for the block emitters.
+   It is the bound the activation seam already gives an addon provider on
+   every tool response (`activation/deadline-ms`), reused rather than invented."
+  activation/deadline-ms)
+
+(defonce ^{:private true :doc "caller -> blocks a lane render produced after its deadline."}
+  late-blocks (atom {}))
+
+(defonce ^{:private true :doc "callers whose lane render is still running."}
+  in-flight (atom #{}))
+
+(defn- deliver-on-lane
+  "`blks` minus the [tag body] pairs another lane already delivered to
+   `caller` (`elsewhere`), recorded as what `lane` delivered."
+  [lane caller blks elsewhere]
+  (let [out (filterv (fn [[tag body]] (not (contains? elsewhere [tag (hash body)]))) blks)]
+    (binding [*lane* lane] (record-delivered! caller out))
+    out))
+
+(defn render-on-lane
+  "`render` for a lane other than the MCP middleware: strict, under `budget`
+   (default `max-response-chars`), keyed by `(:caller-id ctx)`.
+
+   Same render, same budget rule: a block that does not fit is retained per
+   caller by `render` for the caller's next answer. Two things are added:
+
+   - Time: the render runs on a future and the answer waits at most
+     `lane-deadline-ms`. A render that finishes later is kept for the caller
+     and delivered on its next call; while one is running for a caller, no
+     second one starts.
+   - No repeat: a [tag body] the MCP lane delivered to the same caller since
+     this lane's own last delivery is dropped here.
+
+   With no emitter registered, or no caller, answers [] at once and starts
+   nothing. Never throws."
+  ([lane ctx] (render-on-lane lane ctx max-response-chars))
+  ([lane ctx budget]
+   (try
+     (let [caller (:caller-id ctx)]
+       (if (or (nil? caller) (not (pos? budget)) (empty? (emitter-keys)))
+         []
+         (let [elsewhere (delivered-elsewhere caller lane)
+               [old _] (swap-vals! late-blocks dissoc caller)]
+           (if-let [late (get old caller)]
+             (deliver-on-lane lane caller late elsewhere)
+             (let [[running _] (swap-vals! in-flight conj caller)]
+               (if (contains? running caller)
+                 []
+                 (let [fut (binding [*lane* lane]
+                             (future (try (render ctx budget true)
+                                          (finally (swap! in-flight disj caller)))))
+                       blks (deref fut lane-deadline-ms ::late)]
+                   (if (= ::late blks)
+                     (do (future (let [b @fut]
+                                   (when (seq b)
+                                     (swap! late-blocks update caller (fnil into []) b))))
+                         [])
+                     (deliver-on-lane lane caller blks elsewhere)))))))))
+     (catch Throwable t
+       (log/debug t "blocks: lane render failed; answer carries no blocks")
+       []))))
+
+(m/=> render-on-lane
+      [:function
+       [:=> [:cat :keyword BlockCtx] Blocks]
+       [:=> [:cat :keyword BlockCtx :int] Blocks]])

@@ -2,7 +2,8 @@
   "instrument!/unstrument! switch clojure.spec checking on and off for the
    Result DSL. Both answer the instrumented symbols, and while instrumented a
    call outside its fdef throws; once unstrumented it does not."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.spec.alpha :as s]
+            [clojure.test :refer [deftest is]]
             [hive-mcp.dns.result :as r]
             [hive-mcp.dns.result.spec :as rspec]
             [hive-schemas.test :refer [deftrifecta-from-schema]]))
@@ -39,3 +40,9 @@
     (finally (rspec/unstrument!)))
   (is (= {:error "not-a-keyword"} (r/err "not-a-keyword"))
       "unstrumented: the same call goes through"))
+
+(deftest ok-result-is-the-hive-dsl-spec
+  (is (= :hive-dsl.result.spec/ok-result (s/get-spec ::rspec/ok-result))
+      "::ok-result is an alias of the hive-dsl spec, not a second copy")
+  (is (s/valid? ::rspec/ok-result {:ok nil}))
+  (is (not (s/valid? ::rspec/ok-result {:ok 1 :error :x}))))

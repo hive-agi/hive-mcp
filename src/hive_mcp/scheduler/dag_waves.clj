@@ -15,6 +15,7 @@
             [hive-mcp.scheduler.dag-eligibility :as elig]
             [hive-mcp.scheduler.task-dispatch :as task-dispatch]
             [malli.core :as m]
+            [hive-mcp.tools.kanban.card-brief :as card-brief]
             [hive-mcp.extensions.soft :as ext-soft]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -205,21 +206,32 @@
 
 (def ReadyTask
   "One ready task find-ready-tasks answers. :routing is what the card asks the
-   spawn router for (task-routing), present only when it asks for something."
+   spawn router for (task-routing), present only when it asks for something.
+   :requires and :establishes are the card's CBC triple, present only when
+   the card declares them; the DAG prompt renders them."
   [:map [:task-id :any] [:title :any] [:description :any] [:role :any]
    [:routing {:optional true} TaskRouting]
+   [:requires {:optional true} :any] [:establishes {:optional true} :any]
    [:deps [:set :any]] [:dep-count [:int {:min 0}]]])
 
 (defn- card-routing
   "task-routing of a board ROW. A slim board row may not carry the plan step's
-   :context, so a row that names nothing is read again as the full card
-   (through the kanban port, rescued) before concluding the card asks for no
-   routing."
-  [row]
+   :context, so a row that names nothing is read from FULL, the full card (a
+   delay over the kanban port, rescued), before concluding the card asks for
+   no routing."
+  [row full]
   (let [from-row (task-routing row)]
     (if (or (seq from-row) (contains? row :context))
       from-row
-      (task-routing (get-kanban-task (:id row))))))
+      (task-routing @full))))
+
+(defn- card-triple
+  "The :requires / :establishes a card declares, only the non-empty ones. A
+   slim board row carries neither, so a row without them is read from FULL,
+   the full card (a delay over the kanban port, rescued)."
+  [row full]
+  (let [src (if (or (contains? row :requires) (contains? row :establishes)) row @full)]
+    (into {} (filter (comp seq val)) (select-keys src [:requires :establishes]))))
 
 (def LingOutcome [:enum :succeeded :failed])
 
@@ -278,13 +290,16 @@
                    (when-not (set? deps)
                      (log/warn "DAGWaves: dependencies of" task-id "unreadable; not ready this tick"))
                    (when all-deps-done?
-                     (let [routing (card-routing task)]
-                       (cond-> {:task-id task-id
-                                :title   (:title task)
-                                :description (:description task)
-                                :role    (task-role task)
-                                :deps    deps
-                                :dep-count (count deps)}
+                     (let [full    (delay (get-kanban-task task-id))
+                           routing (card-routing task full)
+                           triple  (card-triple task full)]
+                       (cond-> (merge {:task-id task-id
+                                       :title   (:title task)
+                                       :description (:description task)
+                                       :role    (task-role task)
+                                       :deps    deps
+                                       :dep-count (count deps)}
+                                      triple)
                          (seq routing) (assoc :routing routing)))))))
          vec))))
 
@@ -319,15 +334,14 @@
   (some-> (ext-soft/resolve-soft 'hive-mcp.agent.hooks.budget/default-max-budget-usd) deref))
 
 (defn- task-prompt
-  "The text a dispatched agent starts from: the plan rules, the card pointer
-   and the card description."
-  [task-id title description rules]
-  (str (when-not (str/blank? rules)
-         (str "Rules for every card of this plan (follow them):\n" rules "\n\n"))
-       title
-       "\n\nKanban card " task-id ": read it in full with"
-       " `project kanban get id=" task-id "` before starting."
-       (when-not (str/blank? description) (str "\n\n" description))))
+  "The text a dispatched agent starts from: the plan rules, the card pointer,
+   the card's requires/establishes when it declares them, and the card
+   description. Rendered by hive-mcp.tools.kanban.card-brief/dag-prompt, the one
+   card renderer core owns."
+  [task-id title description rules triple]
+  (card-brief/dag-prompt (merge (select-keys triple [:requires :establishes])
+                                {:task-id task-id :title title
+                                 :description description :rules rules})))
 
 (defn- spawn-ling-for-task
   "Dispatch a single DAG task through the :task-dispatch chain
@@ -342,15 +356,15 @@
    thread with no request in flight. The card's :routing (tier, work class)
    rides on the task as :tier / :work-class, which create-ling-opts hands the
    spawn router under :spawn/request."
-  [task-id title role {:keys [description rules routing] :as opts}]
+  [task-id title role {:keys [description rules routing triple] :as opts}]
   (let [task (merge {:task-id     task-id
                      :title       title
                      :description description
                      :role        (normalize-role role)
                      :project-id  (:project-id opts)
-                     :prompt      (task-prompt task-id title description rules)}
+                     :prompt      (task-prompt task-id title description rules triple)}
                     (select-keys routing [:tier :work-class]))
-        out  (task-dispatch/dispatch! task (dissoc opts :description :rules :routing))]
+        out  (task-dispatch/dispatch! task (dissoc opts :description :rules :routing :triple))]
     (if (result/ok? out)
       (let [{:keys [value via resolved-by skipped]} (:ok out)]
         (result/ok (assoc value :via via :resolved-by resolved-by :skipped skipped)))
@@ -399,9 +413,11 @@
 (defn- dispatch-task!
   "Boundary: spawn one ready task and record the outcome in `dag-state`."
   [{:keys [task-id title role description routing] :as task} opts]
-  (let [r (spawn-ling-for-task task-id title role
+  (let [triple (select-keys task [:requires :establishes])
+        r (spawn-ling-for-task task-id title role
                                (cond-> (assoc opts :description description)
-                                 (seq routing) (assoc :routing routing)))]
+                                 (seq routing) (assoc :routing routing)
+                                 (seq triple)  (assoc :triple triple)))]
     (if-let [ling-id (get-in r [:ok :agent-id])]
       (record-dispatched! task ling-id (:ok r))
       (record-failed! task r))))

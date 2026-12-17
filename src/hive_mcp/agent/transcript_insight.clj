@@ -265,30 +265,112 @@
 (defn max-turn [entries]
   (apply max 0 (keep entry-turn entries)))
 
-(defn final-report
-  "The final report of a ling read from its transcript entries.
+(defn entry-run-id
+  "The run id a writer stamped on an entry (:transcript/run-id, the run's
+   chat-point id), or nil for a legacy row written before the stamp existed.
+   A legacy row is NEVER assigned a run by turn or timestamp."
+  [e]
+  (some-> (or (:transcript/run-id e) (:run-id e) (:run_id e)) str not-empty))
 
-   :final-text is the newest NON-BLANK assistant text in full (a closing
-   turn that wrote nothing does not hide the report before it). The
-   transcript store records no exit variant, so :outcome is absent here;
-   :ending is what the entries themselves show."
+(defn run-view
+  "Which runs an agent's entries hold, read from data only.
+
+   `known-runs` are the run ids the durable run index (chat-point) records
+   for this agent id; entries name their own run through entry-run-id.
+   -> {:stamped #{run-id} :legacy? bool :run-ids [sorted] :ambiguous? bool}
+
+   :ambiguous? is true when the entries cannot be one run: two stamped run
+   ids, stamped rows beside legacy rows, or legacy rows only while the run
+   index records two or more runs for the agent id (a reused agent id whose
+   rows carry no run id, so nothing in them can tell the runs apart)."
+  [entries known-runs]
+  (let [stamped (into #{} (keep entry-run-id) entries)
+        legacy? (boolean (some #(nil? (entry-run-id %)) entries))
+        known   (into #{} (keep #(some-> % str not-empty)) known-runs)]
+    {:stamped    stamped
+     :legacy?    legacy?
+     :run-ids    (vec (sort (into stamped known)))
+     :ambiguous? (boolean (or (> (count stamped) 1)
+                              (and (seq stamped) legacy?)
+                              (and legacy? (empty? stamped) (> (count known) 1))))}))
+
+(defn- report-of
+  "The unscoped final-report fold over `entries`."
   [agent-id entries]
   (let [entries (vec entries)
         final   (some #(when (and (assistant? %) (not (str/blank? (entry-content %)))) %)
                       (rseq entries))
         tool    (last-tool-result entries)
-        cost    (keep #(or (:cost_usd %) (:transcript/cost-usd %)) entries)]
+        cost    (keep #(or (:cost_usd %) (:transcript/cost-usd %)) entries)
+        status  (cond
+                  (empty? entries)            :transcript/no-entries
+                  (nil? (some-> final entry-content)) :transcript/incomplete
+                  :else                       nil)]
     (cond-> {:agent-id   agent-id
              :final-text (some-> final entry-content)
              :final-turn (some-> final entry-turn)
              :turns      (max-turn entries)
              :entries    (count entries)
              :ending     (ending entries)}
+      status (assoc :status status :incomplete? true)
+      (some-> final entry-run-id) (assoc :final-run-id (entry-run-id final))
       tool (assoc :last-tool-result
                   (cond-> {:turn    (entry-turn (:entry tool))
                            :preview (clip (:content tool) preview-chars)}
                     (:tool tool) (assoc :tool (:tool tool))))
       (seq cost) (assoc :total-cost (reduce + 0.0 cost)))))
+
+(defn final-report
+  "The final report of a ling read from its transcript entries.
+
+   :final-text is the newest NON-BLANK assistant text in full (a closing
+   turn that wrote nothing does not hide the report before it). The
+   transcript store records no exit variant, so :outcome is absent here;
+   :ending is what the entries themselves show.
+
+   When no complete final text exists the map carries an explicit
+   `:status`, so a reader can tell an UNAVAILABLE final from a run that
+   genuinely ended with an empty answer, instead of receiving a silent empty
+   report. `:transcript/no-entries` means the store answered with nothing at
+   all; `:transcript/incomplete` means entries exist but none holds a final
+   assistant text (a run that ended mid-flight, or is still writing).
+
+   RUNS. One store holds every run of an agent id, and a reused id restarts
+   its turn counter, so turns and timestamps never separate runs. `opts`:
+     :known-runs  run ids the chat-point run index records for this agent
+     :run-id      the exact run to report on
+   Without :run-id, entries that cannot be one run (see run-view) answer
+   :status :transcript/ambiguous-runs with :run-ids, so the newest final is
+   never passed off as THE run's final; pass a run id to select one. With
+   :run-id, the report covers exactly the rows stamped with it. A run with no
+   stamped rows answers :transcript/run-unattributed (the run exists, or the
+   store has legacy rows, but no row names it) or :transcript/unknown-run,
+   with no payload: legacy rows are never split on turn 0 or a time gap."
+  ([agent-id entries] (final-report agent-id entries {}))
+  ([agent-id entries {:keys [run-id known-runs]}]
+   (let [entries (vec entries)
+         view    (run-view entries known-runs)
+         run-id  (some-> run-id str str/trim not-empty)]
+     (if run-id
+       (let [selected (filterv #(= run-id (entry-run-id %)) entries)]
+         (if (seq selected)
+           (assoc (report-of agent-id selected) :run-id run-id)
+           {:agent-id    agent-id
+            :run-id      run-id
+            :final-text  nil
+            :final-turn  nil
+            :turns       0
+            :entries     0
+            :ending      "unknown"
+            :status      (if (or (contains? (set (:run-ids view)) run-id) (:legacy? view))
+                           :transcript/run-unattributed
+                           :transcript/unknown-run)
+            :incomplete? true
+            :run-ids     (:run-ids view)}))
+       (cond-> (report-of agent-id entries)
+         (:ambiguous? view) (assoc :status :transcript/ambiguous-runs
+                                   :incomplete? true
+                                   :run-ids (:run-ids view)))))))
 
 ;; =============================================================================
 ;; Matcher (transcript find)
@@ -334,12 +416,28 @@
                         (not (str/blank? r)) (conj {:role "tool" :tool n :text r})))))
           (entry-tool-calls e))))
 
+(defn entry-in-window?
+  "True when `e` happened at or after `since-ms` by its own timestamp. A nil
+   `since-ms` admits every entry. An entry carrying no timestamp cannot be
+   shown to be newer, so a window excludes it."
+  [e since-ms]
+  (or (nil? since-ms)
+      (let [t (entry-timestamp e)]
+        (boolean (and t (>= t (long since-ms)))))))
+
+(m/=> entry-in-window? [:=> [:cat [:maybe :map] [:maybe :int]] :boolean])
+
 (defn find-hits
   "Hits of `needle` in one ling's entries, in turn order, at most one per
-   segment. opts {:role r :tool name}. Pure.
+   segment. opts {:role r :tool name :since-ms epoch-ms}. Pure.
+
+   :since-ms selects ENTRIES by their own timestamp (entry-in-window?), not
+   the run they belong to: a long-running run that was active inside the
+   window still holds old entries, and those are not hits.
    -> [{:agent :run :turn :role :tool :snippet}]"
-  [{:keys [agent run]} entries needle {:keys [role tool]}]
+  [{:keys [agent run]} entries needle {:keys [role tool since-ms]}]
   (for [e entries
+        :when (entry-in-window? e since-ms)
         seg (entry-segments e)
         :when (and (or (str/blank? role) (= role (:role seg)))
                    (or (str/blank? tool) (= tool (:tool seg))))
@@ -473,22 +571,27 @@
       (idle-gap entries) (assoc :idle-gap (idle-gap entries)))))
 
 (defn digest-row
-  "One compact row of a digest, for multi-agent views."
-  [d]
-  (let [last-test (peek (:tests d))]
-    (cond-> {:agent   (:agent-id d)
-             :turns   (:turns d)
-             :ending  (:ending d)
-             :tools   (->> (:tools d) (sort-by val >) (take 4)
-                           (map (fn [[k v]] (str k ":" v))) (str/join " "))
-             :files   (count (:files d))
-             :commits (count (:commits d))
-             :errors  (get-in d [:errors :count])}
-      (:wall-ms d) (assoc :wall_s (quot (:wall-ms d) 1000))
-      last-test    (assoc :tests (format "%d tests, %d fail, %d err"
-                                         (:tests last-test) (:failures last-test) (:errors last-test)))
-      (get-in d [:report :final-text])
-      (assoc :final (clip (get-in d [:report :final-text]) preview-chars)))))
+  "One compact row of a digest, for multi-agent views. `final` is the ling's
+   last assistant text, clipped to `preview-chars` unless `opts` asks for
+   more: {:full? true} keeps all of it, {:max-chars n} keeps up to n chars."
+  ([d] (digest-row d {}))
+  ([d {:keys [full? max-chars]}]
+   (let [last-test (peek (:tests d))
+         final     (get-in d [:report :final-text])]
+     (cond-> {:agent   (:agent-id d)
+              :turns   (:turns d)
+              :ending  (:ending d)
+              :tools   (->> (:tools d) (sort-by val >) (take 4)
+                            (map (fn [[k v]] (str k ":" v))) (str/join " "))
+              :files   (count (:files d))
+              :commits (count (:commits d))
+              :errors  (get-in d [:errors :count])}
+       (:wall-ms d) (assoc :wall_s (quot (:wall-ms d) 1000))
+       last-test    (assoc :tests (format "%d tests, %d fail, %d err"
+                                          (:tests last-test) (:failures last-test) (:errors last-test)))
+       final        (assoc :final (cond full?     final
+                                        max-chars (clip final max-chars)
+                                        :else     (clip final preview-chars)))))))
 
 (m/=> entry-role [:=> [:cat Entry] [:maybe :string]])
 
@@ -542,17 +645,45 @@
 
 (m/=> max-turn [:=> [:cat [:maybe [:sequential Entry]]] number?])
 
+(m/=> entry-run-id [:=> [:cat Entry] [:maybe :string]])
+
+(def RunView
+  [:map
+   [:stamped [:set :string]]
+   [:legacy? :boolean]
+   [:run-ids [:vector :string]]
+   [:ambiguous? :boolean]])
+
+(m/=> run-view
+      [:=> [:cat [:maybe [:sequential Entry]] [:maybe [:sequential :any]]] RunView])
+
+(def FinalReport
+  [:map
+   [:agent-id :any]
+   [:final-text [:maybe :string]]
+   [:final-turn :any]
+   [:turns number?]
+   [:entries :int]
+   [:ending [:enum "error" "text" "tool-calls" "unknown"]]
+   ;; Absent when a complete final text of ONE run exists. Present to tell an
+   ;; UNAVAILABLE or AMBIGUOUS final apart from a run that ended normally.
+   [:status {:optional true} [:enum :transcript/no-entries :transcript/incomplete
+                              :transcript/ambiguous-runs :transcript/run-unattributed
+                              :transcript/unknown-run]]
+   [:incomplete? {:optional true} :boolean]
+   [:run-id {:optional true} :string]
+   [:run-ids {:optional true} [:vector :string]]
+   [:final-run-id {:optional true} :string]
+   [:last-tool-result {:optional true} [:map-of :any :any]]
+   [:total-cost {:optional true} number?]])
+
 (m/=> final-report
-      [:=> [:cat :any [:maybe [:sequential Entry]]]
-       [:map
-        [:agent-id :any]
-        [:final-text [:maybe :string]]
-        [:final-turn :any]
-        [:turns number?]
-        [:entries :int]
-        [:ending [:enum "error" "text" "tool-calls" "unknown"]]
-        [:last-tool-result {:optional true} [:map-of :any :any]]
-        [:total-cost {:optional true} number?]]])
+      [:function
+       [:=> [:cat :any [:maybe [:sequential Entry]]] FinalReport]
+       [:=> [:cat :any [:maybe [:sequential Entry]]
+             [:maybe [:map [:run-id {:optional true} :any]
+                      [:known-runs {:optional true} [:maybe [:sequential :any]]]]]]
+        FinalReport]])
 
 (m/=> compile-needle [:=> [:cat :any] Needle])
 
@@ -609,4 +740,7 @@
         [:wall-ms {:optional true} :int]
         [:idle-gap {:optional true} [:map-of :any :any]]]])
 
-(m/=> digest-row [:=> [:cat [:map-of :any :any]] DigestRow])
+(m/=> digest-row
+      [:function
+       [:=> [:cat [:map-of :any :any]] DigestRow]
+       [:=> [:cat [:map-of :any :any] [:maybe [:map-of :any :any]]] DigestRow]])

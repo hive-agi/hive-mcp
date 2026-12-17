@@ -8,7 +8,7 @@
    hivemind_messages with neither agent_id nor context_id. The other branches
    reach the swarm library and are driven in test-swarm/."
   (:require [clojure.data.json :as json]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
@@ -50,6 +50,39 @@
                    (answer "hivemind_respond" {:ask_id "a1" :answer "  "})]
    :messages-without-ids [(answer "hivemind_messages" {})
                           (answer "hivemind_messages" {:agent_id ""})]})
+
+(deftest an-ask-without-question-text-is-refused-before-any-popup
+  (doseq [args [{} {:question ""} {:question "  "} {:message "which one?" :options ["a" "b"]} {:help true}]]
+    (let [r (tools/ask-refusal args)]
+      (is (:isError r) (pr-str args))
+      (is (re-find #"question is required" (:text r)))))
+  (is (re-find #"not `message`" (:text (tools/ask-refusal {:message "x"}))))
+  (is (re-find #"no `help` param" (:text (tools/ask-refusal {:help true}))))
+  (is (nil? (tools/ask-refusal {:question "Delete these?"})))
+  ;; the handler answers the refusal without reaching messaging/ask!
+  (let [r ((handler "hivemind_ask") {:message "which one?" :options ["a" "b"]})]
+    (is (:isError r))
+    (is (re-find #"Nothing was asked" (:text r)))))
+
+(deftest status-is-bounded-for-the-wire
+  (let [msgs (vec (range 20))
+        status {:agents {"a" {:messages msgs :status :idle}
+                         "b" {:messages [] :status :working}}
+                :project-id "p"}]
+    (testing "default keeps the newest five and the true count"
+      (let [a (get-in (tools/shape-status status {}) [:agents "a"])]
+        (is (= [15 16 17 18 19] (:messages a)))
+        (is (= 20 (:message-count a)))))
+    (testing "summary drops the rings, keeps counts"
+      (let [s (tools/shape-status status {:summary? true})]
+        (is (= [] (get-in s [:agents "a" :messages])))
+        (is (= 20 (get-in s [:agents "a" :message-count])))
+        (is (= 0 (get-in s [:agents "b" :message-count])))))
+    (testing "message-limit overrides, 0 keeps none"
+      (is (= [18 19] (get-in (tools/shape-status status {:message-limit 2}) [:agents "a" :messages])))
+      (is (= [] (get-in (tools/shape-status status {:message-limit 0}) [:agents "a" :messages]))))
+    (testing "the rest of the status passes through"
+      (is (= "p" (:project-id (tools/shape-status status {})))))))
 
 (defspec register-tools-hands-each-tool-once-in-order 50
   (prop/for-all [n (gen/choose 1 3)]

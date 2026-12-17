@@ -8,7 +8,8 @@
             [taoensso.timbre :as log] [hive-dsl.result :refer [rescue]]
             [malli.core :as m]
             [hive-mcp.transport.origin :as origin]
-            [hive-mcp.transport.exposure :as exposure])
+            [hive-mcp.transport.exposure :as exposure]
+            [propolis.core.jsonrpc :as jsonrpc])
   (:import [java.io File]
            [java.net InetSocketAddress]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -120,9 +121,12 @@
 (m/=> stop-server! [:=> [:cat] :nil])
 
 (defn notify!
-  "Send JSON-RPC 2.0 notification to all connected WebSocket clients."
+  "Send JSON-RPC 2.0 notification to all connected WebSocket clients. Nil
+   params are omitted from the frame."
   [method params]
-  (let [msg (json/write-str {:jsonrpc "2.0" :method method :params params})]
+  (let [msg (json/write-str (if (nil? params)
+                              (jsonrpc/notification method)
+                              (jsonrpc/notification method params)))]
     (doseq [client @clients]
       (when (s/stream? client)
         @(s/put! client msg)))))

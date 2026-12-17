@@ -183,6 +183,12 @@
    [:message :string]
    [:context {:optional true} :map]])
 
+;; Compiled once: m/validate on a schema form rebuilds the validator on every
+;; call (~5 us for Event vs ~0.5 us compiled). Explain stays on the failure path.
+(def ^:private event-valid? (m/validator Event))
+(def ^:private interceptor-valid? (m/validator Interceptor))
+(def ^:private context-valid? (m/validator Context))
+
 ;; =============================================================================
 ;; Validation Functions
 ;; =============================================================================
@@ -196,7 +202,7 @@
    Returns: event (for threading)
    Throws: ExceptionInfo with :event and :error keys"
   [event]
-  (when-not (m/validate Event event)
+  (when-not (event-valid? event)
     (throw (ex-info "Invalid event format: event must be a vector with keyword first"
                     {:event event
                      :error (me/humanize (m/explain Event event))})))
@@ -213,7 +219,7 @@
    Returns: interceptor (for threading)
    Throws: ExceptionInfo with :interceptor and :error keys"
   [interceptor]
-  (when-not (m/validate Interceptor interceptor)
+  (when-not (interceptor-valid? interceptor)
     (throw (ex-info "Invalid interceptor format: must be map with :id keyword"
                     {:interceptor interceptor
                      :error (me/humanize (m/explain Interceptor interceptor))})))
@@ -234,7 +240,7 @@
    Returns: context (for threading)
    Throws: ExceptionInfo with :context and :error keys"
   [context]
-  (when-not (m/validate Context context)
+  (when-not (context-valid? context)
     (throw (ex-info "Invalid context format"
                     {:context (select-keys context [:coeffects :effects])
                      :error (me/humanize (m/explain Context context))})))
@@ -247,7 +253,7 @@
    
    Returns: boolean"
   [event]
-  (m/validate Event event))
+  (event-valid? event))
 
 (m/=> valid-event? [:=> [:cat :any] :boolean])
 
@@ -256,7 +262,7 @@
    
    Returns: boolean"
   [interceptor]
-  (m/validate Interceptor interceptor))
+  (interceptor-valid? interceptor))
 
 (m/=> valid-interceptor? [:=> [:cat :any] :boolean])
 
@@ -265,7 +271,7 @@
    
    Returns: nil if valid, humanized error otherwise"
   [event]
-  (when-not (m/validate Event event)
+  (when-not (event-valid? event)
     (me/humanize (m/explain Event event))))
 
 (m/=> explain-event [:=> [:cat :any] [:maybe [:or :map [:vector :any]]]])
@@ -275,7 +281,7 @@
    
    Returns: nil if valid, humanized error otherwise"
   [interceptor]
-  (when-not (m/validate Interceptor interceptor)
+  (when-not (interceptor-valid? interceptor)
     (me/humanize (m/explain Interceptor interceptor))))
 
 (m/=> explain-interceptor [:=> [:cat :any] [:maybe [:or :map [:vector :any]]]])

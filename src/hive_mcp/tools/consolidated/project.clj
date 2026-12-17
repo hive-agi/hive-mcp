@@ -78,19 +78,21 @@
 (defn- lazy-verb
   "A verb whose implementation is resolved by SYMBOL at call time.
 
-   The projectile verbs are backed by `hive-mcp.tools.projectile`, a
-   hive-emacs extraction target, so the kernel may not require it. Lazy
+   The projectile verbs are backed by `hive-mcp.tools.projectile`, whose
+   editor half is a hive-emacs extraction target, so the kernel may not
+   require it. Its editor-free half (`hive-mcp.tools.project-local`, the
+   answer when no editor runs) must stay in the kernel. Lazy
    resolution also keeps the property the var table had: a reload reaches the
    handler, because nothing is captured (20260817195749-0d407e9c).
 
-   With the Emacs domain absent the verb answers an mcp-error naming what is
+   When the handler cannot be resolved the verb answers an mcp-error naming what is
    missing, rather than throwing an unresolved-symbol error at load."
   [sym]
   (fn [params]
     (if-let [h (swallow/attempt (requiring-resolve sym))]
       (h params)
       (tcore/mcp-error (str "project verb unavailable: " sym
-                            " needs the Emacs domain (hive-emacs)")))))
+                            " could not be resolved")))))
 
 (def project-handlers
   "The `project` verbs. The projectile-backed ones resolve lazily by symbol
@@ -167,7 +169,7 @@
 (def ^:private base-tool-def
   {:name "project"
    :consolidated true
-   :description "Projectile project operations: info (project details), files (list files), search (content search), find (find by filename), recent (recently visited), list (all projects), scan (discover .hive-project.edn hierarchy), tree (query cached hierarchy), staleness (check if rescan needed). Use command='help' to list all."
+   :description "Project operations, no editor required: info (project details), files (list files), search (content search), find (find by filename), recent (recently visited with an editor, else recently modified), list (all projects); answered by projectile when an Emacs vessel runs, else from git, ripgrep/grep and the filesystem. Also scan (discover .hive-project.edn hierarchy), tree (query cached hierarchy), staleness (check if rescan needed). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command" {:type "string"
                                          :description "Project operation. Subdomains: 'kanban list', 'kanban get' (single task by id, unified across kanban + default memory stores), 'kanban retag', 'config get', 'session wrap', 'workflow forge strike', 'migrate-kanban status', 'transcript list'. Use command='help' to list all."}
@@ -261,6 +263,9 @@
                               "role" {:type "string" :description "[transcript find] assistant|tool|user"}
                               "tool" {:type "string" :description "[transcript find] Tool name the hit must come from"}
                               "runs" {:type "integer" :description "[transcript find] Newest runs scanned (default 50)"}
+                              "card" {:type "string" :description "[transcript list|find] Kanban card id: select exactly the card's exchanges (agents and runs named by its ling:/chat-run:/agent-session:coordinator: tags and claim, plus chat-point runs spawned on it; coordinator entries clipped to claim.since .. the move to review/done). find's query becomes optional"}
+                              "full" {:type "boolean" :description "[transcript find card|query|tail|since] Return each entry's whole literal content instead of a 120-char preview"}
+                              "max_chars" {:type "integer" :description "[transcript find card|query|tail|since] Return up to N chars of each entry's literal content"}
                               ;; Shared
                               "operations" {:type "array" :items {:type "object"}
                                             :description "Array of operations for batch commands"}

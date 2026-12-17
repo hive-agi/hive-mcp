@@ -4,7 +4,7 @@
    These keys manage channel servers, event bridging, and workflow:
      - :hive/ws-channel      — WebSocket channel with auto-healing monitor
      - :hive/olympus         — Olympus WebSocket server (Web UI)
-     - :hive/a2a-gateway     — A2A JSON-RPC gateway (opt-in)
+     - :hive/a2a-gateway     — reports whether the hive.a2a addon is mounted
      - :hive/legacy-channel  — Legacy TCP channel (deprecated, backward compat)
      - :hive/channel-bridge  — Channel events → hive-events dispatch bridge
      - :hive/swarm-sync      — Channel events → logic database sync
@@ -13,7 +13,7 @@
    Each init-key wraps existing start functions from:
      - server/transport/ws_channel    → start-ws-channel-with-healing!
      - server/transport/olympus_ws    → start-olympus-ws!
-     - server/transport/a2a_gateway   → start-a2a-gateway!
+     - server/transport/a2a_mount     → a2a-status
      - server/transport/legacy        → start-legacy-channel!
      - server/init.clj                → init-channel-bridge!, start-swarm-sync!,
                                          init-workflow-engine!
@@ -22,7 +22,7 @@
   (:require [integrant.core :as ig]
             [hive-mcp.server.transport.ws-channel :as ws-ch]
             [hive-mcp.server.transport.olympus-ws :as oly-ws]
-            [hive-mcp.server.transport.a2a-gateway :as a2a-gw]
+            [hive-mcp.server.transport.a2a-mount :as a2a-mount]
             [hive-mcp.server.transport.legacy :as legacy-ch]
             [hive-mcp.server.init :as init]
             [hive-mcp.dns.result :as result]
@@ -83,29 +83,19 @@
         (log/info ":hive/olympus stopped")))))
 
 ;; =============================================================================
-;; :hive/a2a-gateway — A2A JSON-RPC gateway (opt-in)
+;; :hive/a2a-gateway — A2A is the hive.a2a addon; this key only reports it
 ;; =============================================================================
 
 (defmethod ig/init-key :hive/a2a-gateway
   [_ config]
-  (log/info ":hive/a2a-gateway init — starting A2A gateway" config)
-  ;; Status comes from what the start returned. Deriving it from (:enabled
-  ;; config) reported :running for a gateway that had bound nothing, because
-  ;; the start consulted a different config store and declined.
-  (let [started (result/rescue nil
-                  (a2a-gw/start-a2a-gateway! config))]
-    {:enabled (:enabled config)
-     :port    (:port started (:port config))
-     :status  (:status started :disabled)}))
+  (let [st (a2a-mount/a2a-status)]
+    (when (and (:enabled config) (= :not-mounted (:status st)))
+      (log/warn ":hive/a2a-gateway" (:reason st)))
+    (assoc st :enabled (boolean (:enabled config)))))
 
 (defmethod ig/halt-key! :hive/a2a-gateway
-  [_ state]
-  (when (= :running (:status state))
-    (log/info ":hive/a2a-gateway halt — stopping A2A gateway")
-    (result/rescue nil
-      (when-let [stop! (requiring-resolve 'hive-mcp.transport.a2a/stop!)]
-        (stop!)
-        (log/info ":hive/a2a-gateway stopped")))))
+  [_ _state]
+  nil)
 
 ;; =============================================================================
 ;; :hive/mcp-http: MCP over HTTP for remote clients (opt-in)

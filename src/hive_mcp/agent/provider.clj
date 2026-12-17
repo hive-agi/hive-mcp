@@ -16,6 +16,7 @@
   (:require [hive-mcp.agent.provider.collect :as collect]
             [hive-mcp.agent.provider.model :as model]
             [hive-mcp.agent.provider.policy :as policy]
+            [clojure.string :as str]
             [taoensso.timbre :as log]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -83,8 +84,11 @@
    Throws when no provider or no model resolves (ex-data names the config keys
    to set), on an unknown provider, on a model the provider cannot serve
    (`policy/routing-refusal`), and on a model the provider's :deny-models
-   refuses; a model outside :available-models only warns, since a provider
-   that declares no :available-models accepts anything."
+   refuses, on a bare model name that resolves to no provider and no alias
+   (`policy/unknown-model-refusal`: the error names the provider tried and its
+   valid names). A model outside :available-models only warns, since a
+   provider that declares no :available-models accepts anything, unless the
+   entry declares the list exhaustive (`:available-models-exhaustive? true`)."
   [{:keys [provider model agent-type]}]
   (let [registry (effective-registry)
         request  {:provider      provider
@@ -111,9 +115,26 @@
       (throw (ex-info (str "Model " model " is denied on provider " (name provider)
                            ": " (:fix err))
                       err)))
+    (when-let [err (policy/unknown-model-refusal registry request resolved)]
+      (throw (ex-info (str "Unknown model " (:model err) ": no provider and no alias resolves it; "
+                           (name (:provider err)) " serves "
+                           (str/join ", " (:available err))
+                           (when-let [more (:available-more err)] (str " (+" more " more)"))
+                           ". " (:fix err))
+                      err)))
     (when-let [err (policy/validate-model registry provider model)]
-      (log/warn "Model not in available-models list" err))
+      (if (policy/exhaustive-models? registry provider)
+        (throw (ex-info (str "Model " model " is not served by provider " (name provider)
+                             ", whose available-models list is exhaustive: " (:fix err))
+                        err))
+        (log/warn "Model not in available-models list" err)))
     resolved))
+
+(defn served-models
+  "The :available-models `provider` declares in the effective registry, as a
+   vector, or nil when it declares none."
+  [provider]
+  (some-> (seq (:available-models (get (effective-registry) provider))) vec))
 
 (defn missing-secret
   "nil when `provider` needs no secret or has its secret configured, else the
@@ -167,6 +188,8 @@
 (m/=> resolve-provider-model
       [:=> [:cat [:maybe [:map-of :any :any]]]
        [:map [:provider {:optional true} :any] [:model {:optional true} :any]]])
+
+(m/=> served-models [:=> [:cat :any] [:maybe [:vector :string]]])
 
 (m/=> missing-secret [:=> [:cat :any] [:maybe [:map-of :any :any]]])
 

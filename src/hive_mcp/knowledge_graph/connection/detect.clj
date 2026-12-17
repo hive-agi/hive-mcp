@@ -3,6 +3,7 @@
             [clojure.java.io :as io]
             [hive-dsl.result :as r]
             [hive-mcp.config.core :as config]
+            [hive-mcp.config.path :as config-path]
             [hive-mcp.knowledge-graph.scope :as scope]
             [taoensso.timbre :as log]))
 
@@ -45,13 +46,15 @@
       aliases set -Dhive.kg.backend=datascript so cold test JVMs use an
       ephemeral in-memory store and never open (and lock-contend) a prod
       file backend. See axiom 20260122235103-7151cc29.
-   1. .hive-project.edn hierarchy (parent > child > grandchild)
+   1. .hive-project.edn hierarchy (parent > child > grandchild); skipped in a
+      test run (hive-mcp.config.path/test-run?)
    2. HIVE_KG_BACKEND env var (explicit override)
    3. config.edn :services.kg.backend (global default)
    4. Fallback: config/default-kg-backend"
   []
   (let [prop-backend (some-> (System/getProperty "hive.kg.backend") keyword)
-        hierarchy-backend (walk-hierarchy-for-kg-backend)
+        hierarchy-backend (when-not (config-path/test-run?)
+                            (walk-hierarchy-for-kg-backend))
         env-backend (some-> (System/getenv "HIVE_KG_BACKEND") keyword)
         config-backend (config/get-service-value :kg :backend :parse keyword)
         backend (or prop-backend hierarchy-backend env-backend config-backend

@@ -746,6 +746,22 @@
   (testing "no inject! bridge answers an error and mounts nothing"
     (is (:isError (hot/run-inject (assoc (inject-ports :bridge (atom [])) :inject! nil) {:path "/tmp/x"})))))
 
+(deftest run-inject-surfaces-failed-init-test
+  (testing "a failed init reaches the wire with its cause and remedy"
+    (let [row   {:addon/id "probe.inj" :phase :failed :error "constructor threw: boom"
+                 :cause "boom" :remedy "hot reload addon=probe.inj force=true"}
+          ports (assoc (inject-ports :bridge (atom []))
+                       :inject! (fn [_h _s _p _o]
+                                  {:ok? false :hot/injected ["probe.inj"]
+                                   :hot/failed-init [row]
+                                   :hot/refresh {:ok? false :error "failed at x"}
+                                   :mounted [{:addon/id "probe.inj" :success? false}]}))
+          out   (body (hot/run-inject ports {:path "/tmp/x"}))]
+      (is (false? (:ok? out)))
+      (is (= "boom" (get-in out [:failed-init 0 :cause])))
+      (is (str/includes? (get-in out [:failed-init 0 :remedy]) "force=true"))
+      (is (false? (get-in out [:refresh :ok?]))))))
+
 (deftest inject-advertises-require-undo-test
   (is (contains? (get-in hot/tool-def [:inputSchema :properties]) "require_undo"))
   (is (str/includes? (:description hot/tool-def) ":hot/undo")))

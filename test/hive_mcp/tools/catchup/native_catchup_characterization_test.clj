@@ -202,13 +202,18 @@
                :type "axiom"
                :tags ["qh2-char" (str "scope:project:" other-pid)]}])]
         (catchup/handle-native-catchup {:directory dir :_caller_id caller-id})
-        (testing "enrichment receives exactly the historical payload keys"
+        (testing "enrichment receives exactly the payload keys, :private? included"
+          ;; :private? tells the addon to skip its process-global memo caches
+          ;; and the shared piggyback buffer (CATCHUP-ENCLAVE-LEAK-2 item 3).
+          ;; Without it the addon cannot tell an enclave catchup apart.
           (is (= 1 (count @enrichment)))
-          (is (= #{:directory :project-id :caller-id
+          (is (= #{:directory :project-id :caller-id :private?
                    :decisions :decisions-raw :conventions :conventions-raw
                    :sessions :sessions-raw :axioms :principles
                    :priority-principles :priority-conventions}
-                 (set (keys (first @enrichment))))))
+                 (set (keys (first @enrichment)))))
+          (is (not (:private? (first @enrichment)))
+              "a non-private catchup tells the addon it is not private"))
         (testing "lens receives the resolved persona lens in its context"
           (is (= 1 (count @lens-calls)))
           (is (= persona (get-in (first @lens-calls) [:context :persona-lens]))))

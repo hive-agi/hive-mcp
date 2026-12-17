@@ -1,6 +1,8 @@
 (ns hive-mcp.tools.memory-kanban.query
-  (:require [hive-mcp.context.request :as ctx]
+  (:require [clojure.string :as str]
+            [hive-mcp.context.request :as ctx]
             [hive-mcp.project.tree :as tree]
+            [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.tools.core :as core :refer [mcp-json]]
             [hive-mcp.tools.kanban.diff :as kdiff]
             [hive-mcp.tools.kanban.diff.schema :as ds]
@@ -188,6 +190,7 @@
    - :limit                cap response array size
    - :offset               skip first N (after sort)
    - :fields               seq of field names to project (default = full slim shape)
+   - :claimed_by           owner id (or \"me\"): only cards whose live claim names it
 
    Collect (this fn) -> Promote (`plan/plan`) -> Boundary (`*board-source*`)
    -> Promote (`plan/shape`). The store window comes from the plan, so the
@@ -221,15 +224,37 @@
                           (plan/store-queries fetch-plan)))]
     (update board :entries plan/drop-hidden (plan/hidden-tags params))))
 
+(def me
+  "The `claimed_by` value that names the caller itself."
+  "me")
+
+(defn resolve-claimed-by
+  "`params` with `claimed_by` resolved: the literal `me` (any case) becomes
+   `caller-id`, the caller's session agent id (a coordinator answers as
+   `coordinator:<session>`). Any other value passes through. `me` with no
+   caller id known stays `me`, which matches no claim: the list answers
+   empty rather than every card."
+  [params caller-id]
+  (let [v (:claimed_by params)]
+    (if (and (string? v) (= me (str/lower-case (str/trim v))) caller-id)
+      (assoc params :claimed_by caller-id)
+      params)))
+
 (defn list-slim-data
   "The slim board rows `list-slim*` serializes, as data. Same params.
 
    The board comes from `fetch-board`; the post-filters in `plan/shape` then
-   run over it."
+   run over it. `claimed_by=me` is resolved to the caller's session agent id
+   here, at the boundary."
   [params]
-  (let [fetch-plan (plan/plan params)
+  (let [params     (cond-> params
+                     (:claimed_by params)
+                     (resolve-claimed-by (swallow/attempt (ctx/current-session-agent-id params))))
+        fetch-plan (plan/plan params)
         {:keys [entries multi-project?]} (fetch-board params fetch-plan)]
-    (plan/shape fetch-plan entries multi-project?)))
+    (plan/shape fetch-plan
+                (plan/select-claimed-by entries (:claimed_by params))
+                multi-project?)))
 
 (defn diff-data
   "`kanban diff` as data: {:ok DiffReport} or {:error message}.
@@ -307,6 +332,8 @@
 (m/=> list-slim* [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (m/=> list-slim-data [:=> [:cat [:maybe :map]] [:vector :map]])
+
+(m/=> resolve-claimed-by [:=> [:cat [:maybe :map] [:maybe :string]] [:maybe :map]])
 
 (m/=> fetch-board [:=> [:cat [:maybe :map] ls/FetchPlan] ScopedBoard])
 

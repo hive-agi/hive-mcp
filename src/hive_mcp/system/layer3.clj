@@ -163,6 +163,7 @@
   [_ config]
   (if (= :none (discovery-mode config))
     (do (log/info ":hive/extensions init — addon discovery off (:discover :none), core only")
+        (init/install-owner-liveness!)
         {:status :bare :registered 0 :total 0 :sources []})
     (do (log/info ":hive/extensions init — loading classpath extensions + addon discovery")
         (let [{:keys [ok? result]}

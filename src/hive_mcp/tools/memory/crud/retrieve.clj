@@ -10,7 +10,10 @@
             [taoensso.timbre :as log]
             [hive-mcp.vectordb.resilience :refer [with-resilience]]
             [hive-mcp.tools.memory.crud.deferred :as deferred]
+            [hive-mcp.tools.memory.crud.refusal :as refusal]
             [hive-mcp.context.request :as ctx]
+            [hive-mcp.extensions.delegate :as ext]
+            [hive-mcp.extensions.registry :as ext-registry]
             [malli.core :as m]
             [hive-mcp.tools.memory.read-outcome :as read-outcome]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -52,6 +55,40 @@
   [id cause]
   (mcp-error (str "memory read of " id " FAILED (" cause "); this is not evidence the entry is absent")))
 
+(def access-extension-key
+  "Extension key a single-entry read is announced under. The host attaches no
+   behaviour to it; an addon registers a handler to act on reads."
+  :memory.entry/accessed)
+
+(defn access-announcement
+  "Pure: what a single-entry read of ENTRY announces. ACCESSING-PROJECT-ID is
+   the project the reader resolved from DIRECTORY."
+  [entry accessing-project-id directory]
+  {:id                   (:id entry)
+   :tags                 (vec (or (:tags entry) []))
+   :entry-project-id     (:project-id entry)
+   :accessing-project-id accessing-project-id
+   :directory            directory})
+
+(defn- announce-access!
+  "Tell the extension registered as `access-extension-key`, if any, that ENTRY
+   was read. Nothing is computed when no extension is registered. The host
+   writes nothing here; a failing extension is logged and never fails the
+   read."
+  [entry directory]
+  (when (ext-registry/get-extension access-extension-key)
+    (try
+      (let [directory (scope/effective-directory
+                       {:directory directory :current (ctx/current-directory)})]
+        (ext/delegate-or-noop access-extension-key nil
+                              [(access-announcement
+                                entry
+                                (when directory (scope/get-current-project-id directory))
+                                directory)]))
+      (catch Exception e
+        (log/warn e "memory.entry/accessed extension failed" (:id entry))
+        nil))))
+
 (defn handle-get-full
   "Get full content of a memory entry by ID with KG edges.
    Wraps the store read in `with-resilience` so a transient transport
@@ -63,7 +100,7 @@
    An entry whose embed failed is answered from the durable reembed outbox
    and flagged :embedding_deferred; it cannot participate in semantic search
    until reembed drains its outbox record."
-  [{:keys [id]}]
+  [{:keys [id directory]}]
   (log/info "mcp-memory-get-full:" id)
   (with-store
     (let [store (mem-proto/get-store)
@@ -71,7 +108,8 @@
       (if-let [cause (read-outcome/entry-read-failure entry)]
         (read-failed-response id cause)
         (if entry
-          (let [base-result (fmt/entry->json-alist entry)
+          (let [_ (announce-access! entry directory)
+                base-result (fmt/entry->json-alist entry)
                 {:keys [outgoing incoming]}
                 (try (get-kg-edges-for-entry id)
                      (catch Exception e
@@ -82,7 +120,8 @@
                          (seq outgoing) (assoc :kg_outgoing outgoing)
                          (seq incoming) (assoc :kg_incoming incoming))]
             (mcp-json result))
-          (mcp-json {:error "Entry not found" :id id}))))))
+          (or (refusal/sealed-response id)
+              (mcp-json {:error "Entry not found" :id id})))))))
 
 (defn handle-get-metadata
   "Get a single entry by ID, projected to the metadata shape.
@@ -106,7 +145,8 @@
           (read-failed-response id cause)
           (if entry
             (mcp-json [(fmt/entry->metadata entry)])
-            (mcp-error (str "Entry not found: " id))))))))
+            (or (refusal/sealed-response id)
+                (mcp-error (str "Entry not found: " id)))))))))
 
 (defn- in-kanban-store?
   "True when ID resolves in the dedicated :kanban store slot. Best-effort:
@@ -163,10 +203,11 @@
                           ids)
             unreadable (filterv :unreadable results)
             found   (filterv #(not (or (:error %) (:unreadable %))) results)
-            missing (mapv :id (filterv :error results))]
+            {:keys [missing sealed]} (refusal/partition-missing (mapv :id (filterv :error results)))]
         (mcp-json (cond-> (merge {:entries found :count (count found)}
                                  (when (seq missing)
                                    (missing-payload missing (filterv in-kanban-store? missing))))
+                    (seq sealed) (assoc :sealed sealed)
                     (seq unreadable) (assoc :unreadable (mapv (fn [{:keys [id unreadable]}]
                                                                 {:id id :cause unreadable})
                                                               unreadable))))))))
@@ -196,24 +237,60 @@
                    :entry (when existing (fmt/entry->json-alist existing))
                    :content_hash hash})))))
 
+(defn tag-update-plan
+  "Pure: the tag vector a tags call writes, or an error string. `tags`
+   REPLACES the set; `add_tags` and `remove_tags` edit the existing set (adds
+   first, removes after, order kept, no duplicates). `tags` together with
+   either edit is ambiguous and refused, and a call naming none of the three
+   is refused: it used to write [] and read as a wipe."
+  [existing-tags {:keys [tags add_tags remove_tags]}]
+  (let [edit? (or (seq add_tags) (seq remove_tags))]
+    (cond
+      (and (some? tags) edit?)
+      {:error "pass either tags (replace the whole set) or add_tags/remove_tags (edit it), not both"}
+
+      (some? tags)
+      {:tags (vec tags)}
+
+      edit?
+      (let [drop? (set remove_tags)]
+        {:tags (->> (concat existing-tags add_tags)
+                    (remove drop?)
+                    distinct
+                    vec)})
+
+      :else
+      {:error "memory tags needs tags (replace the set), add_tags or remove_tags; none given, nothing written. Read tags with memory metadata."})))
+
+(m/=> tag-update-plan [:=> [:cat [:maybe [:sequential :any]] :map]
+                       [:map [:tags {:optional true} [:vector :any]]
+                        [:error {:optional true} :string]]])
+
 (defn handle-update-tags
-  "Replace tags on an existing memory entry.
-   Both the existence check and the tag-update write are wrapped in
-   `with-resilience` so a dropped transport between them kicks the
+  "Change the tags of an existing memory entry and answer {id, tags} only.
+
+   `tags` replaces the whole set; `add_tags` / `remove_tags` edit it. See
+   `tag-update-plan`. Both the existence check and the tag-update write are
+   wrapped in `with-resilience` so a dropped transport between them kicks the
    heal loop and retries once. A store that could not read writes nothing."
-  [{:keys [id tags]}]
-  (log/info "mcp-memory-update-tags:" id "tags:" tags)
+  [{:keys [id] :as params}]
+  (log/info "mcp-memory-update-tags:" id "tags:" (:tags params))
   (with-store
     (let [store    (mem-proto/get-store)
           existing (with-resilience (mem-proto/get-entry store id))]
       (if-let [cause (read-outcome/entry-read-failure existing)]
         (read-failed-response id cause)
         (if existing
-          (let [updated (with-resilience
-                          (mem-proto/update-entry! store id {:tags (or tags [])}))]
-            (log/info "Updated tags for entry:" id)
-            (mcp-json (fmt/entry->json-alist updated)))
-          (mcp-json {:error "Entry not found" :id id}))))))
+          (let [{:keys [tags error]} (tag-update-plan (:tags existing) params)]
+            (if error
+              (mcp-error error)
+              (let [updated (with-resilience
+                              (mem-proto/update-entry! store id {:tags tags}))]
+                (log/info "Updated tags for entry:" id)
+                (mcp-json {:id id
+                           :tags (vec (or (:tags updated) tags))}))))
+          (or (refusal/sealed-response id)
+              (mcp-json {:error "Entry not found" :id id})))))))
 
 ;;; =============================================================================
 ;;; Contracts
@@ -224,6 +301,13 @@
 ;; failure).
 
 (m/=> handle-get-full [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> access-announcement
+      [:=> [:cat :map [:maybe :string] [:maybe :string]]
+       [:map [:id :any] [:tags [:vector :any]] [:entry-project-id :any]
+        [:accessing-project-id [:maybe :string]] [:directory [:maybe :string]]]])
+
+(m/=> announce-access! [:=> [:cat :map [:maybe :string]] :any])
 
 (m/=> handle-get-metadata [:=> [:cat [:maybe :map]] core/McpResponse])
 

@@ -113,6 +113,18 @@
       (is (not (contains? cmem/write-commands cmd))
           (str cmd " must stay synchronous by default")))))
 
+(deftest edit-answers-in-the-same-turn-unless-async-is-asked-for
+  (testing "edit and batch-edit are not default-async: the caller reads the entry back
+            right after, and an async edit left no result it could see"
+    (doseq [cmd ["edit" "batch-edit"]]
+      (is (not (contains? cmem/write-commands (keyword cmd))))
+      (let [[h cap] (capture-handler)
+            wrapped (routes/wrap-handler-default-async-for-commands h cmem/write-commands)]
+        (wrapped {:command cmd :id "x"})
+        (is (not (contains? @cap :async)) (str cmd " must stay in-band by default"))
+        (wrapped {:command cmd :id "x" :async true})
+        (is (true? (:async @cap)) "an explicit async:true still queues it")))))
+
 (deftest command-string-coerced-to-keyword
   (testing "handler receives :command as string — shim keywordizes for membership check"
     (let [[h cap] (capture-handler)

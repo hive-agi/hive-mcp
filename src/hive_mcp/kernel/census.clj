@@ -430,3 +430,174 @@
 
 (m/=> class-matrix
       [:=> [:cat [:or [:sequential Edge] [:set Edge]]] [:map-of [:maybe :string] [:map-of :keyword pos-int?]]])
+
+;; ---------------------------------------------------------------------------
+;; Reference census
+;;
+;; Counts, per source file, the mentions of an outside library (the NEEDLE,
+;; e.g. the swarm addon this core is shedding). Every top-level form is read
+;; with the reader, never grepped, and each mention lands in one of two tiers:
+;;   :code   a symbol whose namespace or name is NEEDLE or NEEDLE.*, a keyword
+;;           whose name starts with NEEDLE or whose namespace is NEEDLE.*, a
+;;           string that is exactly NEEDLE or names NEEDLE.* or NEEDLE/*
+;;           (outside a docstring)
+;;   :prose  a docstring that mentions NEEDLE, any other string that mentions
+;;           it, and every mention inside a (comment ...) form
+;; `;` line comments are dropped by the reader and are not counted.
+
+(def Needle
+  "The library name a reference census looks for."
+  [:string {:min 1 :gen/elements ["some-lib" "malli" "datascript"]}])
+
+(def RefCounts
+  "Mentions in one file, by tier."
+  [:map {:closed true} [:code nat-int?] [:prose nat-int?]])
+
+(def Tier
+  "Where one mention counts."
+  [:enum :code :prose])
+
+(def RefCensus
+  "Map from file path to its RefCounts; files with no mention are absent."
+  [:map-of :string RefCounts])
+
+(def RefWaivers
+  "Map from file path to the most mentions that file may hold in one tier."
+  [:map-of {:gen/elements [{"src/a.clj" 2} {} {"src/b.clj" 1 "src/c.clj" 3}]} :string pos-int?])
+
+(def RatchetRow
+  "A file whose count disagrees with its waiver."
+  [:map {:closed true} [:file :string] [:count nat-int?] [:waived nat-int?]])
+
+(defn- names-needle?
+  "True when S is NEEDLE itself or a dotted or slashed child of it."
+  [needle s]
+  (let [s (str s)]
+    (or (= s needle)
+        (str/starts-with? s (str needle "."))
+        (str/starts-with? s (str needle "/")))))
+
+(defn mention-tier
+  "Tier of the atom X for NEEDLE (:code, :prose or nil). DOC? marks X as a
+   docstring; IN-COMMENT? as sitting inside a (comment ...) form, which
+   demotes a :code mention to :prose."
+  [needle x doc? in-comment?]
+  (let [tier (cond
+               (symbol? x) (when (or (names-needle? needle (name x))
+                                     (some->> (namespace x) (names-needle? needle)))
+                             :code)
+               (keyword? x) (when (or (str/starts-with? (name x) needle)
+                                      (some->> (namespace x) (names-needle? needle)))
+                              :code)
+               (string? x) (cond (not (str/includes? x needle)) nil
+                                 doc? :prose
+                                 (names-needle? needle x) :code
+                                 :else :prose)
+               :else nil)]
+    (when tier (if in-comment? :prose tier))))
+
+(m/=> mention-tier [:=> [:cat Needle :any :boolean :boolean] [:maybe Tier]])
+
+(def ^:private doc-heads
+  "Heads whose third element is a docstring when more elements follow it."
+  #{"ns" "def" "defn" "defn-" "defmacro" "defmulti" "defprotocol" "defonce" "defschema"})
+
+(defn- docstring-index
+  "Index of the docstring in FORM, or nil."
+  [form]
+  (when (and (seq? form)
+             (symbol? (first form))
+             (contains? doc-heads (name (first form)))
+             (string? (nth form 2 nil))
+             (> (count form) 3))
+    2))
+
+(defn form-references
+  "RefCounts of NEEDLE in FORM, walking every nested collection."
+  [needle form]
+  (let [counts (volatile! {:code 0 :prose 0})
+        walk (fn walk [x doc? in-comment?]
+               (if (coll? x)
+                 (let [in-comment? (or in-comment? (and (seq? x) (= 'comment (first x))))
+                       di (docstring-index x)
+                       items (if (map? x) (mapcat identity x) x)]
+                   (doseq [[i y] (map-indexed vector items)]
+                     (walk y (= i di) in-comment?)))
+                 (when-let [t (mention-tier needle x doc? in-comment?)]
+                   (vswap! counts update t inc))))]
+    (walk form false false)
+    @counts))
+
+(m/=> form-references [:=> [:cat Needle :any] RefCounts])
+
+(def ^:private lenient-resolver
+  "Reader resolver that keeps aliases, classes and vars as written, so a file
+   reads without its namespace or its aliases being loaded."
+  (reify clojure.lang.LispReader$Resolver
+    (currentNS [_] 'hive-mcp.kernel.census.unloaded)
+    (resolveClass [_ s] s)
+    (resolveAlias [_ s] s)
+    (resolveVar [_ s] s)))
+
+(defn read-forms
+  "Every top-level form in FILE, read with :read-cond :allow, *read-eval*
+   off, aliases left unresolved and every tagged literal kept as its value.
+   Throws when the file cannot be read: a reference gate never skips a file."
+  [file]
+  (with-open [r (java.io.PushbackReader. (io/reader file))]
+    (binding [*read-eval* false
+              *reader-resolver* lenient-resolver
+              *data-readers* {}
+              *default-data-reader-fn* (fn [_tag v] v)]
+      (loop [acc []]
+        (let [x (read {:read-cond :allow :eof ::eof} r)]
+          (if (= x ::eof) acc (recur (conj acc x))))))))
+
+(m/=> read-forms [:=> [:cat SourceFile] [:vector :any]])
+
+(defn reference-census
+  "RefCensus of NEEDLE over every .clj/.cljc file under ROOT. Example:
+   (reference-census \"some-lib\" \"src\")"
+  [needle root]
+  (into (sorted-map)
+        (keep (fn [f]
+                (let [counts (reduce (fn [acc form] (merge-with + acc (form-references needle form)))
+                                     {:code 0 :prose 0}
+                                     (read-forms f))]
+                  (when (pos? (+ (:code counts) (:prose counts)))
+                    [(.getPath ^java.io.File f) counts]))))
+        (source-files root)))
+
+(m/=> reference-census [:=> [:cat Needle SourceRoot] RefCensus])
+
+(defn tier-counts
+  "Map from file to its TIER count in CENSUS, non-zero entries only."
+  [census tier]
+  (into (sorted-map)
+        (keep (fn [[f c]] (when (pos? (get c tier 0)) [f (get c tier)])))
+        census))
+
+(m/=> tier-counts [:=> [:cat RefCensus Tier] [:map-of :string pos-int?]])
+
+(defn ratchet-violations
+  "Files whose count in COUNTS exceeds their waiver in WAIVERS (a file absent
+   from WAIVERS is waived 0), as {:file :count :waived}."
+  [waivers counts]
+  (vec (for [[f n] (sort counts)
+             :let [w (get waivers f 0)]
+             :when (> n w)]
+         {:file f :count n :waived w})))
+
+(m/=> ratchet-violations [:=> [:cat RefWaivers [:map-of :string nat-int?]] [:vector RatchetRow]])
+
+(defn loose-waivers
+  "Waivers in WAIVERS above the file's count in COUNTS (absent counts 0), as
+   {:file :count :waived}: lower the waiver or delete its row, so the map
+   only shrinks."
+  [waivers counts]
+  (vec (for [[f w] (sort waivers)
+             :let [n (get counts f 0)]
+             :when (< n w)]
+         {:file f :count n :waived w})))
+
+(m/=> loose-waivers [:=> [:cat RefWaivers [:map-of :string nat-int?]] [:vector RatchetRow]])

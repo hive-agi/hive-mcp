@@ -19,6 +19,18 @@
   [_owner]
   (fn [req] (swap! woken conj (get-in req [:awaiter :id])) :resumed))
 
+(def ^:private gate
+  "Released by the test: the :verb-gated stub blocks on it, holding the
+   resume inside the window between the wake starting and :woken."
+  (atom (promise)))
+
+(defmethod ports/open-resumer :verb-gated
+  [_owner]
+  (fn [req]
+    (deref @gate 30000 :gate-timeout)
+    (swap! woken conj (get-in req [:awaiter :id]))
+    :resumed))
+
 (defn- body [resp] (json/read-str (:text resp) :key-fn keyword))
 
 (defn- with-temp-registry [f]
@@ -30,11 +42,16 @@
     (try (with-redefs [await-tool/current-registry (constantly reg)] (f reg))
          (finally (registry/shutdown! reg)))))
 
-(defn- wait-until [ms pred]
-  (let [end (+ (System/currentTimeMillis) ms)]
-    (loop []
-      (let [v (pred)]
-        (if (or v (> (System/currentTimeMillis) end)) v (do (Thread/sleep 10) (recur)))))))
+(defn- drain-resumes!
+  "Block until every resume already queued on `reg`'s resume executor has
+   finished. That executor is single-threaded and FIFO, so a no-op submitted
+   after the wake runs only once resume! (stub call, :woken swap, persist!)
+   has returned. Deterministic: no sleep and no polling. The 30 s bound only
+   turns a hung resume into a failure instead of a hung run."
+  [reg]
+  (.get (.submit ^java.util.concurrent.ExecutorService (:resume-executor reg)
+                 ^Callable (fn [] :drained))
+        30 java.util.concurrent.TimeUnit/SECONDS))
 
 (deftest create-request-parse
   (testing "flat owner params and string keys become the registry request"
@@ -70,7 +87,7 @@
 
 (deftest verbs-create-arm-list-fire-cancel
   (with-temp-registry
-    (fn [_reg]
+    (fn [reg]
       (let [c (await-tool/handle-create {:id "v1" :owner {"kind" "verb-stub"}
                                          :filter {"ci" "green"} :prompt "next"})]
         (is (not (:isError c)))
@@ -89,12 +106,13 @@
           (is (true? (:fired? a)))
           (is (= "armed" (get-in a [:awaiter :status])))
           (is (= "run-v1" (get-in a [:awaiter :owner :run-id]))))
-        (is (wait-until 2000 #(= ["v1"] @woken)))
-        ;; The resumer runs before resume! marks the row :woken, so wait for
-        ;; the status too instead of reading it right after the stub fired.
-        (is (= "woken" (wait-until 2000
-                                   #(:status (get-in (body (await-tool/handle-list {:status "woken"}))
-                                                     [:awaiters 0]))))))
+        ;; The wake runs on the resume executor (launch-wake!), and the stub
+        ;; is called BEFORE resume! marks the row :woken. Drain the executor,
+        ;; then read: the stub call and the :woken status are both settled.
+        (is (= :drained (drain-resumes! reg)))
+        (is (= ["v1"] @woken))
+        (is (= "woken" (:status (get-in (body (await-tool/handle-list {:status "woken"}))
+                                         [:awaiters 0])))))
       (testing "cancel stops v2 for good"
         (is (= "cancelled" (get-in (body (await-tool/handle-cancel {:id "v2"})) [:awaiter :status])))
         (await-tool/handle-fire {:data {}})
@@ -104,3 +122,75 @@
         (is (:isError (await-tool/handle-arm {:id "nope"})))
         (is (:isError (await-tool/handle-arm {})))
         (is (:isError (await-tool/handle-create {:owner_kind "no-such-kind"})))))))
+
+(deftest list-is-bounded-by-default
+  ;; friction 20261207093637-6371f7f3: an unfiltered list answered every
+  ;; awaiter ever made (880 rows, over 1 MB).
+  (with-temp-registry
+    (fn [_reg]
+      (doseq [i (range 5)]
+        (await-tool/handle-create {:id (str "l" i) :owner_kind "verb-stub" :ling_id (str "ling-" (mod i 2))}))
+      (await-tool/handle-cancel {:id "l0"})
+      (testing "live only, with total and truncated?"
+        (let [b (body (await-tool/handle-list {}))]
+          (is (= 4 (:count b)))
+          (is (= 4 (:total b)))
+          (is (false? (:truncated? b)))
+          (is (not-any? #{"cancelled"} (map :status (:awaiters b))))))
+      (testing "include_done lifts the live-only default"
+        (is (= 5 (:count (body (await-tool/handle-list {:include_done true}))))))
+      (testing "an explicit status names it"
+        (is (= ["l0"] (mapv :id (:awaiters (body (await-tool/handle-list {:status "cancelled"})))))))
+      (testing "limit truncates and says so"
+        (let [b (body (await-tool/handle-list {:limit 2}))]
+          (is (= 2 (:count b)))
+          (is (= 4 (:total b)))
+          (is (true? (:truncated? b)))))
+      (testing "ling_id narrows by owner"
+        (is (= #{"l1" "l3"}
+               (set (map :id (:awaiters (body (await-tool/handle-list {:ling_id "ling-1"}))))))))
+      (testing "newest first"
+        (let [as [{:id "a" :created 1 :status :armed} {:id "b" :created 3 :status :armed}
+                  {:id "c" :created 2 :status :armed}]]
+          (is (= ["b" "c" "a"] (mapv :id (:awaiters (await-tool/list-selection as {}))))))))))
+
+(deftest fire-with-no-address-is-refused
+  ;; friction 20261120023517-4c10b52a: a fire naming neither an awaiter nor
+  ;; any data was a broadcast to every filtered awaiter on the host.
+  (with-temp-registry
+    (fn [_reg]
+      (await-tool/handle-create {:id "o1" :owner_kind "verb-stub" :ling_id "other-lane"})
+      (await-tool/handle-arm {:id "o1" :run_id "run-o1"})
+      (testing "agent_id names the caller, not an awaiter: refused, nothing offered"
+        (let [r (await-tool/handle-fire {:agent_id "my-lander-awaiter"})]
+          (is (:isError r))
+          (is (re-find #"name the awaiter" (:text r)))))
+      (testing "awaiter_id is an alias of id"
+        (let [r (await-tool/handle-fire {:awaiter_id "o1"})]
+          (is (not (:isError r)))
+          (is (= ["o1"] (:offered (body r))))))
+      (testing "a broadcast with data still works"
+        (is (not (:isError (await-tool/handle-fire {:data {"to" "nobody"}}))))))))
+
+(deftest arm-answers-before-the-wake-is-woken
+  ;; CI flake 2026-11-25 (verb_test.clj:93): arm! hands the wake to the
+  ;; resume executor and returns, so a list read right after arm can see the
+  ;; row :waking. The gated stub holds the resume open to pin that window,
+  ;; then drain-resumes! closes it with no sleep.
+  (reset! gate (promise))
+  (with-temp-registry
+    (fn [reg]
+      (await-tool/handle-create {:id "g1" :owner_kind "verb-gated" :filter {"ci" "green"}})
+      (await-tool/handle-fire {:id "g1" :data {"ci" "green"}})
+      (try
+        (is (true? (:fired? (body (await-tool/handle-arm {:id "g1" :run_id "run-g1"})))))
+        (testing "while the resume runs the row is :waking, not :woken"
+          (is (= 0 (:count (body (await-tool/handle-list {:status "woken"})))))
+          (is (= "waking" (get-in (body (await-tool/handle-list {:status "waking"}))
+                                  [:awaiters 0 :status]))))
+        (finally (deliver @gate :go)))
+      (testing "after the drain the wake is delivered and recorded :woken"
+        (is (= :drained (drain-resumes! reg)))
+        (is (= ["g1"] @woken))
+        (is (= "woken" (get-in (body (await-tool/handle-list {:status "woken"}))
+                               [:awaiters 0 :status])))))))

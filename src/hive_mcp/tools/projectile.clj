@@ -1,12 +1,13 @@
 (ns hive-mcp.tools.projectile
-  "Projectile integration handlers for MCP.
+  "Project verb handlers for MCP: info, files, find, search, recent, list.
 
-   Provides project management capabilities through Emacs projectile,
-   including project info, file listing, search, and navigation.
-
-   Requires the hive-mcp-projectile addon to be loaded in Emacs."
+   With an editor vessel (Emacs + the hive-mcp-projectile addon) they are
+   answered by projectile. With no editor they are answered by
+   `hive-mcp.tools.project-local` (git, ripgrep/grep, the filesystem), so no
+   editor is required."
   (:require [hive-mcp.context.request :as ctx]
             [hive-mcp.tools.core :refer [mcp-error]]
+            [hive-mcp.tools.project-local :as local]
             [taoensso.timbre :as log]
             [hive-spi.editor.services :as svc]
             [clojure.string :as str]
@@ -24,9 +25,17 @@
 ;; =============================================================================
 
 (defn- dispatch-projectile
-  "Dispatch a closed projectile op; keep the MCP text/error envelope."
+  "Dispatch a closed projectile op; keep the MCP text/error envelope.
+   The editor vessel answers first (projectile, when Emacs runs); when no
+   editor ran it, `hive-mcp.tools.project-local` answers from git and the
+   filesystem, so the verb works with no editor at all."
   [op]
-  (let [{:keys [success result error]} (svc/invoke :vessel :dispatch op nil)]
+  (let [vessel (svc/invoke :vessel :dispatch op nil)
+        {:keys [success result error]}
+        (if (local/editor-absent? vessel)
+          (do (log/info "project op: no editor answered, using the local backend" {:op (:op op)})
+              (local/dispatch op))
+          vessel)]
     (if success
       {:type "text" :text result}
       (mcp-error (str "Error: " error)))))
@@ -60,11 +69,49 @@
   (log/info "projectile-find-file" {:filename filename})
   (dispatch-projectile {:op :project/find-file :filename filename}))
 
+(defn- strip-trailing-slash [s]
+  (let [s (str s)]
+    (if (and (> (count s) 1) (str/ends-with? s "/")) (subs s 0 (dec (count s))) s)))
+
+(defn search-directory-refusal
+  "Pure: the refusal text when a search names a `directory` other than the
+   project the vessel searches (SESSION-DIR), else nil. The :project/search op
+   carries no directory, so it always searches the session's project; an
+   answer that silently ignored another directory read as 'no other hit'
+   (friction 20261111164447-3f1aef0d). A blank or absent directory, or the
+   session's own, is fine."
+  [directory session-dir]
+  (when (and (not (str/blank? directory))
+             (not (str/blank? session-dir))
+             (not= (strip-trailing-slash directory) (strip-trailing-slash session-dir)))
+    (str "project search cannot search " directory ": it searches the session's project ("
+         session-dir "), and the search op takes no directory. Nothing was searched. "
+         "Search that directory with carto search / fs grep, or run from a session in that project.")))
+
+(m/=> search-directory-refusal [:=> [:cat :any :any] [:maybe :string]])
+
+(defn search-pattern
+  "Pure: the text a project search looks for, `pattern`, else `query` (the
+   name every other hive search verb takes, so callers reach for it), nil when
+   both are blank."
+  [{:keys [pattern query]}]
+  (some #(when-not (str/blank? %) %) [(some-> pattern str) (some-> query str)]))
+
+(m/=> search-pattern [:=> [:cat :map] [:maybe :string]])
+
 (defn handle-projectile-search
-  "Search project for a pattern using ripgrep or grep."
-  [{:keys [pattern]}]
-  (log/info "projectile-search" {:pattern pattern})
-  (dispatch-projectile {:op :project/search :pattern pattern}))
+  "Search project for a pattern using ripgrep or grep. A `directory` other than
+   the session's project is refused, not ignored (see `search-directory-refusal`).
+   `query` is accepted for `pattern`; with neither, the call is refused with
+   the parameter to pass instead of a schema dump."
+  [{:keys [directory] :as params}]
+  (let [pattern (search-pattern params)]
+    (log/info "projectile-search" {:pattern pattern :directory directory})
+    (if-let [refusal (or (search-directory-refusal directory (some-> (ctx/current-directory) str))
+                         (when-not pattern
+                           "project search needs `pattern` (or `query`): the text to search for, ripgrep syntax. Nothing was searched."))]
+      (mcp-error refusal)
+      (dispatch-projectile {:op :project/search :pattern pattern}))))
 
 (defn handle-projectile-recent
   "Get recently visited files in current project."

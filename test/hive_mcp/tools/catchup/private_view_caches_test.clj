@@ -20,6 +20,17 @@
 
 (def ^:private probe-block-id :zz-private-view-caches-probe)
 
+(def ^:private test-caller-keys
+  "Every caller key this ns enqueues a piggyback buffer under."
+  ["coordinator" "coordinator:aaa" "coordinator:bbb"
+   "coordinator:ctl" "coordinator:ctl2"])
+
+(defn- clear-test-buffers!
+  "Drop this ns's piggyback buffers by caller key: `reset-all!` is a no-op
+   under a live coordinator."
+  []
+  (run! mp/clear-buffer! test-caller-keys))
+
 (defn- restore-state [t]
   (let [prior (mapv (fn [k] [k (ext/get-extension k ::absent)]) extension-keys)]
     (try
@@ -27,7 +38,7 @@
       (blocks/unregister-block! probe-block-id)
       (bc/reset-cache!)
       (bundle-cache/reset-cache!)
-      (mp/reset-all!)
+      (clear-test-buffers!)
       (t)
       (finally
         (blocks/unregister-block! probe-block-id)
@@ -37,7 +48,7 @@
             (ext/register! k value)))
         (bc/reset-cache!)
         (bundle-cache/reset-cache!)
-        (mp/reset-all!)))))
+        (clear-test-buffers!)))))
 
 (use-fixtures :each mem-stub/with-stub-store restore-state)
 
@@ -78,7 +89,7 @@
     (is (true? (mp/adopt-buffer! "coordinator:ctl2")))
     (is (mp/has-pending? "coordinator:ctl2")))
   (testing "a private buffer is refused"
-    (mp/reset-all!)
+    (clear-test-buffers!)
     (mp/enqueue! "coordinator:aaa" [entry] nil {:private? true})
     (is (not (mp/adopt-buffer! "coordinator:bbb")))
     (testing "and it stays under the aaa key"
@@ -115,7 +126,7 @@
     (is (mp/has-pending? "coordinator:aaa") "one drain did not exhaust it")
     (is (true? (mp/adopt-buffer! "coordinator:bbb"))))
   (testing "a partly drained private buffer is refused"
-    (mp/reset-all!)
+    (clear-test-buffers!)
     (mp/enqueue! "coordinator:aaa" big-entries nil {:private? true})
     (is (some? (mp/drain! "coordinator:aaa")))
     (is (mp/has-pending? "coordinator:aaa") "one drain did not exhaust it")

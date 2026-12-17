@@ -12,6 +12,7 @@
             [hive-mcp.knowledge-graph.edges.write :as write]
             [taoensso.timbre :as log]
             [hive-mcp.knowledge-graph.schema :as schema]
+            [hive-mcp.extensions.delegate :as ext]
             [malli.core :as m]
             [hive-mcp.knowledge-graph.edges.schema :as es]))
 
@@ -43,7 +44,7 @@
    not count a node's degree)."
   [ids]
   (let [id-set (set ids)
-        edges  (conn/query '[:find [(pull ?e [:kg-edge/id :kg-edge/from :kg-edge/to]) ...]
+        edges  (conn/query '[:find [(pull ?e [:kg-edge/id :kg-edge/from :kg-edge/to :kg-edge/confidence :kg-edge/scope]) ...]
                              :in $ [?node ...]
                              :where
                              (or [?e :kg-edge/from ?node]
@@ -69,6 +70,17 @@
   [degree max-degree from-id to-id]
   (and (< (get degree from-id 0) max-degree)
        (< (get degree to-id 0) max-degree)))
+
+(defn- announce-reinforcement!
+  "Tell the extension registered as :kg.edges/reinforce, if any, that an edge
+   gained confidence. The host attaches no behaviour to it. A failing
+   extension is logged and never fails the co-access write."
+  [reinforcement]
+  (try
+    (ext/delegate-or-noop :kg.edges/reinforce nil [reinforcement])
+    (catch Exception e
+      (log/warn e "kg.edges/reinforce extension failed" (:edge-id reinforcement))
+      nil)))
 
 (defn record-co-access!
   "Record co-access pattern between a batch of memory entries.
@@ -102,9 +114,17 @@
                 (fn [{:keys [degree] :as acc} [from-id to-id]]
                   (if-let [existing (get existing-by-pair [from-id to-id])]
                    ;; Reinforce existing co-access edge
-                    (do (write/increment-confidence! (:kg-edge/id existing) 0.1)
-                        (write/verify-edge! (:kg-edge/id existing))
-                        (update acc :n inc))
+                    (let [old-confidence (:kg-edge/confidence existing)
+                          new-confidence (write/increment-confidence! (:kg-edge/id existing) 0.1)]
+                      (write/verify-edge! (:kg-edge/id existing))
+                      (announce-reinforcement! {:edge-id             (:kg-edge/id existing)
+                                                :from                from-id
+                                                :to                  to-id
+                                                :relation            :co-accessed
+                                                :confidence          new-confidence
+                                                :previous-confidence old-confidence
+                                                :scope               scope})
+                      (update acc :n inc))
                     (if (under-degree-cap? degree max-degree from-id to-id)
                      ;; Create new co-access edge with low initial confidence
                       (do (write/add-edge! (cond-> {:from from-id

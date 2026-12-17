@@ -108,7 +108,8 @@
    [:provider {:optional true} :any]
    [:kg-compress? {:optional true} :boolean]
    [:verbose? {:optional true} :boolean]
-   [:sandbox {:optional true} :any]])
+   [:sandbox {:optional true} :any]
+   [:effort {:optional true} [:maybe :keyword]]])
 
 (defn ling-ctx
   "Build a context map from a Ling record for strategy calls.
@@ -122,6 +123,9 @@
            :spawn-mode (:spawn-mode ling)
            :model (:model ling)}
     (:provider ling) (assoc :provider (:provider ling))
+    (:substrate ling) (assoc :substrate (:substrate ling))
+    (:requested-model ling) (assoc :requested-model (:requested-model ling))
+    (seq (:available-models ling)) (assoc :available-models (vec (:available-models ling)))
     (some? (:kg-compress? ling)) (assoc :kg-compress? (:kg-compress? ling))
     (some? (:verbose? ling)) (assoc :verbose? (:verbose? ling))
     (:llm-retries ling) (assoc :llm-retries (:llm-retries ling))
@@ -130,6 +134,7 @@
     (:token-budget ling) (assoc :token-budget (:token-budget ling))
     (:turn-budget ling) (assoc :turn-budget (:turn-budget ling))
     (:time-budget-ms ling) (assoc :time-budget-ms (:time-budget-ms ling))
+    (:effort ling) (assoc :effort (:effort ling))
     (:sliding-window-size ling) (assoc :sliding-window-size (:sliding-window-size ling))
     (:agents ling) (assoc :agents (:agents ling))
     (some? (:sandbox ling)) (assoc :sandbox (:sandbox ling))))

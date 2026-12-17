@@ -175,10 +175,14 @@
    [:re #"\S"]
    [:not [:re #"^\$"]]])
 
+(def ^:private node-id?
+  "Compiled once: valid-node-id? runs twice per edge write."
+  (m/validator NodeId))
+
 (defn valid-node-id?
   "Check if a value is usable as a KG node id — see NodeId."
   [node-id]
-  (m/validate NodeId node-id))
+  (node-id? node-id))
 
 (defn valid-abstraction-level?
   "Check if abstraction level is valid (1-4).

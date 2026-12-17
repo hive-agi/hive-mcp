@@ -121,6 +121,16 @@
   (refusal-schema :unknown-model-for-provider
                   [:provider :keyword] [:model :any] [:available [:vector :any]]))
 
+(def UnknownModelName
+  "A bare model name no provider and no alias resolves (`policy/unknown-model-refusal`)."
+  [:map
+   [:error [:= :unknown-model]]
+   [:fix :string]
+   [:model :string]
+   [:provider [:maybe :keyword]]
+   [:available [:vector :string]]
+   [:available-more {:optional true} pos-int?]])
+
 (def ModelDenied
   (refusal-schema :model-denied-for-provider
                   [:provider :keyword] [:model :string] [:pattern :string]))

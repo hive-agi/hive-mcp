@@ -12,6 +12,7 @@
             [hive-spi.editor.services :as svc]
             [hive-mcp.crystal.core :as crystal]
             [hive-mcp.crystal.harvest.collect :as collect]
+            [hive-mcp.crystal.wrap-context :as wrap-context]
             [hive-mcp.crystal.synthesis :as synthesis]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.tools.memory.scope :as scope]
@@ -86,7 +87,8 @@
 ;;; =============================================================================
 
 (defn- fetch-elisp-data
-  "Fetch wrap data from elisp side. Returns data map or nil."
+  "Fetch editor-only wrap data from the elisp side. Returns data map or nil:
+   nil when no editor daemon answers, which never fails the wrap."
   [effective-dir]
   (when (hive-mcp-el-available?)
     (let [{:keys [success result]} (svc/invoke :vessel :dispatch
@@ -95,6 +97,17 @@
                                              5000)]
       (when success
         (rescue nil (json/read-str result :key-fn keyword))))))
+
+(defn gather-context
+  "The context a wrap-gather carries: the editor-free git/recent-files half
+   (always, from plain git and the filesystem) plus the editor's answer (the
+   already-fetched ELISP-DATA) under :editor when an Emacs daemon answered.
+   No editor means the local half only, never a missing field."
+  [effective-dir elisp-data]
+  (wrap-context/merge-context (wrap-context/local-context effective-dir)
+                              elisp-data))
+
+(m/=> gather-context [:=> [:cat :any :any] :map])
 
 ;;; =============================================================================
 ;;; Auto-KG Edge Creation
@@ -156,17 +169,19 @@
    summaries. A multi-project synthesis writes multiple summaries; only IDs
    returned by successful stores count as newly written entries."
   [agent-id harvested cr-result project-id stats]
-  (let [created-ids (->> (concat (map :id (:memory-ids-created harvested))
+  (let [cards-moved (vec (:cards-moved harvested))
+        created-ids (->> (concat (map :id (:memory-ids-created harvested))
                                  (map :summary-id (or (:sub-summaries cr-result)
                                                       [cr-result])))
                          (remove nil?)
                          distinct
                          vec)]
-    {:agent-id agent-id
-     :session-id (:session cr-result)
-     :project-id project-id
-     :created-ids created-ids
-     :stats (assoc stats :wrapped (count created-ids))}))
+    (cond-> {:agent-id agent-id
+             :session-id (:session cr-result)
+             :project-id project-id
+             :created-ids created-ids
+             :stats (assoc stats :wrapped (count created-ids))}
+      (seq cards-moved) (assoc :cards-moved cards-moved))))
 
 (defn- emit-wrap-notify!
   "Best-effort event dispatch for wrap notification."
@@ -190,12 +205,15 @@
         effective-agent (resolve-agent params)]
     (log/info "wrap-gather with crystal harvesting" (str "directory:" effective-dir))
     (result/let-ok [harvested (harvest effective-dir effective-agent)]
-                   (let [elisp-result (fetch-elisp-data effective-dir)]
+                   (let [elisp-result (fetch-elisp-data effective-dir)
+                         context (gather-context effective-dir elisp-result)]
                      (result/ok {:crystal harvested
                                  :elisp elisp-result
+                                 :context context
                                  :session (:session harvested)
                                  :summary (merge (:summary harvested)
-                                                 {:has-elisp-data (some? elisp-result)})})))))
+                                                 {:has-elisp-data (some? elisp-result)
+                                                  :has-local-context true})})))))
 
 (defn- crystallize*
   "Crystallize session data into long-term memory. Returns Result.
@@ -223,6 +241,7 @@
                       :message (str "No activity by " effective-agent " or its lings in "
                                     project-id " since its session start; no synthesis written.")
                       :scope {:project-id project-id :agent-id effective-agent}
+                      :cards-moved []
                       :session (:session harvested)
                       :project-id project-id
                       :stats (:summary harvested)}))
@@ -242,7 +261,10 @@
             (emit-wrap-notify! effective-agent harvested cr-result project-id safe-stats)
             (crystal/reset-session-start! effective-agent)
             (log/info "wrap-crystallize: total" (- (System/currentTimeMillis) t-start) "ms")
-            (result/ok (assoc cr-result :project-id project-id))))))))
+            (result/ok (assoc cr-result
+                              :project-id project-id
+                              :agent-id effective-agent
+                              :cards-moved (vec (:cards-moved harvested))))))))))
 
 (defn- permeate*
   "Process wrap queue entries. Returns Result."

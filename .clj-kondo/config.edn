@@ -50,6 +50,9 @@
            hive-mcp.test.stub.emacs-ext/with-stub-emacs clojure.core/let
            ;; stub swarm host binds [sym respond]: one pair, let-shaped
            hive-mcp.test.stub.swarm-host/with-swarm-host clojure.core/let
+           ;; with-reg binds [reg entries t] with no init forms: the macro
+           ;; makes the values, so the vector reads like fn params
+           hive-mcp.await.sources.polling-sources-test/with-reg clojure.core/fn
            ;; manifold.deferred macros - let-flow binds like let
            manifold.deferred/let-flow clojure.core/let
            manifold.deferred/let-flow' clojure.core/let

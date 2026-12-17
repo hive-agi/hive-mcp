@@ -12,7 +12,8 @@
    any page of the answer may need any row of the board. `whole-board` is
    the one constant list, stats and catchup share for that.
    Rationale: hive memory 20260907074339-258aae45."
-  (:require [hive-mcp.tools.kanban.filters :as kf]
+  (:require [hive-mcp.tools.kanban.claim :as claim]
+            [hive-mcp.tools.kanban.filters :as kf]
             [hive-mcp.tools.kanban.list.schema :as s]
             [hive-mcp.tools.kanban.predicates :as kp]
             [hive-mcp.tools.kanban.transitions :as kt]
@@ -76,6 +77,33 @@
    caller can address (offset + limit)."
   [{:keys [offset limit]}]
   (max whole-board (+ (or offset 0) (or limit 0))))
+
+(defn claimed-by-filter
+  "The owner a `claimed_by` value filters on, or nil when none is asked: a
+   non-blank string, trimmed. The literal `me` is resolved to the caller's
+   agent id at the boundary (`memory-kanban.query/resolve-claimed-by`)."
+  [claimed_by]
+  (when (and (string? claimed_by) (not (str/blank? claimed_by)))
+    (str/trim claimed_by)))
+
+(defn claimed-by?
+  "True iff `entry`'s live claim (content :claim; a move to todo or done
+   clears it) names `owner`. Both ids are compared through `claim/owner-key`,
+   so `coordinator:7-hive` and `coordinator:7` are one owner. A nil owner
+   matches every entry."
+  [entry owner]
+  (or (nil? owner)
+      (let [holder (:owner (claim/claim-of (kt/entry-content entry)))]
+        (boolean (and holder (= (claim/owner-key owner) (claim/owner-key holder)))))))
+
+(defn select-claimed-by
+  "The ENTRIES whose live claim names `claimed_by` (`claimed-by?`); every
+   entry when no owner is asked (`claimed-by-filter`). Runs over the fetched
+   board BEFORE `shape`, so the page is cut from the owner's cards."
+  [entries claimed_by]
+  (if-let [owner (claimed-by-filter claimed_by)]
+    (filterv #(claimed-by? % owner) entries)
+    (vec entries)))
 
 (defn plan
   "Derive the FetchPlan for a ListRequest."
@@ -176,6 +204,9 @@
          (mapv #(kf/project-fields % fields)))))
 
 (m/=> all-statuses? [:=> [:cat :any] :boolean])
+(m/=> claimed-by-filter [:=> [:cat :any] [:maybe :string]])
+(m/=> claimed-by?   [:=> [:cat ks/MaybeEntry [:maybe :string]] :boolean])
+(m/=> select-claimed-by [:=> [:cat [:maybe [:sequential ks/EntryIn]] :any] [:vector ks/EntryIn]])
 (m/=> status-filter [:=> [:cat :any] [:maybe :string]])
 (m/=> tag-mode      [:=> [:cat [:maybe [:or :string :keyword]]] [:enum :all :any]])
 (m/=> opt-in?       [:=> [:cat :any] :boolean])
