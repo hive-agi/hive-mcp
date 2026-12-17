@@ -83,6 +83,15 @@
          (is (:isError resp))
          (is (= "no-targets" (:error (body resp)))))))))
 
+(deftest headless-broadcast-reaches-lings-only
+  (testing "a coordinator row (depth 0) is never a broadcast recipient; lings at depth 1+ are"
+    (with-redefs [status/headless-registry-rows
+                  (constantly [{:slave/id "coordinator:abc" :slave/depth 0}
+                               {:slave/id "ling-a" :slave/depth 1}
+                               {:slave/id "ling-a-child" :slave/depth 2}])]
+      (is (= ["ling-a" "ling-a-child"]
+             (mapv :slave/id (#'status/headless-recipients)))))))
+
 (deftest headless-status-answers-from-the-registry
   (testing "status with no vessel answers the registry rows and says so"
     (without-vessel

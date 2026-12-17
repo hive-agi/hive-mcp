@@ -8,7 +8,8 @@
             [clojure.data.json :as json]
             [taoensso.timbre :as log]
             [hive-dsl.result :refer [rescue]]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.agent.grant :as grant]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -199,9 +200,12 @@
 (m/=> headless-registry-rows [:=> [:cat] [:vector :map]])
 
 (defn- headless-recipients
-  "The rows a headless broadcast may reach: the registry's ling rows."
+  "The rows a headless broadcast may reach: the registry's LING rows only
+   (`grant/ling-row?`, lineage depth 1 and deeper). A coordinator row sits at
+   depth 0 and is never a broadcast target, so a headless broadcast cannot
+   land in another coordinator's inbox through the :delivery chain."
   []
-  (headless-registry-rows))
+  (filterv grant/ling-row? (headless-registry-rows)))
 
 (m/=> headless-broadcast
       [:=> [:cat [:maybe :string] [:maybe [:sequential :map]] ifn?]
