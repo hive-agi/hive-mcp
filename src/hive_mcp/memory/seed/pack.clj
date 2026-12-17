@@ -23,7 +23,8 @@
             [hive-spi.crypto.hash :as hash]
             [malli.core :as m]
             [hive-mcp.config.path :as cfg-path]
-            [hive-mcp.memory.seed.spec :as spec]))
+            [hive-mcp.memory.seed.spec :as spec]
+            [propolis.skills.frontmatter :as frontmatter]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -63,8 +64,8 @@
 
 ;;; ------------------------------------------------------------------ parse
 
-;; One parser: SKILL.md text is split by hive-mcp.memory.seed.spec/split-front-matter
-;; (string keys, problems reported), the same parse the spec validator judges.
+;; One parser: SKILL.md text is read by propolis.skills.frontmatter (string
+;; keys), the same reader propolis.skills.spec, and so the spec validator, judges.
 
 (defn content-hash
   "Pure: sha256 hex of S, the hash the seed compares entries by."
@@ -74,6 +75,17 @@
 (m/=> content-hash [:=> [:cat [:maybe :string]] :string])
 
 (defn- strings [xs] (mapv str (or xs [])))
+
+(defn- read-skill
+  "Pure: {:front-matter map :body string} of SKILL.md TEXT, read by
+   propolis.skills.frontmatter (string keys). The body is trimmed, the text
+   the seed hashes and stores. A file the reader refuses answers an empty
+   map; `parse-skill` then reports why through spec/text-problems."
+  [text]
+  (try
+    (let [{:keys [frontmatter body]} (frontmatter/read-skill-md (str text))]
+      {:front-matter frontmatter :body (str/trim body)})
+    (catch Exception _ {:front-matter {} :body ""})))
 
 (defn parse-skill
   "Pure: the Skill map of index entry ENTRY ({:skill/name :skill/path
@@ -86,7 +98,7 @@
    spec, names another skill, carries a primer over `max-primer-chars`, or
    when the index entry has no :skill/memory :id."
   [{:skill/keys [name path memory]} text]
-  (let [{fm :front-matter body :body} (spec/split-front-matter text)
+  (let [{fm :front-matter body :body} (read-skill text)
         primer   (some-> (get-in fm ["metadata" "hive-primer"]) str str/trim not-empty)
         dir-name (some-> path (str/split #"/") butlast last)
         skill    {:skill/name         name
