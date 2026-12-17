@@ -14,7 +14,8 @@
   (:require [hive-mcp.tools.composite :as composite]
             [hive-mcp.tools.core :refer [mcp-error]]
             [hive-mcp.extensions.registry :as ext]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -118,5 +119,10 @@
                                            :description "Max results"}}
                  :required ["command"]}
    :handler #'handle-code})
+
+(defmethod tool-contract/tool-presentation "code" [_]
+  ;; Formatting rewrites a source file and eval runs code in a live image.
+  {:title "Code intelligence"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (def tools [tool-def])

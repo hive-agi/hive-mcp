@@ -10,7 +10,8 @@
   (:require [hive-mcp.tools.composite :as composite]
             [hive-mcp.tools.core :refer [mcp-error]]
             [hive-mcp.extensions.registry :as ext]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -147,5 +148,10 @@
                   {:command-description "Web operation to perform"
                    :property-order      ["url" "query" "prompt" "max_results"]})
    :handler      #'handle-web})
+
+(defmethod tool-contract/tool-presentation "web" [_]
+  ;; fetch and search read the network and change nothing here.
+  {:title "Web fetch and search"
+   :annotations {:destructiveHint false :openWorldHint true}})
 
 (def tools [tool-def])
