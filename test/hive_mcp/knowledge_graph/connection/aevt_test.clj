@@ -3,7 +3,8 @@
    get-all-edges, pull-edge-batch, the edge-stats aggregates,
    visible-edge-eids and the orphan-edge scan window, on DataScript and on a
    Datahike store in a temp dir."
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [hive-mcp.knowledge-graph.connection :as conn]
             [hive-mcp.knowledge-graph.connection.aevt :as aevt]
             [hive-mcp.knowledge-graph.edges.queries :as queries]
@@ -16,9 +17,18 @@
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
+(def ^:private datahike-on-classpath?
+  "The unit run has no hive-datahike on its classpath. There the Datahike
+   fixture would print a 'Could not locate' skip line, which
+   bin/test-count-floor.sh reads as a namespace load abort."
+  (delay (boolean (some io/resource ["hive_datahike/kg/store.clj"
+                                     "hive_datahike/kg/store.cljc"
+                                     "hive_datahike/kg/store__init.class"]))))
+
 (defn- both-backends [f]
   (fixtures/datascript-fixture f)
-  (fixtures/datahike-fixture f))
+  (when @datahike-on-classpath?
+    (fixtures/datahike-fixture f)))
 
 (use-fixtures :each both-backends)
 
