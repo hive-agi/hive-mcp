@@ -1,12 +1,8 @@
 ---
 name: kanban-and-memory
 description: The card is the brief, the card's workspace holds what you learn mid-task, and one memory holds the report. Use when starting, working on or finishing any task, and whenever you are about to write a notes or brief file.
-primer: Read your card (project kanban get), put mid-task facts as workspace claims (memory workspace put), report in one memory, then move the card to inreview
-memory:
-  id: seed-hive-kanban-and-memory
-  type: convention
-  tags: [kanban, memory, workspace, card-as-brief, catchup-priority]
-  maps-to: ["20261206144111-43326db0", "20261206173451-62594c96", "20260926230424-491ea060"]
+metadata:
+  hive-primer: "Read your card (project kanban get), put mid-task facts as workspace claims (memory workspace put), report in one memory, then move the card to inreview"
 ---
 
 # Kanban and memory

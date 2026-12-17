@@ -1,26 +1,93 @@
 ;; The hive seed pack: hive's operating knowledge, shipped with hive-mcp.
 ;;
-;; Each skill is a Claude Code style skill file (YAML front matter + markdown)
-;; at resources/<:skill/path>. Front matter keys: name, description, primer
-;; (one imperative line, at most 160 chars, read by the ling primer), and a
-;; `memory` block naming the entry the skill becomes and the operator entries
-;; it maps to. `memory seed` imports the pack into memory + KG (hive-mcp.seed);
+;; Each skill is an Agent Skills skill (agentskills.io/specification): a
+;; directory resources/<:skill/path's dir>/ holding SKILL.md, YAML front
+;; matter + markdown. The front matter carries ONLY the spec's fields (name,
+;; description, license, compatibility, metadata, allowed-tools), so Claude
+;; Code, Codex, Cursor, Gemini CLI, skills-ref and `npx skills` read it as is.
+;; hive-mcp.memory.seed.spec-test validates every SKILL.md against the spec.
+;;
+;; Hive-specific data per skill:
+;;   metadata.hive-primer  in the SKILL.md (the spec's string->string metadata
+;;                         map): one imperative line, at most 160 chars, read
+;;                         by the ling primer. A plain string, so it travels
+;;                         with the file.
+;;   :skill/memory         HERE, in this sidecar index, because it is
+;;                         structured: {:id :type :tags :maps-to}, the memory
+;;                         entry `memory seed` writes for the skill.
+;;
+;; :maps-to is empty here on purpose: the pack names no install's memory ids,
+;; so a new install shows no dangling ids. An install links seeded entries to
+;; its own hubs through the optional overlay seed-maps.edn beside config.edn
+;; (~/.config/hive-mcp/seed-maps.edn), keyed by the seeded id:
+;;   {"seed-hive-guards" ["<your entry id>"] "seed-hive-memory-map" [...]}
+;; See hive-mcp.memory.seed.pack/read-maps.
+;;
+;; `memory seed` imports the pack into memory + KG (hive-mcp.memory.seed);
 ;; readers fall back to these files when memory is not live.
 ;;
 ;; Bump :pack/version whenever a skill body changes: the seed report names the
 ;; version that wrote each entry. The classpath resources below are the whole
 ;; contract (hive-agent's skill-pack primer source reads them without
 ;; depending on hive-mcp).
-{:pack/version "1"
+{:pack/version "2"
  :pack/project-id "hive"
- :pack/hub {:id          "seed-hive-memory-map"
-            :title       "Hive operating knowledge (seed pack hub)"
-            :maps-to     ["20261008223128-6cd36e91" "20261206233737-45846153"]}
+ :pack/hub {:id      "seed-hive-memory-map"
+            :title   "Hive operating knowledge (seed pack hub)"
+            :maps-to []}
  :pack/skills
- [{:skill/name "tools-tour"        :skill/path "hive-mcp/skills/tools-tour/SKILL.md"}
-  {:skill/name "carto-editing"     :skill/path "hive-mcp/skills/carto-editing/SKILL.md"}
-  {:skill/name "repl-and-ports"    :skill/path "hive-mcp/skills/repl-and-ports/SKILL.md"}
-  {:skill/name "git-and-shipping"  :skill/path "hive-mcp/skills/git-and-shipping/SKILL.md"}
-  {:skill/name "kanban-and-memory" :skill/path "hive-mcp/skills/kanban-and-memory/SKILL.md"}
-  {:skill/name "swarm-and-lings"   :skill/path "hive-mcp/skills/swarm-and-lings/SKILL.md"}
-  {:skill/name "guards"            :skill/path "hive-mcp/skills/guards/SKILL.md"}]}
+ [{:skill/name   "hive-getting-started"
+   :skill/path   "hive-mcp/skills/hive-getting-started/SKILL.md"
+   :skill/memory {:id      "seed-hive-getting-started"
+                  :type    "convention"
+                  :tags    ["getting-started" "onboarding" "new-user" "catchup-priority"]
+                  :maps-to []}}
+
+  {:skill/name   "tools-tour"
+   :skill/path   "hive-mcp/skills/tools-tour/SKILL.md"
+   :skill/memory {:id      "seed-hive-tools-tour"
+                  :type    "convention"
+                  :tags    ["tools" "getting-started" "catchup-priority"]
+                  :maps-to []}}
+
+  {:skill/name   "carto-editing"
+   :skill/path   "hive-mcp/skills/carto-editing/SKILL.md"
+   :skill/memory {:id      "seed-hive-carto-editing"
+                  :type    "convention"
+                  :tags    ["carto" "clojure" "editing" "carto-first"]
+                  :maps-to []}}
+
+  {:skill/name   "repl-and-ports"
+   :skill/path   "hive-mcp/skills/repl-and-ports/SKILL.md"
+   :skill/memory {:id      "seed-hive-repl-and-ports"
+                  :type    "convention"
+                  :tags    ["repl" "nrepl" "port-7910" "shared-runtime" "testing"]
+                  :maps-to []}}
+
+  {:skill/name   "git-and-shipping"
+   :skill/path   "hive-mcp/skills/git-and-shipping/SKILL.md"
+   :skill/memory {:id      "seed-hive-git-and-shipping"
+                  :type    "convention"
+                  :tags    ["git" "worktree" "shipping" "pull-request" "ci-gates"]
+                  :maps-to []}}
+
+  {:skill/name   "kanban-and-memory"
+   :skill/path   "hive-mcp/skills/kanban-and-memory/SKILL.md"
+   :skill/memory {:id      "seed-hive-kanban-and-memory"
+                  :type    "convention"
+                  :tags    ["kanban" "memory" "workspace" "card-as-brief" "catchup-priority"]
+                  :maps-to []}}
+
+  {:skill/name   "swarm-and-lings"
+   :skill/path   "hive-mcp/skills/swarm-and-lings/SKILL.md"
+   :skill/memory {:id      "seed-hive-swarm-and-lings"
+                  :type    "convention"
+                  :tags    ["swarm" "lings" "spawn" "collect" "review" "coordination"]
+                  :maps-to []}}
+
+  {:skill/name   "guards"
+   :skill/path   "hive-mcp/skills/guards/SKILL.md"
+   :skill/memory {:id      "seed-hive-guards"
+                  :type    "convention"
+                  :tags    ["guard" "hive-guard" "rules"]
+                  :maps-to []}}]}

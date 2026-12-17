@@ -1,12 +1,8 @@
 ---
 name: tools-tour
-description: The hive tools an agent uses every day, which one answers which question, and how knowledge moves between skills and memory. Read first in a new session, or when memory is empty or unreachable.
-primer: Start with workflow catchup; read with fs/carto, edit Clojure with carto, eval on your own REPL port, git via the git tool, track work in kanban+memory
-memory:
-  id: seed-hive-tools-tour
-  type: convention
-  tags: [tools, getting-started, catchup-priority]
-  maps-to: ["20261008223128-6cd36e91", "20260926230424-491ea060", "20260215204031-61712908"]
+description: The hive tools an agent uses every day, which one answers which question, and how knowledge moves between skills and memory. Use when starting a new session, when unsure which hive tool to call, or when memory is empty or unreachable.
+metadata:
+  hive-primer: "Start with workflow catchup; read with fs/carto, edit Clojure with carto, eval on your own REPL port, git via the git tool, track work in kanban+memory"
 ---
 
 # Hive tools tour
@@ -57,10 +53,14 @@ these files, so the guidance is never empty.
 ### Turn a team's memory back into a skill
 
 1. Pick a hub and walk it: `kg traverse start_node=<hub> max_depth=2`.
-2. Write one `SKILL.md` per area: YAML front matter (`name`, `description`,
-   `primer`, `memory: {id, type, tags, maps-to}`) and a short markdown body
-   that states the rules and names the memory ids it summarizes.
-3. List it in a `seed-pack.edn` beside the skills and ship it; `memory seed`
+2. Write one `<name>/SKILL.md` per area in the Agent Skills format
+   (agentskills.io/specification): front matter with only `name` (equal to
+   the directory name), `description` (what it does AND when to use it) and,
+   if you want a primer line, `metadata: {hive-primer: "..."}` (string
+   values only); then a short markdown body (under 500 lines) that states the
+   rules and names the memory ids it summarizes.
+3. List it in a `seed-pack.edn` beside the skills, with its memory entry
+   (`:skill/memory {:id :type :tags :maps-to}`), and ship it; `memory seed`
    on another machine imports it into that store.
 
 ## Bootstrap

@@ -48,7 +48,9 @@
     ;; 50 stays 50: editor-absent? moved out of tools.projectile into
     ;; tools.project-local (a kernel ns both fallbacks share), where the
     ;; m24 batch gate counts it.
-    (is (= 50 (count (:universe top)) (count (:covered top))) "every top-level public defn")
+    ;; 51 = 50 + projectile/search-pattern (project search reads `pattern`,
+    ;; else `query`; carries its m/=> contract, so covered == universe).
+    (is (= 51 (count (:universe top)) (count (:covered top))) "every top-level public defn")
     ;; 49 on staging (tier-model and request-caller) + 6 card-brief fns in
     ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
     ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56;
