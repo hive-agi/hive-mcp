@@ -197,14 +197,17 @@
        carries `:tags` ONLY when the priority moved — see
        `kt/edit-transition` for why the tag must travel with the content.
      * `:kanban/temporal-record` op = `:kanban-edit`, emitted only when a
-       field actually changed, so a no-op edit leaves no audit noise.
+       field actually changed, or a triple edit moved :requires/:establishes
+       (`decl/triple-audit` rides it, old and new values), so a no-op edit
+       leaves no audit noise.
      * `:add-tags` / `:remove-tags` apply to the (priority-moved) tags in the
        SAME commit, so a verdict tag rides the update that sets it
        (RUN-LEDGER-3). Scope is untouched: a scope move stays `retag`.
      * with the card-triple guards on, :requires / :establishes edits and the
        writer of added evidence tags land in the same commit
-       (`decl/with-triple-edit`); a triple that can never be met answers only
-       `:kanban/triple-refused` (`:kanban/declaration` coeffect)
+       (`decl/with-triple-edit`); a triple that can never be met, or a
+       claimant weakening its own establishes on a doing/review card, answers
+       only `:kanban/triple-refused` (`:kanban/declaration` coeffect)
      * No completion hooks, no movement tracking, no delete effect"
   [{:keys [:kanban/entry :kanban/declaration]} [_ {:keys [task-id title description append-description priority agent-id
                                                          add-tags remove-tags] :as payload}]]
@@ -218,10 +221,13 @@
                            :append-description append-description
                            :priority           priority
                            :agent-id           agent-id}
-                          {:add-tags add-tags :remove-tags remove-tags})]
+                          {:add-tags add-tags :remove-tags remove-tags})
+            old-content (kt/entry-content entry)
+            new-content (decl/with-triple-edit new-content payload)
+            audit'      (decl/merge-triple-audit audit old-content new-content)]
         (-> {}
-            (fxb/with-facade-update task-id (fxb/edit-payload (decl/with-triple-edit new-content payload) new-tags))
-            (fxb/with-temporal-record task-id :kanban-edit audit
+            (fxb/with-facade-update task-id (fxb/edit-payload new-content new-tags))
+            (fxb/with-temporal-record task-id :kanban-edit audit'
                                       (kt/extract-project-id-from-tags entry)))))))
 
 (defn- result-from-fx
@@ -235,7 +241,8 @@
    (card 20260916162147-173c1d52). The error names the param that carried
    the id, so a caller that sent it under another key can see which one
    was read. A refused claim or card-triple guard wrote nothing and is an
-   error naming why."
+   error naming why; the refusal's structured reasons (:unmet :missing :basis
+   :self-attested :problems :rule :path) ride the Result (N2)."
   [fx-map task-id]
   (cond
     (:kanban/claim-refused fx-map)
@@ -250,7 +257,8 @@
     (let [v (:kanban/triple-refused fx-map)]
       (r/err :kanban/triple-refused
              (merge {:message (:message v) :task-id task-id}
-                    (select-keys v [:rule :path :unmet :missing :basis]))))
+                    (select-keys v [:rule :path :unmet :missing :basis
+                                    :self-attested :problems]))))
 
     (seq fx-map)
     (r/ok fx-map)
@@ -287,6 +295,11 @@
           answer  @outcome]
       (cond
         (not (r/ok? res)) res
+
+        ;; A RequiresHeld map is a no-op, not a write: nothing had to be
+        ;; committed, so no outcome is expected (F4: never a false
+        ;; :kanban/write-failed, never a spurious WARN).
+        (:kanban/requires-held (:ok res)) res
 
         (nil? answer)
         (r/err :kanban/write-failed

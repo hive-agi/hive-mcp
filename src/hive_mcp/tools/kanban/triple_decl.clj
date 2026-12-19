@@ -17,7 +17,9 @@
             [hive-mcp.tools.kanban.transitions :as kt]
             [hive-mcp.tools.kanban.triple :as triple]
             [malli.core :as m]
-            [hive-mcp.tools.kanban.triple-attest :as attest]))
+            [hive-mcp.tools.kanban.triple-attest :as attest]
+            [hive-mcp.tools.kanban.claim :as claim]
+            [hive-mcp.resilience.swallow :as swallow]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -122,6 +124,33 @@
                               (triple/writer-of payload) triple/evidence-tag?))
     content))
 
+(defn triple-audit
+  "The audit diff of a triple edit from content `old` to content `new`:
+   {:old-requires :new-requires :old-establishes :new-establishes} with the raw
+   values, or nil when neither moved. Merged into the :kanban-edit temporal
+   record so a triple change is audited (F2)."
+  [old new]
+  (let [g (fn [c k] (let [v (when (map? c) (get c k))] (when (some? v) v)))
+        o (fn [k] (some-> (g old k)))]
+    (when (not= [(o :requires) (o :establishes)] [(g new :requires) (g new :establishes)])
+      {:old-requires    (o :requires)
+       :new-requires    (g new :requires)
+       :old-establishes (o :establishes)
+       :new-establishes (g new :establishes)})))
+
+(defn merge-triple-audit
+  "`audit` (the edit audit of title/description/priority/tags, or nil) merged
+   with the triple diff of `old` -> `new` content (`triple-audit`): the audit
+   record carries the triple change even when no other field moved (F2)."
+  [audit old new]
+  (let [td (triple-audit old new)]
+    (if (nil? td)
+      audit
+      (merge {:changed      []
+              :old-title    nil :new-title    nil
+              :old-priority nil :new-priority nil}
+             audit td))))
+
 (defn dependents
   "Ids of the cards in `entries` that are not done and require `task-id`."
   [task-id entries]
@@ -132,19 +161,65 @@
                    (:id e))))
              entries)))
 
+(defn- check-levels
+  "Map check-name -> level keyword of an establishes vector, normalized."
+  [content]
+  (into {} (map (juxt :check :level)) (triple/establishes-of content)))
+
+(defn weakens-establishes?
+  "Does editing a card from content `old` to content `new` remove an
+   establishes check or lower its level?"
+  [old new]
+  (let [o (check-levels old) n (check-levels new)]
+    (boolean
+     (some (fn [[c l]]
+             (let [l' (get n c)]
+               (or (nil? l') (< (get triple/levels l' 0) (get triple/levels l 0)))))
+           o))))
+
+(defn- claimant?
+  "Is the write's caller the card's claim holder or its lineage?"
+  [content payload]
+  (let [holder (some-> (claim/claim-of content) :owner)]
+    (boolean
+     (when holder
+       (let [caller (some-> (or (:_caller_id payload)
+                                (swallow/attempt ((requiring-resolve 'hive-mcp.context.request/current-caller-id))))
+                            ((requiring-resolve 'hive-mcp.context.request/session-agent-id) nil))
+             w      ((requiring-resolve 'hive-mcp.tools.kanban.claim/owner-key) caller)]
+         (and w (attest/lineage? w holder (kt/content-val content :task-id nil))))))))
+
+(defn weaken-refusal
+  "nil, or the refusal of an edit that removes or weakens `establishes` on a
+   card in doing or review written by its own claimant, unless steal_claim
+   (F2). A non-claimant, or a card in todo or done, is allowed."
+  [entry payload content-new]
+  (when (triple/enabled?)
+    (let [content (or (kt/entry-content entry) {})
+          status  (pred/normalize-status (kt/content-val content :status "todo"))]
+      (when (and (#{"doing" "review"} status)
+                 (weakens-establishes? content content-new)
+                 (claimant? content payload)
+                 (not (#{true "true"} (:steal-claim? payload))))
+        {:refused true :rule :establishes-weakened :task-id (:task-id payload) :path :declare
+         :message (str "Card " (:task-id payload) " is " status " and its claimant may not remove or weaken"
+                       " establishes (it would bypass the done guard); a non-claimant reviewer must write it,"
+                       " or pass steal_claim=true")}))))
+
 (defn- declaration-cofx
   "Coeffect `:kanban/declaration`: when the guards are on and the event
    carries a triple edit, the refusal of the content it would write (nil when
-   sound); nil otherwise, with no read."
+   sound): a declaration that can never be met, or the claimant weakening its
+   own establishes on a card in doing or review (F2). nil otherwise, no read."
   [coeffects]
   (let [[_ payload] (:event coeffects)
         edit  (triple-edit payload)
-        entry (:kanban/entry coeffects)]
+        entry (:kanban/entry coeffects)
+        newc  (when (and edit entry) (apply-triple-edit (or (kt/entry-content entry) {}) edit))]
     (assoc coeffects :kanban/declaration
            (when (and edit entry (triple/enabled?))
-             (declaration-refusal (:task-id payload)
-                                  (apply-triple-edit (or (kt/entry-content entry) {}) edit)
-                                  (triple/default-ports))))))
+             (or (weaken-refusal entry payload newc)
+                 (declaration-refusal (:task-id payload) newc (triple/default-ports)))))))
 
 (defn register!
   "Register the `:kanban/declaration` coeffect. Key-addressed, idempotent."
@@ -158,4 +233,8 @@
 (m/=> apply-triple-edit [:=> [:cat [:maybe :map] :map] :map])
 (m/=> dependents [:=> [:cat :any [:sequential :map]] [:vector :any]])
 (m/=> with-triple-edit [:=> [:cat [:maybe :map] [:maybe :map]] [:maybe :map]])
+(m/=> triple-audit [:=> [:cat [:maybe :map] [:maybe :map]] [:maybe :map]])
+(m/=> merge-triple-audit [:=> [:cat [:maybe :map] [:maybe :map] [:maybe :map]] [:maybe :map]])
+(m/=> weakens-establishes? [:=> [:cat [:maybe :map] [:maybe :map]] :boolean])
+(m/=> weaken-refusal [:=> [:cat [:maybe :map] [:maybe :map] [:maybe :map]] [:maybe :map]])
 (m/=> register! [:=> [:cat] [:= true]])

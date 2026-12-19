@@ -13,7 +13,12 @@
             [hive-mcp.tools.kanban.update :as update]
             [hive-mcp.tools.memory-kanban :as mk]
             [hive-spi.kanban :as kanban]
-            [hive-mcp.tools.kanban.triple-decl :as decl]))
+            [hive-mcp.tools.kanban.triple-decl :as decl]
+            [hive-mcp.tools.kanban.triple-attest :as attest]
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.requires-check :as rc]
+            [taoensso.timbre :as log]
+            [hive-mcp.tools.kanban.schema :as ks]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -70,7 +75,9 @@
     (testing "on: reopening the required card strips the claim and moves the dependent to todo"
       (with-store true [dep held* idle]
         (fn [store]
-          (is (nil? (:error (events/dispatch-move! {:task-id "dep" :new-status "review"}))))
+          (with-redefs [log/warn (fn [& args] (throw (ex-info "spurious WARN" {:args args})))]
+            (is (nil? (:error (events/dispatch-move! {:task-id "dep" :new-status "review"})))
+                "a no-op re-check of the unheld dependent 't' is ok, not write-failed (F4)"))
           (is (= "todo" (status-of store "h")))
           (is (nil? (claim-of store "h")))
           (is (= "todo" (status-of store "t")) "a card nobody holds is left alone"))))
@@ -148,10 +155,143 @@
     (with-store true [x]
       (fn [store]
         (is (= :kanban/triple-refused (:error (events/dispatch-move! {:task-id "x" :new-status "doing"}))))
-        (is (nil? (:error (events/dispatch-edit! {:task-id "x" :requires []}))))
+        (is (nil? (:error (events/dispatch-edit! {:task-id "x" :requires []
+                                                  :_caller_id "reviewer:9"}))))
         (is (nil? (get-in (stored store "x") [:content :requires])))
         (is (nil? (:error (events/dispatch-move! {:task-id "x" :new-status "doing"}))))
         (is (= "doing" (status-of store "x")))))))
+
+(deftest a-triple-edit-is-audited-with-old-and-new-values
+  (let [x (card "x" "todo" :requires ["gone"])]
+    (with-store true [x]
+      (fn [store]
+        (let [res (events/dispatch-edit! {:task-id "x" :requires [] :_caller_id "reviewer:9"})
+              tr  (get-in res [:ok :kanban/temporal-record :data])]
+          (is (= :kanban-edit (get-in res [:ok :kanban/temporal-record :op])))
+          (is (= ["gone"] (:old-requires tr)))
+          (is (nil? (:new-requires tr)))
+          (is (= "todo" (status-of store "x")))))))
+  (testing "an establishes edit is audited too"
+    (let [x (card "x" "todo")]
+      (with-store true [x]
+        (fn [_]
+          (let [tr (get-in (events/dispatch-edit! {:task-id "x" :establishes ["a"]
+                                                   :_caller_id "reviewer:9"})
+                           [:ok :kanban/temporal-record :data])]
+            (is (= ["a"] (:new-establishes tr)))
+            (is (nil? (:old-establishes tr)))))))))
+
+(deftest the-claimant-cannot-remove-or-weaken-establishes-in-doing-or-review
+  (let [est [{:check "a" :kind nil :level :tested}]]
+    (doseq [status ["doing" "review"]]
+      (testing (str "in " status)
+        (let [x (card "x" status :establishes est :claim held :sha "s1")]
+          (with-store true [x]
+            (fn [store]
+              (let [res (events/dispatch-edit! {:task-id "x" :establishes []
+                                                :_caller_id "coordinator:holder"})]
+                (is (= :kanban/triple-refused (:error res)))
+                (is (= :establishes-weakened (:rule res)))
+                (is (re-find #"establishes" (str (:message res))))
+                (is (= est (get-in (stored store "x") [:content :establishes])) "nothing written"))
+              (is (nil? (:error (events/dispatch-edit! {:task-id "x" :establishes []
+                                                        :_caller_id "reviewer:9"})))
+                  "a non-claimant reviewer may write it")
+              (is (nil? (:error (events/dispatch-edit! {:task-id "x" :establishes []
+                                                        :_caller_id "coordinator:holder"
+                                                        :steal-claim? true})))
+                  "or the claimant with steal_claim"))))))
+    (testing "a todo card has no such gate"
+      (let [x (card "x" "todo" :establishes est :claim held :sha "s1")]
+        (with-store true [x]
+          (fn [_]
+            (is (nil? (:error (events/dispatch-edit! {:task-id "x" :establishes []
+                                                      :_caller_id "coordinator:holder"}))))))))
+    (testing "weakening the level is refused too"
+      (binding [triple/*enabled?* true]
+        (let [x (card "x" "review" :establishes [{:check "a" :level "proven"}] :claim held)]
+          (is (some? (decl/weaken-refusal x {:task-id "x" :_caller_id "coordinator:holder"}
+                                          {:establishes [{:check "a" :level "tested"}]}))
+              "proven -> tested is a weakening")
+          (is (nil? (decl/weaken-refusal x {:task-id "x" :_caller_id "coordinator:holder"}
+                                         {:establishes [{:check "a" :level "proven"}]}))))))))
+
+(deftest a-status-move-with-a-triple-edit-is-judged-as-written
+  (testing "new_status=done with establishes=[review] does not close a card it makes unmet (F3)"
+    (let [x (card "x" "review" :sha "s1")]
+      (with-store true [x]
+        (fn [store]
+          (let [res (update/dispatch-update! {:task-id "x" :new-status "done"
+                                              :establishes ["review"] :_caller_id "reviewer:9"})]
+            (is (= :kanban/triple-refused (:error res)))
+            (is (= :establishes-evidence (:rule res)))
+            (is (= "review" (status-of store "x")) "nothing written"))))))
+  (testing "new_status=doing requires=[open] is refused as written, not taken then withdrawn"
+    (let [x (card "x" "todo")
+          o (card "o" "review")]
+      (with-store true [x o]
+        (fn [store]
+          (let [res (update/dispatch-update! {:task-id "x" :new-status "doing" :requires ["o"]
+                                              :_caller_id "coordinator:holder" :owner "coordinator:holder"})]
+            (is (= :kanban/triple-refused (:error res)))
+            (is (= :requires-met (:rule res)))
+            (is (= "todo" (status-of store "x")))
+            (is (nil? (claim-of store "x"))))))))
+  (testing "new_status=doing requires=[] on a locked card is allowed: it unlocks it as written"
+    (let [x (card "x" "todo" :requires ["gone"])]
+      (with-store true [x]
+        (fn [store]
+          (is (nil? (:error (update/dispatch-update! {:task-id "x" :new-status "doing" :requires []
+                                                      :_caller_id "coordinator:holder"
+                                                      :owner "coordinator:holder"}))))
+          (is (= "doing" (status-of store "x"))))))))
+
+(deftest deleting-fails-closed-when-the-dependents-scan-fails-or-truncates
+  (let [dep (card "dep" "done")]
+    (testing "a scan that errors refuses the delete"
+      (with-store true [dep]
+        (fn [store]
+          (with-redefs [rc/*board* (constantly nil)]
+            (let [res (mk/handle-mem-kanban-delete {:task_id "dep"})]
+              (is (:isError res))
+              (is (re-find #"scan-failed" (str (:text res))))
+              (is (some? (stored store "dep"))))))))
+    (testing "a truncated scan refuses the delete"
+      (with-store true [dep]
+        (fn [store]
+          (with-redefs [rc/*board* (constantly (vec (repeat rc/board-limit {:id "x" :tags [] :content {}})))]
+            (let [res (mk/handle-mem-kanban-delete {:task_id "dep"})]
+              (is (:isError res))
+              (is (re-find #"truncated" (str (:text res))))
+              (is (some? (stored store "dep"))))))))
+    (testing "a missing card answers not-found without scanning the board"
+      (with-store true [dep]
+        (fn [_]
+          (let [scanned (atom false)]
+            (with-redefs [rc/*board* (fn [] (reset! scanned true) [])]
+              (let [res (mk/handle-mem-kanban-delete {:task_id "nope"})]
+                (is (:isError res))
+                (is (re-find #"not found" (str (:text res))))
+                (is (false? @scanned) "existence is checked before the scan (F5)")))))))))
+
+(deftest a-triple-refusal-keeps-its-structured-reasons-through-the-result
+  (let [res (#'events/result-from-fx {:kanban/triple-refused
+                                      {:refused true :rule :declaration :task-id "x" :path :declare
+                                       :problems [{:reason :missing :card "gone"}] :message "m"}} "x")]
+    (is (= :kanban/triple-refused (:error res)))
+    (is (= :declaration (:rule res)))
+    (is (= [{:reason :missing :card "gone"}] (:problems res)) "N2: problems survive result-from-fx"))
+  (let [res (#'events/result-from-fx {:kanban/triple-refused
+                                      {:refused true :rule :establishes-evidence :task-id "x" :path :move
+                                       :missing ["a"] :basis "s1" :self-attested ["evidence:a@s1"]
+                                       :message "m"}} "x")]
+    (is (= ["evidence:a@s1"] (:self-attested res)) "N2: self-attested survives result-from-fx"))
+  (is (m/validate ks/TripleRefused
+                  {:kanban/triple-refused {:refused true :rule :declaration :task-id "x"
+                                           :path :declare :problems [] :message "m"}})
+      "N1: TripleRefused accepts :rule :declaration"))
+
+
 
 (deftest an-edit-that-would-lock-is-refused
   (let [a (card "a" "todo" :requires ["b"])
@@ -204,30 +344,59 @@
     (is (= :all (:evidence (triple/card-evidence (card "x" "review" :establishes est :claim held)
                                                  "s1" (ports {} #{["a" "s1"]}))))
         "an evidence memory (the run spine) counts"))
-  (testing "a claimant closing with its own verdict tag in one call is refused, naming why"
+  (testing "the writer is the caller the transport stamped, never agent_id (F1)"
     (binding [triple/*enabled?* true]
-      (let [e   (card "x" "review" :establishes [{:check "review" :kind :verdict}] :sha "s1" :claim held)
-            ev  [:kanban/update {:task-id "x" :new-status "done" :add-tags ["verdict:pass@s1"]
-                                 :owner "coordinator:holder"}]
-            fx  (update/update-fx {:kanban/entry e :kanban/project-id "p" :kanban/claim-ctx {}
-                                   :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)]
-        (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))
-        (is (= ["verdict:pass@s1"] (get-in fx [:kanban/triple-refused :self-attested]))))
-      (let [e   (card "x" "review" :establishes [{:check "review" :kind :verdict}] :sha "s1" :claim held)
-            ev  [:kanban/update {:task-id "x" :new-status "done" :add-tags ["verdict:pass@s1"]
-                                 :owner "reviewer:9"}]
-            fx  (update/update-fx {:kanban/entry e :kanban/project-id "p" :kanban/claim-ctx {}
-                                   :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)]
-        (is (nil? (:kanban/triple-refused fx)) "a reviewer's verdict closes the card")
-        (is (= {"verdict:pass@s1" "reviewer:9"}
-               (get-in fx [:kanban/facade-update :payload :content :evidence-by]))
-            "the writer is recorded in the same commit"))))
+      (let [e    (card "x" "review" :establishes [{:check "review" :kind :verdict}] :sha "s1" :claim held)
+            run  (fn [ev]
+                   (update/update-fx {:kanban/entry e :kanban/project-id "p" :kanban/claim-ctx {}
+                                      :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev))]
+        (testing "a spoofed agent_id cannot attest: the stamped caller is the holder"
+          (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
+                                         :add-tags ["verdict:pass@s1"]
+                                         :_caller_id "coordinator:holder"
+                                         :agent-id "reviewer:9" :owner "coordinator:holder"}])]
+            (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))
+            (is (= ["verdict:pass@s1"] (get-in fx [:kanban/triple-refused :self-attested])))))
+        (testing "a bare-role coordinator agent-id still matches its session holder"
+          (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
+                                         :add-tags ["verdict:pass@s1"]
+                                         :_caller_id "coordinator:holder"
+                                         :agent-id "coordinator"}])]
+            (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))))
+        (testing "a write with no caller on record attests nothing"
+          (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
+                                         :add-tags ["verdict:pass@s1"]
+                                         :agent-id "reviewer:9"}])]
+            (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))
+            (is (= ["verdict:pass@s1"] (get-in fx [:kanban/triple-refused :self-attested])))))
+        (testing "a caller who is someone else closes the card and is recorded"
+          (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
+                                         :add-tags ["verdict:pass@s1"]
+                                         :_caller_id "reviewer:9"}])]
+            (is (nil? (:kanban/triple-refused fx)))
+            (is (= {"verdict:pass@s1" "reviewer:9"}
+                   (get-in fx [:kanban/facade-update :payload :content :evidence-by]))))))))
+  (testing "a ling the holder spawned is the claimant's lineage and attests nothing (F1)"
+    (binding [triple/*enabled?* true]
+      (with-redefs [attest/slave-row (fn [id]
+                                       (when (= "ling-worker" id)
+                                         {:slave/id "ling-worker" :slave/kanban-task-id "x"
+                                          :slave/parent "coordinator:holder"
+                                          :slave/spawned-by "coordinator:holder"}))]
+        (let [e  (card "x" "review" :establishes [{:check "review" :kind :verdict}] :sha "s1" :claim held)
+              ev [:kanban/update {:task-id "x" :new-status "done" :add-tags ["verdict:pass@s1"]
+                                  :_caller_id "ling-worker" :agent-id "ling-worker"}]
+              fx (update/update-fx {:kanban/entry e :kanban/project-id "p" :kanban/claim-ctx {}
+                                    :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)]
+          (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))
+          (is (= ["verdict:pass@s1"] (get-in fx [:kanban/triple-refused :self-attested])))))))
   (testing "off, no writer is recorded"
     (binding [triple/*enabled?* false]
       (let [e  (card "x" "review")
-            ev [:kanban/edit {:task-id "x" :add-tags ["verdict:pass@s1"] :agent-id "reviewer:9"}]]
-        (is (nil? (get-in (events/edit-fx {:kanban/entry e :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)
-                          [:kanban/facade-update :payload :content :evidence-by])))))))
+            ev [:kanban/edit {:task-id "x" :add-tags ["verdict:pass@s1"] :_caller_id "reviewer:9"}]
+            fx (events/edit-fx {:kanban/entry e
+                                :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)]
+        (is (nil? (get-in fx [:kanban/facade-update :payload :content :evidence-by])))))))
 
 ;; -----------------------------------------------------------------------------
 ;; The done path hive-knowledge takes, and the update sha (M3b)

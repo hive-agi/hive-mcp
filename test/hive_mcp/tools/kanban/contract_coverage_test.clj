@@ -57,8 +57,8 @@
     ;; apply-triple-edit, with-triple-edit, dependents, register!;
     ;; requires-check open-dependents, reopened?, after-commit!; events
     ;; after-commit, triple-off-error
-    (is (= 191 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 191 (count (:covered report))))))
+    (is (= 198 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 198 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

@@ -192,7 +192,7 @@
   ;; `kanban update new_status=done add_tags=[verdict:pass@<sha>]` in ONE call:
   ;; the guard judges the card as the update leaves it, not as it was.
   (let [entry (card "review" :establishes [{:check "review" :kind :verdict}] :sha "s1")
-        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :agent-id "reviewer:9"
+        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :_caller_id "reviewer:9"
                                             :add-tags add :remove-tags rm}])
         run   (fn [e]
                 (update/update-fx {:kanban/entry entry :kanban/project-id "hive-mcp"
@@ -232,7 +232,7 @@
                    (fn []
                      (ms/install! (ms/->stub [review]))
                      (binding [triple/*enabled?* on?]
-                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :agent-id "reviewer:9"
+                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :_caller_id "reviewer:9"
                                                  :directory "/tmp/kanban-triple-test"})))))]
     (let [ok (close true "verdict:pass@s1")]
       (is (nil? (:error ok)))

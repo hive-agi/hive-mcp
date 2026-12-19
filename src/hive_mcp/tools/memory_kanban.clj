@@ -406,6 +406,8 @@
                  ;; and refuses a bad shape or a reserved tag
                  :add-tags add_tags :remove-tags remove_tags
                  :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
+                 :_caller_id (or (:_caller_id params) (swallow/attempt (ctx/current-caller-id)))
+                 :steal-claim? (contains? #{true "true"} (:steal_claim params))
                  :directory directory}
         result (if new-status
                  (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status
@@ -491,17 +493,27 @@
 
 (defn- delete*
   "Delete a kanban card. With the card-triple guards on, a card that open
-   cards require is refused, naming them: deleting it would lock them."
+   cards require is refused, naming them: deleting it would lock them. The
+   dependents scan runs only once the card is known to exist, and fails
+   CLOSED: a scan that errored or truncated refuses the delete (F5)."
   [{:keys [task_id id]}]
-  (let [task-id (or task_id id)
-        needed  (when (triple/enabled?)
-                  (seq ((requiring-resolve 'hive-mcp.tools.kanban.requires-check/open-dependents) task-id)))]
+  (let [task-id (or task_id id)]
     (if-let [entry (kanban-facade/get-entry-by-id task-id)]
       (cond
         (not (kp/kanban-task-type? (:content entry))) (mcp-error (str "Entry is not a kanban task: " task-id))
-        needed (mcp-error (str "Card " task-id " is required by open cards " (vec needed)
-                               ": edit their requires (kanban update requires=[...]) before deleting it"))
-        :else  (delete! entry task-id))
+        :else
+        (let [scan (when (triple/enabled?)
+                     ((requiring-resolve 'hive-mcp.tools.kanban.requires-check/open-dependents) task-id))]
+          (cond
+            (#{:scan-failed :truncated} (:error scan))
+            (mcp-error (str "Card " task-id " could not be checked for dependent cards ("
+                            (name (:error scan)) "): nothing was deleted, retry"))
+
+            (seq (:ids scan))
+            (mcp-error (str "Card " task-id " is required by open cards " (vec (:ids scan))
+                            ": edit their requires (kanban update requires=[...]) before deleting it"))
+
+            :else (delete! entry task-id))))
       (mcp-error (str "Task not found: " task-id)))))
 
 ;; ============================================================

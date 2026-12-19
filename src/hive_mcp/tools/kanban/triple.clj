@@ -172,9 +172,19 @@
 (defn evidence-tag? [t] (boolean (seq (tag-facts [t]))))
 
 (defn writer-of
-  "Who writes a kanban event's tags: its :agent-id, else its :owner."
+  "Who writes a kanban event's tags: the transport-stamped caller
+   (`:_caller_id`, else the request context's caller), resolved through the
+   SAME identity the claim holder is written with (`session-agent-id`, then
+   `claim/owner-key`). Never a caller-supplied `agent_id`. nil when no caller
+   is known, so an unattributable write records no writer."
   [payload]
-  (some #(let [v (get payload %)] (when-not (str/blank? (str v)) (str v))) [:agent-id :owner]))
+  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))
+        cur     (requiring-resolve 'hive-mcp.context.request/current-caller-id)
+        ses     (requiring-resolve 'hive-mcp.context.request/session-agent-id)
+        keyf    (requiring-resolve 'hive-mcp.tools.kanban.claim/owner-key)
+        caller  (or (present (:_caller_id payload)) (present (cur)))]
+    (when caller
+      (present (keyf (ses nil caller))))))
 
 (defn entry-facts
   "Evidence facts from memory entries tagged `check:C` `sha:S` and optional
@@ -238,10 +248,12 @@
 
 (defn- facts-for
   "Facts about `checks` on `sha`: the card's attested tag facts (a writer
-   other than the claimant is on record, `attest/attested`) plus the memory
-   entries the port answers. Answers {:facts :self-attested}."
+   other than the claimant or its lineage is on record, `attest/attested`)
+   plus the memory entries the port answers. Answers {:facts :self-attested}."
   [entry checks sha {:keys [evidence-entries]}]
-  (let [{:keys [facts self-attested]} (attest/attested (tag-facts (:tags entry)) (kt/entry-content entry))]
+  (let [{:keys [facts self-attested]} (attest/attested (tag-facts (:tags entry))
+                                                       (kt/entry-content entry)
+                                                       (:id entry))]
     {:facts         (into facts (when sha (mapcat #(entry-facts (evidence-entries % sha)) (distinct checks))))
      :self-attested self-attested}))
 
@@ -373,16 +385,23 @@
                (contains? #{"doing" "done"} (pred/normalize-status new-status)))))
 
 (defn- as-written
-  "`entry` as `event` leaves its tags: a `:kanban/update` carrying ±tags is
-   judged on the tags it writes, and evidence tags it adds are on record as
-   written by its writer (`attest/record-writer`). Any other event: `entry`
-   unchanged."
+  "`entry` as `event` leaves its tags and triple: a `:kanban/update` carrying
+   ±tags is judged on the tags it writes, evidence tags it adds are on record
+   as written by its writer (`attest/record-writer`), and a triple edit it
+   carries (`decl/apply-triple-edit`) is applied, so a status move combined
+   with a triple edit is judged on the card as that write leaves it. Any other
+   event: `entry` unchanged."
   [entry [id payload]]
-  (if (and (= :kanban/update id) (kt/tag-deltas? payload))
-    (-> entry
-        (assoc :tags (kt/apply-tag-deltas (:tags entry) (select-keys payload [:add-tags :remove-tags])))
-        (update :content #(attest/record-writer (kt/entry-content {:content %}) (:add-tags payload)
-                                                (:remove-tags payload) (writer-of payload) evidence-tag?)))
+  (if (= :kanban/update id)
+    (let [decl (requiring-resolve 'hive-mcp.tools.kanban.triple-decl/apply-triple-edit)
+          edit (when-let [e ((requiring-resolve 'hive-mcp.tools.kanban.triple-decl/triple-edit) payload)] e)]
+      (cond-> entry
+        (kt/tag-deltas? payload)
+        (-> (assoc :tags (kt/apply-tag-deltas (:tags entry) (select-keys payload [:add-tags :remove-tags])))
+            (update :content #(attest/record-writer (kt/entry-content {:content %}) (:add-tags payload)
+                                                    (:remove-tags payload) (writer-of payload) evidence-tag?)))
+        edit
+        (update :content #(decl (kt/entry-content {:content %}) edit))))
     entry))
 
 (defn ctx-for
