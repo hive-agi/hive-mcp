@@ -630,7 +630,9 @@
    claim owner is the spawn's `parent` lineage: the explicit parent when
    given, else the caller (`effective-parent`), so the coordinator that spawns
    holds the card and its ling works under that claim. `steal_claim` true
-   takes the card over. No card, no owner, or a claim that cannot be checked
+   takes the card over. A claim the card-triple guard refuses (requires not
+   met, ruling 20261219140226-1a2c6438 item 7a) refuses the spawn with the
+   guard's reason. No card, no owner, or a claim that cannot be checked
    (store down, unknown card) never blocks a spawn."
   [{:keys [kanban_task_id steal_claim] :as params}]
   (when-not (str/blank? (str kanban_task_id))
@@ -641,7 +643,7 @@
                      (catch Throwable e
                        (log/debug "kanban claim on spawn failed (non-fatal):" (ex-message e))
                        nil))]
-        (when (= :kanban/claim-refused (:error res))
+        (when (#{:kanban/claim-refused :kanban/triple-refused} (:error res))
           (:message res))))))
 
 (m/=> kanban-claim-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
