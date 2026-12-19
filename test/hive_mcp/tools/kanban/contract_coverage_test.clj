@@ -51,8 +51,16 @@
     ;; evidence-state, default-ports, card-evidence, requires-state, read-ctx,
     ;; holder-verdict?, required-rules, refusal, close-content, relevant?,
     ;; ctx-for, register!) + events requires-check-fx, dispatch-requires-check!
-    (is (= 174 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 174 (count (:covered report))))))
+    ;; 188 = 174 + L1216-PHASE-AGENTS: 9 in phase-agents (normalize, valid?,
+    ;; explain, shape, profile-ref?, ref-of, declared, agent-for, phases),
+    ;; card-brief phase-agents-lines, predicates coerce-flag, events
+    ;; invalid-phase-agents-error, invalid-reset-context-error and
+    ;; reset-context-clear?. The snake/kebab param readers
+    ;; (phase-agents-param, reset-context-param) live on
+    ;; hive-mcp.tools.memory-kanban, which this gate does not walk (it covers
+    ;; src/hive_mcp/tools/kanban only); they carry m/=> contracts too.
+    (is (= 188 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 188 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

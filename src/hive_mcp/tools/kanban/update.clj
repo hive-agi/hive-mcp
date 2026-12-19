@@ -20,14 +20,15 @@
             [hive-mcp.tools.kanban.predicates :as pred]
             [hive-mcp.tools.kanban.transitions :as kt]
             [hive-mcp.tools.kanban.schema :as ks]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.phase-agents :as pa]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (defn update-fx
   "Pure handler: the effect map of a move to `new-status` plus an edit of
-   title/description/priority, with ONE `:kanban/facade-update` carrying the
-   moved status and tags and the edited content.
+   title/description/priority/phase-agents, with ONE `:kanban/facade-update`
+   carrying the moved status and tags and the edited content.
 
    The edit is applied to the moved entry. A move into `done` hands the
    completion hooks the entry as finally written. The edit's audit record
@@ -35,13 +36,17 @@
    `:kanban/temporal-record`. A move into doing whose claim is refused, or
    a move the card-triple guard refuses (`events/move-fx`), answers that
    refusal alone: neither half is written. `:sha` names the commit a move
-   into done is judged on. Returns nil for a missing or non-kanban entry."
+   into done is judged on. `:reset-context` is the optional flag the MOVE
+   records on the card (`kt/transition`); `:clear-reset-context?` (set by a
+   USER move that carries no flag, see `events/dispatch-move!`) clears an
+   earlier stamp. Returns nil for a missing or non-kanban entry."
   [{:keys [:kanban/entry] :as coeffects}
    [_ {:keys [task-id new-status title description append-description priority agent-id owner steal-claim?
-              add-tags remove-tags sha]}]]
+              add-tags remove-tags sha reset-context clear-reset-context? phase-agents]}]]
   (when-let [move (events/move-fx coeffects [:kanban/move {:task-id task-id :new-status new-status
                                                            :owner owner :steal-claim? steal-claim?
-                                                           :sha sha}])]
+                                                           :sha sha :reset-context reset-context
+                                                           :clear-reset-context? clear-reset-context?}])]
     (if (or (:kanban/claim-refused move) (:kanban/triple-refused move))
       move
       (let [{moved-content :content moved-tags :tags}
@@ -53,7 +58,8 @@
                            :description        description
                            :append-description append-description
                            :priority           priority
-                           :agent-id           agent-id}
+                           :agent-id           agent-id
+                           :phase-agents       phase-agents}
                           {:add-tags add-tags :remove-tags remove-tags})
             tags   (or new-tags moved-tags)
             final  (assoc moved :content new-content :tags tags)]
@@ -83,7 +89,8 @@
 
 (defn- request-error
   "The Result error for an update request that cannot be dispatched, or nil."
-  [{:keys [task-id new-status title description append-description priority add-tags remove-tags]}]
+  [{:keys [task-id new-status title description append-description priority add-tags remove-tags
+           phase-agents reset-context]}]
   (let [given? (fn [v] (or (and (string? v) (not (str/blank? v)))
                            (and (sequential? v) (boolean (seq v)))))]
     (cond
@@ -95,9 +102,16 @@
              {:message (str "Invalid status: " new-status ". Valid: todo, doing, review, done")
               :given   new-status})
 
-      (not (some given? [title description append-description priority add-tags remove-tags]))
+      (= :invalid reset-context)
+      (events/invalid-reset-context-error reset-context)
+
+      (and (some? phase-agents) (not (pa/valid? phase-agents)))
+      (events/invalid-phase-agents-error phase-agents)
+
+      (not (or (some given? [title description append-description priority add-tags remove-tags])
+               (some? phase-agents)))
       (r/err :kanban/nothing-to-edit
-             {:message "Update requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags"
+             {:message "Update requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags, :phase-agents"
               :task-id task-id})
 
       (and (given? priority) (not (#{"high" "medium" "low"} priority)))
@@ -108,7 +122,10 @@
   "Move and edit a kanban task in ONE commit. `event-payload` is the union of
    `events/dispatch-move!`'s and `events/dispatch-edit!`'s: :task-id,
    :new-status, and at least one of :title :description :append-description
-   :priority (plus :directory). Both land or neither does.
+   :priority :phase-agents (plus :directory). Both land or neither does.
+   :reset-context is the optional move flag: `pred/coerce-flag` turns a
+   boolean or its \"true\"/\"false\" spelling into the flag, and the move
+   records it on the card (`kt/transition`).
 
    Returns (r/ok effect-map), or the Result error of an invalid request, a
    missing or non-kanban entry (:kanban/invalid-task), or a store refusal
@@ -117,14 +134,22 @@
   (register!)
   (let [add-tags    (pred/coerce-tags (:add-tags event-payload))
         remove-tags (pred/coerce-tags (:remove-tags event-payload))
+        flag        (pred/coerce-flag (:reset-context event-payload))
         normalized  (-> event-payload
                         (update :new-status pred/normalize-status)
-                        (assoc :add-tags add-tags :remove-tags remove-tags))
+                        (assoc :reset-context flag
+                               ;; an update IS a user move: no flag clears an
+                               ;; earlier stamp (see kt/compute-new-content)
+                               :clear-reset-context? (and (nil? flag)
+                                                          (not (:internal? event-payload)))
+                               :add-tags add-tags :remove-tags remove-tags))
         reserved    (when-not (some #{:invalid} [add-tags remove-tags])
                       (pred/reserved-tags (concat add-tags remove-tags)))]
     (or (when (some #{:invalid} [add-tags remove-tags])
           (events/invalid-tags-error (select-keys event-payload [:add-tags :remove-tags])))
         (when (seq reserved) (events/reserved-tag-error reserved))
+        (when (= :invalid flag)
+          (events/invalid-reset-context-error (:reset-context event-payload)))
         (request-error normalized)
         (events/dispatch-committed! [:kanban/update normalized] (:task-id normalized)))))
 
