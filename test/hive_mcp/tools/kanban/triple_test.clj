@@ -192,7 +192,7 @@
   ;; `kanban update new_status=done add_tags=[verdict:pass@<sha>]` in ONE call:
   ;; the guard judges the card as the update leaves it, not as it was.
   (let [entry (card "review" :establishes [{:check "review" :kind :verdict}] :sha "s1")
-        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :_caller_id "reviewer:9"
+        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :_caller_id "coordinator:9"
                                             :add-tags add :remove-tags rm}])
         run   (fn [e]
                 (update/update-fx {:kanban/entry entry :kanban/project-id "hive-mcp"
@@ -205,6 +205,8 @@
           (is (nil? (:kanban/triple-refused fx)))
           (is (= "done" (get-in fx [:kanban/facade-update :payload :content :status])))
           (is (= "s1" (get-in fx [:kanban/facade-update :payload :content :closed-sha])))
+          (is (= {"verdict:pass@s1" {:writer "coordinator:9" :coordinator? true}}
+                 (get-in fx [:kanban/facade-update :payload :content :evidence-by])))
           (is (some #{"verdict:pass@s1"} (get-in fx [:kanban/facade-update :payload :tags])))))
       (testing "a verdict for another sha, or a bare verdict, is still refused"
         (is (= :establishes-evidence (refused (run (ev ["verdict:pass@s2"] [])))))
@@ -232,7 +234,7 @@
                    (fn []
                      (ms/install! (ms/->stub [review]))
                      (binding [triple/*enabled?* on?]
-                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :_caller_id "reviewer:9"
+                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :_caller_id "coordinator:9"
                                                  :directory "/tmp/kanban-triple-test"})))))]
     (let [ok (close true "verdict:pass@s1")]
       (is (nil? (:error ok)))
@@ -241,6 +243,8 @@
     (let [off (close false "verdict:pass@s2")]
       (is (nil? (:error off)) "off, nothing is guarded")
       (is (nil? (get-in off [:ok :kanban/facade-update :payload :content :closed-sha]))))))
+
+
 
 (deftest off-the-guards-change-nothing
   (binding [triple/*enabled?* false]

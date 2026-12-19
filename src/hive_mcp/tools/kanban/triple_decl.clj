@@ -115,8 +115,8 @@
 (defn with-triple-edit
   "Content an edit or update event `payload` writes, beyond its title,
    description and tags, when the guards are on: its triple edit applied and
-   the writer of its evidence tags on record (`attest/record-writer`). Off,
-   `content` unchanged."
+   the writer-record of its evidence tags recorded (`attest/record-writer`).
+   Off, `content` unchanged."
   [content payload]
   (if (triple/enabled?)
     (-> (if-let [e (triple-edit payload)] (apply-triple-edit content e) content)
@@ -183,16 +183,15 @@
   (let [holder (some-> (claim/claim-of content) :owner)]
     (boolean
      (when holder
-       (let [caller (some-> (or (:_caller_id payload)
-                                (swallow/attempt ((requiring-resolve 'hive-mcp.context.request/current-caller-id))))
-                            ((requiring-resolve 'hive-mcp.context.request/session-agent-id) nil))
-             w      ((requiring-resolve 'hive-mcp.tools.kanban.claim/owner-key) caller)]
-         (and w (attest/lineage? w holder (kt/content-val content :task-id nil))))))))
+       (let [w (attest/caller-of payload)]
+         (and w (attest/live-lineage? w holder (kt/content-val content :task-id nil))))))))
 
 (defn weaken-refusal
   "nil, or the refusal of an edit that removes or weakens `establishes` on a
    card in doing or review written by its own claimant, unless steal_claim
-   (F2). A non-claimant, or a card in todo or done, is allowed."
+   (F2). A non-claimant, or a card in todo or done, is allowed. steal_claim
+   lets the claimant itself bypass the refusal; it is allowed and audited
+   (the edit writes its temporal record as any edit does)."
   [entry payload content-new]
   (when (triple/enabled?)
     (let [content (or (kt/entry-content entry) {})

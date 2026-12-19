@@ -57,8 +57,14 @@
     ;; apply-triple-edit, with-triple-edit, dependents, register!;
     ;; requires-check open-dependents, reopened?, after-commit!; events
     ;; after-commit, triple-off-error
-    (is (= 198 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 198 (count (:covered report))))))
+    ;; 198 = 191 + CBC-CARD-TRIPLE-ON fix round: triple-attest slave-row,
+    ;; lineage?; triple-decl triple-audit, merge-triple-audit,
+    ;; weakens-establishes?, weaken-refusal; requires-check board-scan,
+    ;; board-limit
+    ;; 201 = 198 + CBC-CARD-TRIPLE-ATTEST-2: triple-attest caller-of,
+    ;; writer-record, live-lineage?
+    (is (= 201 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 201 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

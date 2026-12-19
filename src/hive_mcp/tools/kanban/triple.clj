@@ -172,19 +172,12 @@
 (defn evidence-tag? [t] (boolean (seq (tag-facts [t]))))
 
 (defn writer-of
-  "Who writes a kanban event's tags: the transport-stamped caller
-   (`:_caller_id`, else the request context's caller), resolved through the
-   SAME identity the claim holder is written with (`session-agent-id`, then
-   `claim/owner-key`). Never a caller-supplied `agent_id`. nil when no caller
-   is known, so an unattributable write records no writer."
+  "Who writes a kanban event's tags: `attest/caller-of` of the payload, the
+   SAME identity the claim holder is written with. Never a caller-supplied
+   `agent_id`. nil when no caller is known, so an unattributable write records
+   no writer."
   [payload]
-  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))
-        cur     (requiring-resolve 'hive-mcp.context.request/current-caller-id)
-        ses     (requiring-resolve 'hive-mcp.context.request/session-agent-id)
-        keyf    (requiring-resolve 'hive-mcp.tools.kanban.claim/owner-key)
-        caller  (or (present (:_caller_id payload)) (present (cur)))]
-    (when caller
-      (present (keyf (ses nil caller))))))
+  (attest/caller-of payload))
 
 (defn entry-facts
   "Evidence facts from memory entries tagged `check:C` `sha:S` and optional
