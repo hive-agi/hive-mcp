@@ -1,0 +1,4 @@
+{:lint-as #:typed.clojure{defalias clojure.core/def},
+ :config-in-ns
+ {hive.recover.domain.generated.recover-v1
+  {:linters {:missing-docstring {:level :off}}}}}

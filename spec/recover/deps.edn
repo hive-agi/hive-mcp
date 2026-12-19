@@ -1,0 +1,34 @@
+;; Build-time only: the OOM-RECOVER spec module. What ships is the generated
+;; data under lib/clojure/src-generated, which requires nothing.
+;;
+;; hive-domain: the behaviour options are in hive-domain PR 49, not released.
+;; Until hive-domain 0.3.0 is released the generator runs against the pinned
+;; reference worktree (9a54dfc), passed on the command line by scripts/gen.sh
+;; through -Sdeps, so no local path is committed here. After the release the
+;; :hive-domain alias below is the coordinate and scripts/gen.sh drops -Sdeps.
+{:mvn/repos
+ {"hive-gitea"
+  {:url "https://gitea.hive-mcp.com/api/packages/hive-agi/maven"}}
+
+ :paths []
+
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}}
+
+ :aliases
+ {;; The released generator (resolvable once hive-domain 0.3.0 exists).
+  :hive-domain
+  {:extra-deps {io.github.hive-agi/hive-domain {:mvn/version "0.3.0"}}}
+
+  :generate
+  {:main-opts ["-m" "hive-domain.proto" "domain-gen.edn"]}
+
+  ;; Repository tasks: gen, verify, check (drift), tla, recife, prove.
+  :domain
+  {:extra-deps {org.clojure/test.check {:mvn/version "1.1.3"}}
+   :main-opts ["-m" "hive-domain.workspace"]}
+
+  ;; Interactive REPL on the generated spec (dev/ probes).
+  :dev
+  {:extra-paths ["dev" "lib/clojure/src-generated"]
+   :extra-deps {org.clojure/test.check {:mvn/version "1.1.3"}
+                nrepl/nrepl {:mvn/version "1.3.1"}}}}}
