@@ -29,34 +29,47 @@
          :by-relation  {}
          :by-scope     {}}))
 
-(defn- compute-from-db!
-  "Full scan of the KG to compute edge aggregates. Expensive on large graphs;
-   only used for cold start and explicit refresh.
+(defn- aggregate-rows
+  "Edge aggregates folded over [eid edge] rows in one pass."
+  [rows]
+  (reduce (fn [acc [_ {:kg-edge/keys [relation scope]}]]
+            (cond-> (update acc :total-edges inc)
+              (some? relation) (update-in [:by-relation relation] (fnil inc 0))
+              (some? scope)    (update-in [:by-scope scope] (fnil inc 0))))
+          {:initialized? true :total-edges 0 :by-relation {} :by-scope {}}
+          rows))
 
-   When the active backend exposes `*read-timeout-ms*` (the Datahike sibling
-   store), `binding` it up to 5 minutes scoped to this call only — so entity
-   lookups and other fast paths keep their tight bound. Total-edges count walks
-   the :aevt index directly via `eids-by-attr`."
+(defn- compute-from-db!
+  "Full scan of the KG to compute edge aggregates. Only used for cold start
+   and explicit refresh.
+
+   On an engine with an AEVT walk it folds one streamed merge-join of
+   :kg-edge/id, :kg-edge/relation and :kg-edge/scope (three index walks,
+   O(edges), nothing realized at once). Elsewhere it runs the Datalog count
+   aggregations, with the Datahike sibling store's `*read-timeout-ms*` bound
+   to 5 minutes for this call only."
   []
-  (let [run #(let [total (or (some-> (conn/eids-by-attr :kg-edge/id) count) 0)
-                   by-relation-q '[:find ?rel (count ?e)
-                                   :where
-                                   [?e :kg-edge/id]
-                                   [?e :kg-edge/relation ?rel]]
-                   by-scope-q '[:find ?scope (count ?e)
-                                :where
-                                [?e :kg-edge/id]
-                                [?e :kg-edge/scope ?scope]]]
-               {:initialized? true
-                :total-edges  total
-                :by-relation  (into {} (conn/query by-relation-q))
-                :by-scope     (into {} (conn/query by-scope-q))})
-        timeout-var (try (requiring-resolve
-                          'hive-datahike.kg.store/*read-timeout-ms*)
-                         (catch Throwable _ nil))]
-    (if timeout-var
-      (with-bindings* {timeout-var 300000} run)
-      (run))))
+  (if-let [rows (conn/entity-rows :kg-edge/id [:kg-edge/relation :kg-edge/scope])]
+    (aggregate-rows rows)
+    (let [run #(let [total (or (some-> (conn/eids-by-attr :kg-edge/id) count) 0)
+                     by-relation-q '[:find ?rel (count ?e)
+                                     :where
+                                     [?e :kg-edge/id]
+                                     [?e :kg-edge/relation ?rel]]
+                     by-scope-q '[:find ?scope (count ?e)
+                                  :where
+                                  [?e :kg-edge/id]
+                                  [?e :kg-edge/scope ?scope]]]
+                 {:initialized? true
+                  :total-edges  total
+                  :by-relation  (into {} (conn/query by-relation-q))
+                  :by-scope     (into {} (conn/query by-scope-q))})
+          timeout-var (try (requiring-resolve
+                            'hive-datahike.kg.store/*read-timeout-ms*)
+                           (catch Throwable _ nil))]
+      (if timeout-var
+        (with-bindings* {timeout-var 300000} run)
+        (run)))))
 
 (defn refresh!
   "Rebuild the edge-stats cache from a full DB scan.

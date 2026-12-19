@@ -44,6 +44,7 @@
             [hive-mcp.tools.catchup.caps :as catchup-caps]
             [hive-mcp.tools.catchup.budget :as budget]
             [hive-mcp.tools.catchup.private-view :as pv]
+            [hive-mcp.tools.catchup.seed-fallback :as seed-fallback]
             [malli.core :as m]
             [hive-mcp.tools.core :as core]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -582,15 +583,18 @@
 
     (fit-inline-budget
      args (or project-id "global") share?
-     (build-response {:bundle bundle
-                      :git-info git-info
-                      :addon-status addon-status
-                      :contributed contributed
-                      :metadata metadata
-                      :context-refs context-refs
-                      :project-id project-id
-                      :project-name project-name
-                      :scopes scopes}))))
+     (let [[decision guidance] (seed-fallback/fallback-for bundle buckets)]
+       (seed-fallback/with-fallback
+        (build-response {:bundle bundle
+                         :git-info git-info
+                         :addon-status addon-status
+                         :contributed contributed
+                         :metadata metadata
+                         :context-refs context-refs
+                         :project-id project-id
+                         :project-name project-name
+                         :scopes scopes})
+        decision guidance)))))
 
 ;; =============================================================================
 ;; Main Catchup Handler
@@ -613,7 +617,7 @@
               {:directory directory :source dir-source})
     ;; Guard: early return if no store registered
     (if-not (mem-proto/store-set?)
-      (fmt/store-not-configured-error)
+      (seed-fallback/not-configured (fmt/store-not-configured-error))
       (try
         (run-catchup-pipeline args)
         (catch Exception e

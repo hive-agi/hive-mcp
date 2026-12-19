@@ -36,7 +36,8 @@
   (:require [malli.core :as m]
             [hive-mcp.knowledge-graph.protocol :as proto]
             [hive-dsl.result :as r]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [hive-mcp.config.path :as config-path]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -114,14 +115,19 @@
   "hive-mcp-kg-versioned")
 
 (defn- versioned-store-opts
-  "Pure: the hive-datahike create-store opts for a versioned store.
+  "The hive-datahike create-store opts for a versioned store.
    Names the store (:store-name, default `versioned-store-name`) so its
-   konserve :id is distinct and stable; an explicit :id in opts wins."
+   konserve :id is distinct and stable; an explicit :id in opts wins.
+   A file-backed path in the operator's data root is refused in a test run
+   (hive-mcp.config.path/refuse-operator-store!)."
   [opts]
-  (cond-> {:db-path    (or (:db-path opts) "data/kg/datahike-versioned")
-           :backend    (or (:backend opts) :file)
-           :store-name (or (:store-name opts) versioned-store-name)}
-    (:id opts) (assoc :id (:id opts))))
+  (let [store-opts (cond-> {:db-path    (or (:db-path opts) "data/kg/datahike-versioned")
+                            :backend    (or (:backend opts) :file)
+                            :store-name (or (:store-name opts) versioned-store-name)}
+                     (:id opts) (assoc :id (:id opts)))]
+    (when-not (#{:mem :memory} (:backend store-opts))
+      (config-path/refuse-operator-store! :datahike (:db-path store-opts)))
+    store-opts))
 
 (defn create-versioned-store
   "Create a versioned Knowledge Graph store backed by Datahike.

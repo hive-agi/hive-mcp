@@ -150,12 +150,12 @@ turn the bare core into a working harness, merged over `deps.edn` at boot
 |---|---|---|---|
 | Vessel, where lings run | hive-emacs | an Emacs daemon | shipped |
 | Knowledge graph store | hive-datahike | nothing, embedded | shipped |
-| Code intelligence | lsp-mcp, clj-kondo-mcp, scc-mcp, basic-tools-mcp | clojure-lsp, clj-kondo, scc | fixed, pending release |
-| Vessel, headless | hive-tmux | tmux, Python 3 with libtmux | pending: host-defined IVessel |
-| Harness bridge | hive-claude | Claude Code | pending: host-defined headless protocols |
+| Code intelligence | lsp-mcp, clj-kondo-mcp, scc-mcp, basic-tools-mcp | clojure-lsp, clj-kondo, scc | shipped |
+| Vessel, headless | hive-tmux | tmux, Python 3 with `pip install libtmux` | shipped; dormant without libtmux |
+| Harness bridge | hive-claude | Claude Code | shipped |
 
-Every shipped row was measured to mount or load in a cold boot; the pending rows sit
-commented in the file with their coordinates. A row moves up when its release both
+Every row was measured to mount or load in a cold boot; addons still pending
+(hive-overarch, hive-proximum) sit commented in the file with the reason. A row moves up when its release both
 ships a `META-INF/hive-addons` manifest and constructs an `IAddon` with no hive-mcp
 on the classpath, which is what `dev/foss_compliance.clj` and
 `dev/addon_boot_probe.clj` check. A missing host tool degrades that one addon with a

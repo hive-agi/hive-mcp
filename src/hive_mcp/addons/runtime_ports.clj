@@ -132,6 +132,21 @@
     (fn [cwd]
       (call-fn 'hive-mcp.tools.catchup/spawn-context cwd))}))
 
+(defn embed-interactive
+  "Embed `texts` for `memory-type` in the CALLER's admission lane: an
+   interactive caller (a search query embedded once and reused across scopes)
+   must not queue behind bulk chunks, which is what the :embedding/embed-batch
+   port does on purpose (hive-mcp.embeddings.bulk, :batch lane). One provider
+   call, no chunking, no lane rebinding. Answers one vector per text in order,
+   or nil when no provider is configured for the type. CALL-FN resolves and
+   calls a host symbol; arity 2 uses the lazy `call`."
+  ([memory-type texts] (embed-interactive call memory-type texts))
+  ([call-fn memory-type texts]
+   (when-let [provider (:provider
+                        (call-fn 'hive-mcp.embeddings.service/resolve-provider-for-type
+                                 memory-type))]
+     (vec (call-fn 'hive-mcp.embeddings.protocol/embed-batch provider (vec texts))))))
+
 (defn runtime-ports
   "Return a fresh map of host-neutral function ports for addon injection."
   []
@@ -158,6 +173,12 @@
                                 memory-type))]
        ;; Bulk work: :batch lane, chunked, so it cannot starve interactive embeds.
        (call 'hive-mcp.embeddings.bulk/embed-batch! provider texts)))
+
+   :embedding/embed-interactive
+   ;; Interactive work (a query vector): the caller's lane, one provider call.
+   ;; Never the :batch lane, so a search does not wait behind bulk chunks.
+   (fn [memory-type texts]
+     (embed-interactive memory-type texts))
 
    :embedding/provider
    (fn []
@@ -241,6 +262,11 @@
        [:=> [:cat schema/Invokable] Ports]])
 
 (m/=> runtime-ports [:=> [:cat] Ports])
+
+(m/=> embed-interactive
+      [:function
+       [:=> [:cat :any [:sequential :string]] [:maybe [:vector :any]]]
+       [:=> [:cat schema/Invokable :any [:sequential :string]] [:maybe [:vector :any]]]])
 
 (m/=> terminal-ports
       [:function

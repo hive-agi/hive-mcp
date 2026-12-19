@@ -149,6 +149,8 @@
 
 (m/=> dispatched-task? [:=> [:cat [:maybe TaskId]] :boolean])
 
+(m/=> dispatched-at [:=> [:cat [:maybe TaskId]] [:maybe :int]])
+
 (m/=> record-dispatched-task! [:=> [:cat TaskId] BoundedPut])
 
 (m/=> record-task-result! [:=> [:cat TaskId [:maybe :map]] [:maybe BoundedPut]])
@@ -200,6 +202,14 @@
   "True when TASK-ID was recorded by `record-dispatched-task!` and not evicted."
   [task-id]
   (some? (bget dispatched-tasks (str task-id))))
+
+(defn dispatched-at
+  "Epoch ms at which TASK-ID was recorded by `record-dispatched-task!`, or nil
+   when it was never recorded (or was evicted). A result read for the task
+   from anywhere but the journal must be at least this new: anything older
+   belongs to an earlier run of the same ling."
+  [task-id]
+  (some-> (bget dispatched-tasks (str task-id)) :dispatched-at long))
 
 (defn clear-dispatched-tasks!
   "Clear all entries from the dispatched-task registry."

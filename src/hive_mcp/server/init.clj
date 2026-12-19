@@ -543,7 +543,9 @@
 (defn- build-swarm-bootstrap
   "Construct the configured ISwarmBootstrap.
    Honors explicit opts, falling back to `services.swarm-sync.source` in
-   config.edn (default :emacs for backwards compatibility)."
+   config.edn. The shipped default is `:datahike` when the durable backend is
+   on the classpath, else `:none` — never `:emacs`, which is opt-in through
+   config for a host whose editor really is the swarm's source of truth."
   [opts]
   (bootstrap-factory/make-bootstrap
    opts

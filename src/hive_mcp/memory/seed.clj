@@ -173,6 +173,40 @@
   {:id id :type type :content content :tags tags :project-id project-id
    :duration "permanent" :content-hash (pack/content-hash content)})
 
+(defn- seed-stamp? [tag]
+  (or (str/starts-with? tag hash-tag-prefix) (str/starts-with? tag version-tag-prefix)))
+
+(defn merged-tags
+  "Pure: the tags a re-seed writes over EXISTING-TAGS: the shipped DESIRED-TAGS
+   first, then every tag already on the entry (an operator's included) except
+   the old seed-hash/seed-version stamps, which the new ones replace."
+  [desired-tags existing-tags]
+  (vec (distinct (concat desired-tags (remove seed-stamp? (map str existing-tags))))))
+
+(m/=> merged-tags [:=> [:cat [:sequential :string] [:maybe [:sequential :any]]] [:vector :string]])
+
+;;; ------------------------------------------------------- store failures
+
+(defn store-failure
+  "An ex-info naming the memory store failure behind CAUSE, raised while the
+   seed ran OP on ID. Its data carries :seed/store-failure true, :op, :id and
+   :cause (the store's own message), so the verb answers the store, not a
+   generic failure."
+  [op id ^Throwable cause]
+  (ex-info (str "the memory store failed on " (name op) " " id ": "
+                (or (ex-message cause) (.getName (class cause))))
+           {:seed/store-failure true :op op :id id
+            :cause (or (ex-message cause) (.getName (class cause)))}
+           cause))
+
+(m/=> store-failure [:=> [:cat :keyword :string :any] :any])
+
+(defmacro ^:private on-store
+  "BODY, a store call for OP on ID; a throw becomes `store-failure`."
+  [op id & body]
+  `(try ~@body
+        (catch Exception e# (throw (store-failure ~op ~id e#)))))
+
 (defn- diverged-reason [existing]
   (if (seed-hash-of existing)
     "edited since it was seeded; your text is kept"
@@ -186,16 +220,19 @@
   ([store] (seed! store (pack/load-pack) (default-kg) {}))
   ([store pack kg {:keys [dry-run?]}]
    (let [desired (desired-entries pack)
-         rows    (mapv (fn [d]
-                         (let [existing (ports/get-entry store (:id d))
+         rows    (mapv (fn [{:keys [id] :as d}]
+                         (let [existing (on-store :get-entry id (ports/get-entry store id))
                                action   (classify d existing)]
                            (when-not dry-run?
                              (case action
-                               :create (ports/add-entry! store (->entry d))
-                               :update (ports/update-entry! store (:id d)
-                                                            (select-keys (->entry d) [:content :tags :content-hash :type]))
+                               :create (on-store :add-entry! id (ports/add-entry! store (->entry d)))
+                               :update (on-store :update-entry! id
+                                                 (ports/update-entry! store id
+                                                                      (-> (->entry d)
+                                                                          (update :tags merged-tags (:tags existing))
+                                                                          (select-keys [:content :tags :content-hash :type]))))
                                nil))
-                           {:id (:id d) :action action :existing existing}))
+                           {:id id :action action :existing existing}))
                        desired)
          ids-of  (fn [a] (vec (keep #(when (= a (:action %)) (:id %)) rows)))
          exists? (fn [id] (try (some? (ports/get-entry store id)) (catch Exception _ false)))
@@ -213,3 +250,60 @@
 (m/=> seed! [:function
              [:=> [:cat :any] Report]
              [:=> [:cat :any pack/Pack [:maybe KgPort] [:maybe [:map [:dry-run? {:optional true} [:maybe :boolean]]]]] Report]])
+
+;;; ----------------------------------------------------------- seed state
+
+(def fix-command
+  "The one command that brings memory in line with the shipped pack."
+  "memory seed")
+
+(def SeedState
+  "What `seed-state` answers: how the store stands against the shipped pack.
+     :seeded      every seeded entry holds what the pack ships (entries the
+                  operator edited count as seeded: a re-seed keeps them)
+     :not-seeded  no seeded entry is in the store
+     :diverged    some entries are missing or hold an older pack's text
+     :store-down  the store threw while it was read"
+  [:map
+   [:state [:enum :seeded :not-seeded :diverged :store-down]]
+   [:pack/version :string]
+   [:stored-versions {:optional true} [:vector :string]]
+   [:missing {:optional true} [:vector :string]]
+   [:outdated {:optional true} [:vector :string]]
+   [:edited {:optional true} [:vector :string]]
+   [:error {:optional true} :string]
+   [:fix {:optional true} :string]])
+
+(defn- version-of [entry]
+  (some #(when (str/starts-with? % version-tag-prefix) (subs % (count version-tag-prefix)))
+        (map str (:tags entry))))
+
+(defn seed-state
+  "Read-only: how STORE (an IMemoryStore) stands against PACK. Reads one
+   entry per seeded id and writes nothing. A store that throws answers
+   :store-down with the store's message; it never throws. Every state but
+   :seeded carries :fix, the command that repairs it."
+  [store pack]
+  (try
+    (let [desired  (desired-entries pack)
+          rows     (mapv (fn [d] (let [e (ports/get-entry store (:id d))]
+                                   {:id (:id d) :entry e :action (classify d e)}))
+                         desired)
+          ids      (fn [a] (vec (keep #(when (= a (:action %)) (:id %)) rows)))
+          missing  (ids :create)
+          outdated (ids :update)
+          edited   (ids :diverged)
+          versions (vec (sort (distinct (keep (comp version-of :entry) rows))))
+          state    (cond
+                     (= (count missing) (count rows)) :not-seeded
+                     (or (seq missing) (seq outdated)) :diverged
+                     :else :seeded)]
+      (cond-> {:state state :pack/version (:pack/version pack)
+               :stored-versions versions :missing missing :outdated outdated :edited edited}
+        (not= :seeded state) (assoc :fix fix-command)))
+    (catch Exception e
+      {:state :store-down :pack/version (:pack/version pack)
+       :error (or (ex-message e) (.getName (class e)))
+       :fix (str "start the memory store, then run `" fix-command "`")})))
+
+(m/=> seed-state [:=> [:cat :any pack/Pack] SeedState])
