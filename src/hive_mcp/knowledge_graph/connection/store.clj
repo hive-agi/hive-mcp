@@ -69,10 +69,29 @@
                  "CRITICAL: Failed to initialize Datahike. Refusing to substitute another KG backend because :kg-backend requested :datahike.")
       (throw (datahike-unavailable-ex e)))))
 
+(defn- operator-path-refusal?
+  [e]
+  (= :store/operator-path-refused (:error (ex-data e))))
+
+(defn- create-datalevin-store
+  "The datalevin store, or nil when it cannot be built. A test run's refusal of
+   the operator's store (hive-mcp.config.path/refuse-operator-store!) is thrown,
+   never turned into nil."
+  []
+  (try
+    (factory/backend->store :datalevin)
+    (catch Exception e
+      (when (operator-path-refusal? e) (throw e))
+      nil)))
+
 (defn ensure-store!
   "Ensure a store is configured. Auto-detects backend from config.
    Re-initializes when the current store is stale (see `store-live?`).
    Returns *test-store* directly when bound (test-isolation override).
+
+   :datalevin falls back to an ephemeral DataScript store when Datalevin cannot
+   be opened, EXCEPT when a test run is refused the operator's store: that
+   refusal is thrown and no store is installed.
 
    Fires `:kg.store/ready` on every successful (re)initialization so
    subscribers (e.g. edge-stats warm-up) can react without coupling
@@ -89,8 +108,7 @@
             (log/info "Auto-initializing KG backend" {:backend backend})
             (case backend
               :datalevin
-              (let [store (r/guard Exception nil
-                                   (factory/backend->store :datalevin))]
+              (let [store (create-datalevin-store)]
                 (if store
                   (do (proto/set-store! store)
                       (events/dispatch [:kg.store/ready {:backend :datalevin}]))
