@@ -20,7 +20,8 @@
             [hive-mcp.tools.kanban.predicates :as pred]
             [hive-mcp.tools.kanban.transitions :as kt]
             [hive-mcp.tools.kanban.schema :as ks]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.triple-decl :as decl]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -32,18 +33,21 @@
    The edit is applied to the moved entry. A move into `done` hands the
    completion hooks the entry as finally written. The edit's audit record
    rides `:kanban/edit-temporal-record`, beside the move's
-   `:kanban/temporal-record`. A move into doing whose claim is refused, or
-   a move the card-triple guard refuses (`events/move-fx`), answers that
-   refusal alone: neither half is written. `:sha` names the commit a move
-   into done is judged on. Returns nil for a missing or non-kanban entry."
-  [{:keys [:kanban/entry] :as coeffects}
+   `:kanban/temporal-record`. A move into doing whose claim is refused, a
+   move the card-triple guard refuses (`events/move-fx`), or a triple edit
+   that can never be met (`:kanban/declaration`) answers that refusal alone:
+   neither half is written. `:sha` names the commit a move into done is
+   judged on. Returns nil for a missing or non-kanban entry."
+  [{:keys [:kanban/entry :kanban/declaration] :as coeffects}
    [_ {:keys [task-id new-status title description append-description priority agent-id owner steal-claim?
-              add-tags remove-tags sha]}]]
+              add-tags remove-tags sha] :as payload}]]
   (when-let [move (events/move-fx coeffects [:kanban/move {:task-id task-id :new-status new-status
                                                            :owner owner :steal-claim? steal-claim?
                                                            :sha sha}])]
-    (if (or (:kanban/claim-refused move) (:kanban/triple-refused move))
-      move
+    (cond
+      (or (:kanban/claim-refused move) (:kanban/triple-refused move)) move
+      declaration {:kanban/triple-refused declaration}
+      :else
       (let [{moved-content :content moved-tags :tags}
             (get-in move [:kanban/facade-update :payload])
             moved  (assoc entry :content moved-content :tags moved-tags)
@@ -55,6 +59,7 @@
                            :priority           priority
                            :agent-id           agent-id}
                           {:add-tags add-tags :remove-tags remove-tags})
+            new-content (decl/with-triple-edit new-content payload)
             tags   (or new-tags moved-tags)
             final  (assoc moved :content new-content :tags tags)]
         (-> move
@@ -77,13 +82,14 @@
    [(cofx/inject-cofx :kanban/entry)
     (cofx/inject-cofx :kanban/project-id)
     (cofx/inject-cofx :kanban/claim-ctx)
-    (cofx/inject-cofx :kanban/triple-ctx)]
+    (cofx/inject-cofx :kanban/triple-ctx)
+    (cofx/inject-cofx :kanban/declaration)]
    update-fx)
   true)
 
 (defn- request-error
   "The Result error for an update request that cannot be dispatched, or nil."
-  [{:keys [task-id new-status title description append-description priority add-tags remove-tags]}]
+  [{:keys [task-id new-status title description append-description priority add-tags remove-tags] :as req}]
   (let [given? (fn [v] (or (and (string? v) (not (str/blank? v)))
                            (and (sequential? v) (boolean (seq v)))))]
     (cond
@@ -95,7 +101,11 @@
              {:message (str "Invalid status: " new-status ". Valid: todo, doing, review, done")
               :given   new-status})
 
-      (not (some given? [title description append-description priority add-tags remove-tags]))
+      (events/triple-off-error req)
+      (events/triple-off-error req)
+
+      (not (or (some given? [title description append-description priority add-tags remove-tags])
+               (decl/triple-edit req)))
       (r/err :kanban/nothing-to-edit
              {:message "Update requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags"
               :task-id task-id})
@@ -126,7 +136,8 @@
           (events/invalid-tags-error (select-keys event-payload [:add-tags :remove-tags])))
         (when (seq reserved) (events/reserved-tag-error reserved))
         (request-error normalized)
-        (events/dispatch-committed! [:kanban/update normalized] (:task-id normalized)))))
+        (events/after-commit (events/dispatch-committed! [:kanban/update normalized] (:task-id normalized))
+                             (:task-id normalized) (contains? (decl/triple-edit normalized) :requires)))))
 
 (m/=> update-fx [:=> [:cat ks/Coeffects ks/Event] [:maybe ks/FxMap]])
 (m/=> register! [:=> [:cat] [:= true]])

@@ -41,7 +41,8 @@
             [hive-mcp.tools.kanban.children :as children]
             [hive-mcp.tools.kanban.create-scope :as create-scope]
             [hive-mcp.resilience.swallow :as swallow]
-            [hive-mcp.presence.hooks :as presence-hooks]))
+            [hive-mcp.presence.hooks :as presence-hooks]
+            [hive-mcp.tools.kanban.triple-decl :as decl]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -242,9 +243,10 @@
      :existing-id (find-by-idempotency-key idem-key project-id)}))
 
 (defn create-triple-refusal
-  "The card-triple guard on a create with an initial status: a card created
-   into doing needs its :requires met, one created into done needs evidence
-   for every check it :establishes, exactly as a move there would. nil when
+  "The card-triple guard on a create: a declaration that can never be met
+   (`decl/declaration-refusal`) is refused in any status; a card created into
+   doing needs its :requires met, one created into done needs evidence for
+   every check it :establishes, exactly as a move there would. nil when
    allowed (always when the guards are off). `ports` defaults to the live
    reads."
   ([params cctx] (create-triple-refusal params cctx nil))
@@ -256,7 +258,8 @@
                 :tags  []}
          event [:kanban/move {:new-status status :sha sha}]
          ctx   (if ports (triple/ctx-for entry event ports) (triple/ctx-for entry event))]
-     (triple/refusal {:task-id "(new card)" :path :create :new-status status :ctx ctx}))))
+     (or (decl/declaration-refusal "(new card)" (:content entry) (or ports (triple/default-ports)))
+         (triple/refusal {:task-id "(new card)" :path :create :new-status status :ctx ctx})))))
 
 (defn- persist-card!
   "Boundary stage: write the card through the generic memory-add pipeline
@@ -398,6 +401,7 @@
         tag-deltas? (or (seq add_tags) (seq remove_tags))
         payload {:task-id task-id :title title :description description
                  :append-description append_description :priority priority
+                 :requires (:requires params) :establishes (:establishes params)
                  ;; passed as given: dispatch coerces a tag string to [tag]
                  ;; and refuses a bad shape or a reserved tag
                  :add-tags add_tags :remove-tags remove_tags
@@ -426,12 +430,15 @@
    carries both changes or the call fails with nothing applied.
    `append_description` extends the existing description without replacing it.
    `add_tags`/`remove_tags` ride the same commit as the move and the edit, so
-   closing a card with a verdict tag is one call (RUN-LEDGER-3)."
+   closing a card with a verdict tag is one call (RUN-LEDGER-3).
+   `requires`/`establishes` (an array; empty clears it) edit the card triple
+   in the same commit; they are refused while the guards are off."
   [{:keys [new_status status title description append_description priority add_tags remove_tags] :as params}]
   (let [given? (fn [v] (and (string? v) (not (str/blank? v))))
         move?  (some given? [new_status status])
         edit?  (or (some given? [title description append_description priority])
-                   (seq add_tags) (seq remove_tags))]
+                   (seq add_tags) (seq remove_tags)
+                   (contains? params :requires) (contains? params :establishes))]
     (cond
       edit?  (edit* (cond-> params (not move?) (dissoc :new_status :status)))
       :else  (move* params))))
@@ -482,12 +489,19 @@
     (kanban-facade/delete-entry! task-id)
     (mcp-json {:deleted true :id task-id :previous-status old-status})))
 
-(defn- delete* [{:keys [task_id id]}]
-  (let [task-id (or task_id id)]
+(defn- delete*
+  "Delete a kanban card. With the card-triple guards on, a card that open
+   cards require is refused, naming them: deleting it would lock them."
+  [{:keys [task_id id]}]
+  (let [task-id (or task_id id)
+        needed  (when (triple/enabled?)
+                  (seq ((requiring-resolve 'hive-mcp.tools.kanban.requires-check/open-dependents) task-id)))]
     (if-let [entry (kanban-facade/get-entry-by-id task-id)]
-      (if (kp/kanban-task-type? (:content entry))
-        (delete! entry task-id)
-        (mcp-error (str "Entry is not a kanban task: " task-id)))
+      (cond
+        (not (kp/kanban-task-type? (:content entry))) (mcp-error (str "Entry is not a kanban task: " task-id))
+        needed (mcp-error (str "Card " task-id " is required by open cards " (vec needed)
+                               ": edit their requires (kanban update requires=[...]) before deleting it"))
+        :else  (delete! entry task-id))
       (mcp-error (str "Task not found: " task-id)))))
 
 ;; ============================================================

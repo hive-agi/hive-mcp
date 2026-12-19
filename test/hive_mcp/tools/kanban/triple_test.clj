@@ -18,7 +18,10 @@
 
 (def ^:private tid "20261208000000-aaaaaaaa")
 
-(defn- card [status & {:keys [requires establishes sha closed-sha claim tags]}]
+(defn- card
+  "A card fixture. Its `tags` are on record as written by a reviewer, not
+   the claimant (N2: an unattributed evidence tag is no evidence)."
+  [status & {:keys [requires establishes sha closed-sha claim tags]}]
   {:id      tid
    :tags    (into ["kanban" status "priority-medium" "scope:project:hive-mcp"] tags)
    :content (cond-> {:task-type "kanban" :title "t" :status status :priority "medium"}
@@ -26,7 +29,8 @@
               establishes (assoc :establishes establishes)
               sha         (assoc :sha sha)
               closed-sha  (assoc :closed-sha closed-sha)
-              claim       (assoc :claim claim))})
+              claim       (assoc :claim claim)
+              (seq tags)  (assoc :evidence-by (zipmap tags (repeat "reviewer:9"))))})
 
 (defn- ports
   "Fake reads: `cards` by id, `evidence` a set of [check sha stamp]."
@@ -78,7 +82,7 @@
   ;; Kills alone the mutant whose verdict pattern accepts a bare verdict:pass
   ;; (it would otherwise hide behind established?'s sha comparison).
   (is (= [] (triple/tag-facts ["verdict:pass" "verdict:pass@" "evidence:a" "evidence:a@" "verdict:fail@s1"])))
-  (is (= [{:check "verdict" :sha "s1" :stamp :tested :source :verdict}]
+  (is (= [{:check "verdict" :sha "s1" :stamp :tested :source :verdict :tag "verdict:pass@s1"}]
          (triple/tag-facts ["verdict:pass" "verdict:pass@s1"]))))
 
 (deftest a-fact-without-a-sha-establishes-nothing
@@ -176,16 +180,19 @@
         (let [ev [:kanban/claim {:task-id tid :owner "coordinator:1"}]]
           (is (= :requires-met (refused (events/claim-fx (cofx unmet ev) ev))))))
       (testing "create straight into doing or done"
-        (is (= :requires-met (:rule (mk/create-triple-refusal {:requires ["dep"]} {:status "doing"} no-ports))))
+        (let [open-dep (ports {"dep" (card "review")} #{})]
+          (is (= :requires-met (:rule (mk/create-triple-refusal {:requires ["dep"]} {:status "doing"} open-dep))))
+          (is (nil? (mk/create-triple-refusal {:requires ["dep"]} {:status "todo"} open-dep))))
         (is (= :establishes-evidence
                (:rule (mk/create-triple-refusal {:establishes ["a"] :sha "s1"} {:status "done"} no-ports))))
-        (is (nil? (mk/create-triple-refusal {:requires ["dep"]} {:status "todo"} no-ports)))))))
+        (is (= :declaration (:rule (mk/create-triple-refusal {:requires ["dep"]} {:status "todo"} no-ports)))
+            "a required card that does not exist is refused in any status")))))
 
 (deftest a-one-call-close-reads-the-tags-the-update-writes
   ;; `kanban update new_status=done add_tags=[verdict:pass@<sha>]` in ONE call:
   ;; the guard judges the card as the update leaves it, not as it was.
   (let [entry (card "review" :establishes [{:check "review" :kind :verdict}] :sha "s1")
-        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done"
+        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :agent-id "reviewer:9"
                                             :add-tags add :remove-tags rm}])
         run   (fn [e]
                 (update/update-fx {:kanban/entry entry :kanban/project-id "hive-mcp"
@@ -225,7 +232,7 @@
                    (fn []
                      (ms/install! (ms/->stub [review]))
                      (binding [triple/*enabled?* on?]
-                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag]
+                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :agent-id "reviewer:9"
                                                  :directory "/tmp/kanban-triple-test"})))))]
     (let [ok (close true "verdict:pass@s1")]
       (is (nil? (:error ok)))
