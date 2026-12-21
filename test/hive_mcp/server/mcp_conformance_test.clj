@@ -1,6 +1,6 @@
 (ns hive-mcp.server.mcp-conformance-test
   "Every advertised tool and every tool result, held to the MCP wire schemas of
-   propolis (propolis.mcp.schema, the newest released propolis, 0.1.3).
+   propolis (propolis.mcp.schema, propolis 0.1.5, the version :deps pins).
 
    The tool universe is READ from the registry (`routes/build-server-spec`, the
    one advertised surface boot and every transport install), never listed by
