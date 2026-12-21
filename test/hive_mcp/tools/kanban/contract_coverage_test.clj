@@ -51,11 +51,17 @@
     ;; evidence-state, default-ports, card-evidence, requires-state, read-ctx,
     ;; holder-verdict?, required-rules, refusal, close-content, relevant?,
     ;; ctx-for, register!) + events requires-check-fx, dispatch-requires-check!
-    ;; 183 = 174 + KANBAN-IMAGES: attachments (attachments-of, listing,
+    ;; 191 = 174 + CBC-CARD-TRIPLE-ON: triple evidence-tag?, writer-of;
+    ;; triple-attest evidence-writers, attested, record-writer; triple-decl
+    ;; declaration-problems, declaration-refusal, triple-edit,
+    ;; apply-triple-edit, with-triple-edit, dependents, register!;
+    ;; requires-check open-dependents, reopened?, after-commit!; events
+    ;; after-commit, triple-off-error
+    ;; 207 = 198 + KANBAN-IMAGES: attachments (attachments-of, listing,
     ;; with-attachment, without-attachment, attachments-fx, register!,
     ;; attach!, detach!, live-store-fn)
-    (is (= 183 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 183 (count (:covered report))))))
+    (is (= 207 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 207 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

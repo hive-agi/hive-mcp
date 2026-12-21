@@ -277,9 +277,9 @@
                               "sha" {:type "string"
                                      :description "[create|update] The commit a card's evidence is for. On update new_status=done it names the sha the card is judged on (card-triple guard, when switched on: every check the card establishes needs evidence on that sha, read from evidence:<check>@<sha> or verdict:pass@<sha> tags and from memories tagged check:<c> sha:<s>)."}
                               "requires" {:type "array"
-                                          :description "[create] Card triple: what must be established before the card moves into inprogress or is claimed: card ids (met when that card is done with all its evidence) or {check, sha} objects."}
+                                          :description "[create|update] Card triple: what must be established before the card moves into inprogress or is claimed: card ids (met when that card is done with all its evidence) or {check, sha} objects. On update it replaces the list (an empty array clears it), only while the card-triple guards are on; a missing card, a requires cycle or a check with no sha is refused."}
                               "establishes" {:type "array"
-                                             :description "[create] Card triple: the named checks (a name, or {check, kind, level}) that need evidence on the card's sha before it moves to done."}
+                                             :description "[create|update] Card triple: the named checks (a name, or {check, kind, level}) that need evidence on the card's sha before it moves to done. Evidence is a memory tagged check:<c> sha:<s>, or an evidence:<c>@<s> / verdict:pass@<s> tag written by someone other than the card's claimant. On update it replaces the list, only while the guards are on."}
                               "steal_claim" {:type "boolean"
                                              :description "[update] A move to inprogress claims the card for you (owner + since on the card); a card another live agent or coordinator claims is refused, naming the holder. true takes it over. todo/done clear the claim."}
                               "description" {:type "string"

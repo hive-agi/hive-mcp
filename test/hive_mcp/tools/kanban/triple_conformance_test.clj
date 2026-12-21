@@ -38,22 +38,25 @@
   {:none [] :partial ["evidence:a@s1"] :all ["evidence:a@s1" "evidence:b@s1"]})
 
 (defn- ports
-  "Reads that realize :requires-met (the required card is done, or missing)
-   and :establishes-evidence (from the card's tags, so memory answers none;
-   create has no card yet and reads the same facts from memory)."
+  "Reads that realize :requires-met (the required card is done, or still
+   open) and :establishes-evidence (from the card's tags, so memory answers
+   none; create has no card yet and reads the same facts from memory). The
+   required card always exists, so the declaration itself is sound."
   [requires-met? evidence]
-  {:get-entry        (fn [_] (when requires-met? {:content {:task-type "kanban" :status "done"} :tags []}))
+  {:get-entry        (fn [_] {:content {:task-type "kanban" :status (if requires-met? "done" "review")} :tags []})
    :evidence-entries (fn [c s] (when (some #{(str "evidence:" c "@" s)} (evidence-tags evidence))
                                  [{:tags [(str "check:" c) (str "sha:" s)]}]))})
 
 (defn- realize
   "A real card in `status` declaring requires and establishes, whose derived
-   fields are `evidence` (by its tags), holder `claim`."
+   fields are `evidence` (by its tags, on record as a reviewer's), holder
+   `claim`."
   [status evidence claim]
   {:id      tid
    :tags    (into ["kanban" status "priority-medium" "scope:project:hive-mcp"] (evidence-tags evidence))
    :content (cond-> {:task-type "kanban" :title "t" :status status :priority "medium"
-                     :requires ["dep"] :establishes ["a" "b"] :sha "s1"}
+                     :requires ["dep"] :establishes ["a" "b"] :sha "s1"
+                     :evidence-by (zipmap (evidence-tags evidence) (repeat "reviewer:9"))}
               claim (assoc :claim claim))})
 
 ;; -----------------------------------------------------------------------------
