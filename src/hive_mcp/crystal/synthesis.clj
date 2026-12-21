@@ -48,15 +48,40 @@
 (def ^:private ErrKeys
   [[:error {:optional true} [:maybe :string]] [:latency-ms {:optional true} :int] [:cause {:optional true} [:maybe :string]]])
 
+(def lifecycle-progress-keys
+  "Progress keys a lifecycle addon may report on any branch: rows read this
+   call, rows of the pass left, whether the pass ended, where the next call
+   resumes. The host passes them through to its result and its log line and
+   never reads their values; their meaning and contract belong to the addon
+   (hive-knowledge `WalkProgress`). A branch that does not report one simply
+   lacks it. A new progress key is added here, as data, and every branch
+   carries it from then on.
+
+   Declared rather than an open pass-through: a branch's report also carries
+   addon internals (xpoll's `:entries` memory maps, decay's `:errors`,
+   memory-decay's `:cleanup-error`) that must not reach the wrap answer."
+  [:scanned :remaining :done? :cursor])
+
+(def ^:private ProgressKeys
+  (mapv (fn [k] [k {:optional true} :any]) lifecycle-progress-keys))
+
+(def ^:private BranchStats
+  (-> [:map] (into ErrKeys) (into ProgressKeys)))
+
 (def LifecycleStats
   "`run-lifecycle-ops!` result: exactly `lifecycle-stat-keys`, each a stats map
-   that may carry {:error :latency-ms :cause} on a failed branch."
+   that may carry {:error :latency-ms :cause} on a failed branch and any of
+   `lifecycle-progress-keys` its addon reported."
   [:map
-   [:promotion-stats (into [:map] ErrKeys)]
-   [:decay-stats (into [:map] ErrKeys)]
-   [:xpoll-stats (into [:map] ErrKeys)]
-   [:memory-decay-stats (into [:map] ErrKeys)]
-   [:file-provenance-stats (into [:map] ErrKeys)]])
+   [:promotion-stats BranchStats]
+   [:decay-stats BranchStats]
+   [:xpoll-stats BranchStats]
+   [:memory-decay-stats BranchStats]
+   [:file-provenance-stats BranchStats]])
+
+(def LifecycleProgress
+  "`lifecycle-progress`: stat key -> the progress keys that branch reported."
+  [:map-of :keyword [:map-of :keyword :any]])
 
 (def SessionSummary
   "`synthesize` result. A store failure answers {:error :project-id :session}
@@ -218,6 +243,20 @@
    tests read it here instead of restating the list."
   [:promotion-stats :decay-stats :xpoll-stats :memory-decay-stats :file-provenance-stats])
 
+(defn lifecycle-progress
+  "Per branch, the `lifecycle-progress-keys` its stats map carries; branches
+   that report none are left out. Values are copied, never read: what they
+   mean is the addon's. Pure — no IO."
+  [stats]
+  (into {}
+        (keep (fn [[k v]]
+                (when (map? v)
+                  (when-let [p (not-empty (select-keys v lifecycle-progress-keys))]
+                    [k p]))))
+        stats))
+
+(m/=> lifecycle-progress [:=> [:cat [:maybe [:map-of :keyword :any]]] LifecycleProgress])
+
 ;; =============================================================================
 ;; Lifecycle Operations (effectful — runs at boundary)
 ;; =============================================================================
@@ -255,14 +294,20 @@
         ;; upstream from network/DNS flakes. Keys are present only on
         ;; failure paths (select-keys drops missing keys), preserving the
         ;; success-path key set asserted by golden tests.
-        err-keys [:error :latency-ms :cause]
+        ;; The progress keys ride the same projection: absent on a branch
+        ;; whose addon does not report them, so the success-path key sets
+        ;; of the stat-only branches are unchanged.
+        err-keys (into [:error :latency-ms :cause] lifecycle-progress-keys)
         stat-keys [[:promoted :skipped :below :evaluated]
                    [:decayed :pruned :fresh :evaluated]
                    [:promoted :candidates :total-scanned]
                    [:decayed :expired :total-scanned]
-                   [:files-captured :files-skipped :edges-created]]]
-    (zipmap lifecycle-stat-keys
-            (mapv #(select-keys %1 (into %2 err-keys)) results stat-keys))))
+                   [:files-captured :files-skipped :edges-created]]
+        stats (zipmap lifecycle-stat-keys
+                      (mapv #(select-keys %1 (into %2 err-keys)) results stat-keys))]
+    (when-let [progress (not-empty (lifecycle-progress stats))]
+      (log/info "lifecycle progress" project-id (pr-str progress)))
+    stats))
 
 (m/=> run-lifecycle-ops! [:=> [:cat [:maybe :string] [:maybe :string] [:* :any]] LifecycleStats])
 

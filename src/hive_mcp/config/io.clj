@@ -49,7 +49,7 @@
    Returns Result: (ok config) on success, (err :io/config-write ...) on failure."
   ([config] (write-config! config config-path))
   ([config path]
-   (if (and (config-path/test-jvm?)
+   (if (and (config-path/test-run?)
             (= (.getCanonicalPath (java.io.File. ^String path))
                (.getCanonicalPath (java.io.File. ^String config-path/operator-config-path))))
      (do (log/error "Refused: a test JVM tried to write the operator's config.edn" {:path path})

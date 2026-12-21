@@ -13,7 +13,8 @@
             [hive-mcp.tools.result-bridge :as rb]
             [taoensso.timbre :as log]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -78,19 +79,21 @@
 (defn- lazy-verb
   "A verb whose implementation is resolved by SYMBOL at call time.
 
-   The projectile verbs are backed by `hive-mcp.tools.projectile`, a
-   hive-emacs extraction target, so the kernel may not require it. Lazy
+   The projectile verbs are backed by `hive-mcp.tools.projectile`, whose
+   editor half is a hive-emacs extraction target, so the kernel may not
+   require it. Its editor-free half (`hive-mcp.tools.project-local`, the
+   answer when no editor runs) must stay in the kernel. Lazy
    resolution also keeps the property the var table had: a reload reaches the
    handler, because nothing is captured (20260817195749-0d407e9c).
 
-   With the Emacs domain absent the verb answers an mcp-error naming what is
+   When the handler cannot be resolved the verb answers an mcp-error naming what is
    missing, rather than throwing an unresolved-symbol error at load."
   [sym]
   (fn [params]
     (if-let [h (swallow/attempt (requiring-resolve sym))]
       (h params)
       (tcore/mcp-error (str "project verb unavailable: " sym
-                            " needs the Emacs domain (hive-emacs)")))))
+                            " could not be resolved")))))
 
 (def project-handlers
   "The `project` verbs. The projectile-backed ones resolve lazily by symbol
@@ -167,7 +170,7 @@
 (def ^:private base-tool-def
   {:name "project"
    :consolidated true
-   :description "Projectile project operations: info (project details), files (list files), search (content search), find (find by filename), recent (recently visited), list (all projects), scan (discover .hive-project.edn hierarchy), tree (query cached hierarchy), staleness (check if rescan needed). Use command='help' to list all."
+   :description "Project operations, no editor required: info (project details), files (list files), search (content search), find (find by filename), recent (recently visited with an editor, else recently modified), list (all projects); answered by projectile when an Emacs vessel runs, else from git, ripgrep/grep and the filesystem. Also scan (discover .hive-project.edn hierarchy), tree (query cached hierarchy), staleness (check if rescan needed). Use command='help' to list all."
    :inputSchema {:type "object"
                  :properties {"command" {:type "string"
                                          :description "Project operation. Subdomains: 'kanban list', 'kanban get' (single task by id, unified across kanban + default memory stores), 'kanban retag', 'config get', 'session wrap', 'workflow forge strike', 'migrate-kanban status', 'transcript list'. Use command='help' to list all."}
@@ -277,5 +280,10 @@
   ;; description wins over the subdomain's and every subdomain param that the
   ;; root does not restate still reaches its handler.
   (composite/fold-subdomain-props base-tool-def subdomain-tool-syms))
+
+(defmethod tool-contract/tool-presentation "project" [_]
+  ;; kanban delete removes a card.
+  {:title "Projects, kanban and sessions"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (def tools [tool-def])

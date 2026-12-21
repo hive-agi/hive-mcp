@@ -6,7 +6,7 @@
 
    Execution order (request flows inward):
    handler → nats-notify → observe → retry → async → [default-async] → guard
-   → normalize → compress → piggybacks → context → response
+   → normalize → compress → piggybacks → context → response → warmup
 
    DDD: Application Service layer — request processing pipeline."
   (:require [hive-mcp.server.routes.identity :as id]
@@ -28,6 +28,7 @@
             [hive-mcp.agent.identity :as agent-identity]
             [hive-mcp.server.routes.async-ack :as async-ack]
             [hive-mcp.tools.async-params :as async-params]
+            [hive-mcp.server.warmup :as warmup]
             [malli.core :as m]
             [hive-mcp.server.routes.async-task.lane :as async-lane]
             [hive-mcp.server.routes.metrics-seam :as metrics]
@@ -1061,47 +1062,147 @@
   "Extension key of the post-call tool observer: (fn [observation]), result ignored."
   :tool/observe)
 
-(defn tool-observation
-  "The observation handed to the `:tool/observe` seam for one finished call:
-   `guard-raw-context` (tool, input, cwd, identity sources) plus :command (the
-   whole command string, nil when absent), :at (epoch ms) and `outcome`
-   ({:outcome :ok :result r} or {:outcome :error :error throwable})."
-  [tool-name args at outcome]
-  (merge (guard-raw-context tool-name args)
-         {:command (some-> (or (get args :command) (get args "command")) name)
-          :at at}
-         outcome))
+(def tool-observe-ext-ns
+  "Namespace of the observer family: every extension registered under a key in
+   this namespace (e.g. `:tool.observe/carto-flow`) is handed each observation,
+   next to the legacy single key `tool-observe-ext-key`. One key per observer,
+   so a later registration cannot evict an earlier one."
+  "tool.observe")
 
-(m/=> tool-observation [:=> [:cat ToolName [:maybe :map] :int
-                             [:map [:outcome [:enum :ok :error]]]]
-                        [:map [:tool ToolName] [:command [:maybe :string]] [:at :int]
-                         [:outcome [:enum :ok :error]]]])
+(def ToolOutcome
+  "How a call ended: {:outcome :ok :result r} or {:outcome :error :error t}."
+  [:map [:outcome [:enum :ok :error]]])
+
+(def ToolObservation
+  "The observation every tool observer receives for one finished call. Open:
+   `guard-raw-context` contributes :input, :agent-id, :cwd and the optional
+   :caller-id / :verified-caller-id; the outcome contributes :result or :error.
+   :started-at is taken before the handler runs, so :at - :started-at is the
+   call's duration in ms."
+  [:map
+   [:tool ToolName]
+   [:command [:maybe :string]]
+   [:started-at :int]
+   [:at :int]
+   [:outcome [:enum :ok :error]]
+   [:result {:optional true} :any]
+   [:error {:optional true} :any]
+   [:caller-id {:optional true} :string]
+   [:verified-caller-id {:optional true} :string]])
+
+(defn tool-observation
+  "The observation handed to every tool observer for one finished call:
+   `guard-raw-context` (tool, input, cwd, identity sources) plus :command (the
+   whole command string, nil when absent), :started-at (epoch ms, taken before
+   the handler ran), :at (epoch ms, when the call finished, so the duration is
+   `(- at started-at)`) and `outcome` ({:outcome :ok :result r} or
+   {:outcome :error :error throwable}).
+
+   The 4-arity has no start time and reports :started-at = :at (a zero
+   duration); callers that measure the call use the 5-arity.
+   Shape: `ToolObservation`."
+  ([tool-name args at outcome]
+   (tool-observation tool-name args at at outcome))
+  ([tool-name args started-at at outcome]
+   (merge (guard-raw-context tool-name args)
+          {:command (some-> (or (get args :command) (get args "command")) name)
+           :started-at started-at
+           :at at}
+          outcome)))
+
+(m/=> tool-observation
+      [:function
+       [:=> [:cat ToolName [:maybe :map] :int ToolOutcome] ToolObservation]
+       [:=> [:cat ToolName [:maybe :map] :int :int ToolOutcome] ToolObservation]])
+
+(defn- tool-observers
+  "Every registered tool observer as [key fn]: the legacy single key
+   `tool-observe-ext-key` first, then each extension under the
+   `tool-observe-ext-ns` namespace, in key order."
+  []
+  (let [legacy (ext/get-extension tool-observe-ext-key)]
+    (cond-> []
+      legacy (conj [tool-observe-ext-key legacy])
+      true   (into (ext/extensions-in-namespace tool-observe-ext-ns)))))
+
+(defn emit-observation!
+  "Hand `observation` (see `ToolObservation`) to every tool observer: the
+   legacy `:tool/observe` extension plus every extension registered under a
+   `tool.observe/...` key (e.g. `:tool.observe/carto-flow`). Each observer runs
+   in its own try/catch, so one that throws is logged and the rest still run;
+   nothing here can throw into the tool call. Returns the number of observers
+   called. Observers are looked up per call, so a registration made after boot
+   is picked up without a restart."
+  [observation]
+  (let [observers (try (tool-observers)
+                       (catch Throwable e
+                         (log/debug "tool observer lookup failed; none called"
+                                    {:error (.getMessage e)})
+                         []))]
+    (doseq [[k observe] observers]
+      (try
+        (observe observation)
+        (catch Throwable e
+          (log/debug "tool observer threw; ignored"
+                     {:observer k :tool (:tool observation) :error (.getMessage e)}))))
+    (count observers)))
+
+(m/=> emit-observation! [:=> [:cat :map] :int])
 
 (defn wrap-handler-observe
-  "Report each finished call to the `:tool/observe` seam, then return the result
-   or rethrow, unchanged. Soft seam: with no extension registered the handler
-   is called directly. An observer that throws is logged and ignored. Sits
-   inside retry, so a retried attempt is reported once per attempt."
+  "Report each finished call to every tool observer (`emit-observation!`), then
+   return the result or rethrow, unchanged. `:started-at` is taken before the
+   handler runs and `:at` after it finishes. Soft seam: with no observer
+   registered nothing is reported. An observer that throws is logged and
+   ignored, and never stops the others. Sits inside retry, so a retried attempt
+   is reported once per attempt."
   [handler tool-name]
   (fn [args]
-    (if-let [observe (ext/get-extension tool-observe-ext-key)]
-      (let [report (fn [outcome]
-                     (try
-                       (observe (tool-observation tool-name args
-                                                  (System/currentTimeMillis) outcome))
-                       (catch Throwable e
-                         (log/debug "tool observer threw; ignored"
-                                    {:tool tool-name :error (.getMessage e)}))))]
+    (if (empty? (try (tool-observers) (catch Throwable _ nil)))
+      (handler args)
+      (let [started-at (System/currentTimeMillis)
+            report (fn [outcome]
+                     (emit-observation!
+                      (tool-observation tool-name args started-at
+                                        (System/currentTimeMillis) outcome)))]
         (try
           (let [result (handler args)]
             (report {:outcome :ok :result result})
             result)
           (catch Throwable e
             (report {:outcome :error :error e})
-            (throw e))))
-      (handler args))))
+            (throw e)))))))
 
 (m/=> wrap-handler-observe [:=> [:cat Handler ToolName] Handler])
+
+(defn wrap-handler-warmup
+  "A tool call that arrives while the server is STILL BOOTING waits for
+   readiness inside its own budget, or answers the typed `warming-up` payload.
+
+   A hive-mcp restart spends 20-26 s inside Integrant init. A ling resumed
+   into that window used to lose the call to the caller's own deadline, and
+   the timeout killed the ling. Here the call either waits until the gate
+   opens, or answers `{:content [{:type \"text\" :isError true :text <json>}]}`
+   whose JSON names `:error \"warming-up\"` and `:retry-in-s N`, which
+   the agent backend's bridge retries instead of dying.
+
+   The wait budget is the call's own `timeout_ms` when it is smaller than the
+   server's warm-up budget (`warmup/budget-for`), so a call is never held
+   past the deadline it was given.
+
+   With the gate open (every call in a healthy server, and every call in a
+   test or a REPL that never closed it) this wrapper is ONE boolean read: the
+   handler runs directly, exactly as before. It sits just inside metrics and
+   outside every other layer, so a warming call neither queues as async work
+   nor is judged by gates that would run nothing."
+  [handler]
+  (fn [args]
+    (if-let [p (warmup/await-or-answer (warmup/budget-for args))]
+      {:content (warmup/warming-up-content {:elapsed-ms (:elapsed-ms p)
+                                            :retry-in-s (:retry-in-s p)})}
+      (handler args))))
+
+(m/=> wrap-handler-warmup [:=> [:cat Handler] Handler])
 
 (defn build-middleware-chain
   "Compose the 11-layer middleware chain around a raw tool handler.
@@ -1131,6 +1232,7 @@
       (wrap-handler-piggybacks tool-name)
       wrap-handler-context
       wrap-handler-response
+      wrap-handler-warmup
       (wrap-handler-metrics tool-name)))
 
 (m/=> build-middleware-chain [:=> [:cat Handler ToolName [:maybe [:or [:set :any] [:sequential :any]]]] Handler])

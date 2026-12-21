@@ -19,10 +19,12 @@
             [hive-mcp.project.tree :as tree]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
+            [hive-mcp.tools.kanban.attachments :as attachments]
             [hive-mcp.tools.kanban.claim :as claim]
             [hive-mcp.tools.kanban.events :as kanban-events]
             [hive-mcp.tools.kanban.predicates :as kp]
             [hive-mcp.tools.kanban.transitions :as kt]
+            [hive-mcp.tools.kanban.triple :as triple]
             [hive-mcp.tools.memory.core :refer [with-store]]
             [hive-mcp.tools.memory.crud :as mem-crud]
             [hive-mcp.tools.memory.format :as fmt]
@@ -40,7 +42,9 @@
             [hive-mcp.tools.kanban.children :as children]
             [hive-mcp.tools.kanban.create-scope :as create-scope]
             [hive-mcp.resilience.swallow :as swallow]
-            [hive-mcp.presence.hooks :as presence-hooks]))
+            [hive-mcp.presence.hooks :as presence-hooks]
+            [hive-mcp.tools.kanban.phase-agents :as pa]
+            [hive-mcp.tools.kanban.triple-decl :as decl]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -148,17 +152,47 @@
   (or description
       (when (and (string? content) (not (str/blank? content))) content)))
 
+(defn phase-agents-param
+  "The :phase-agents of a kanban create/update request: the advertised snake
+   `phase_agents` param (the name in the tool schema, like every sibling),
+   else the kebab `:phase-agents` a direct Clojure caller passes (the key the
+   content map stores). nil when neither is present, so absent stays absent
+   rather than becoming an empty map."
+  [{:keys [phase_agents] :as params}]
+  (or phase_agents (:phase-agents params)))
+
+(m/=> phase-agents-param [:=> [:cat [:maybe :map]] :any])
+
+(defn reset-context-param
+  "The :reset_context of a kanban move request, in either spelling: the
+   advertised snake `reset_context`, else the kebab `:reset-context`. nil when
+   absent (a move that asks for no reset)."
+  [{:keys [reset_context] :as params}]
+  (or reset_context (:reset-context params)))
+
+(m/=> reset-context-param [:=> [:cat [:maybe :map]] :any])
+
 (defn validate-create-params!
-  "Stage 1 of kanban create: reject a blank title or an unknown status by
-   throwing a :validation-error ex-info. Returns nil when the params are valid."
-  [{:keys [title status]}]
+  "Stage 1 of kanban create: reject a blank title, an unknown status or an
+   invalid :phase-agents value by throwing a :validation-error ex-info. Returns
+   nil when the params are valid. `phase_agents` (snake) and `:phase-agents`
+   (kebab) name the same field (see `phase-agents-param`)."
+  [{:keys [title status] :as params}]
   (when (or (nil? title) (and (string? title) (str/blank? title)))
     (throw (ex-info "Kanban task requires a non-empty title" {:type :validation-error})))
   (when (and status (not (kp/valid-status? (kp/normalize-status status))))
     (throw (ex-info (str "Invalid kanban status: " (pr-str status)
                          ". Must be one of " kp/valid-statuses
                          " (aliases: " (keys kp/status-enum->tag) ")")
-                    {:type :validation-error}))))
+                    {:type :validation-error})))
+  (let [phase-agents (phase-agents-param params)]
+    (when (and (some? phase-agents) (not (pa/valid? phase-agents)))
+      (throw (ex-info (str "Invalid :phase-agents: " (pr-str phase-agents)
+                           ". Expected a map of phase keyword -> {:provider :model :effort :presets :role}"
+                           " or {:profile/ref <keyword or memory id>}")
+                      {:type :validation-error
+                       :explain (pa/explain phase-agents)}))))
+  nil)
 
 (m/=> validate-create-params! [:=> [:cat :map] :nil])
 
@@ -194,14 +228,25 @@
 
 (defn create-card-content
   "The kanban card payload map (serialized to JSON as the entry content).
-   `now` is the creation timestamp, injected so the stage stays pure."
-  [{:keys [title status priority context description now]}]
-  (cond-> {:task-type "kanban" :title title :status status
-           :priority priority :created now
-           :started nil :context context}
-    description (assoc :description description)))
+   `now` is the creation timestamp, injected so the stage stays pure. A card
+   triple (:requires, :establishes, :sha) is carried only when given, and
+   :phase-agents only when it is a valid value (the boundary refuses an
+   invalid one)."
+  [{:keys [title status priority context description now requires establishes sha phase-agents]}]
+  (let [profiles (pa/shape phase-agents)]
+    (cond-> {:task-type "kanban" :title title :status status
+             :priority priority :created now
+             :started nil :context context}
+      description       (assoc :description description)
+      (seq requires)    (assoc :requires (vec requires))
+      (seq establishes) (assoc :establishes (vec establishes))
+      (and (string? sha) (not (str/blank? sha))) (assoc :sha sha)
+      (some? profiles)  (assoc :phase-agents profiles))))
 
 (m/=> create-card-content [:=> [:cat :map] :map])
+(m/=> create-triple-refusal [:function
+                             [:=> [:cat :map :map] [:maybe :map]]
+                             [:=> [:cat :map :map [:maybe :map]] [:maybe :map]]])
 
 (defn create-card-tags
   "Full tag vector of a new card: standard kanban tags, caller extras, and the
@@ -233,17 +278,45 @@
      ;; making `b+` safe to re-run in a partially-failed wrap-ceremony batch.
      :existing-id (find-by-idempotency-key idem-key project-id)}))
 
+(defn create-triple-refusal
+  "The card-triple guard on a create: a declaration that can never be met
+   (`decl/declaration-refusal`) is refused in any status; a card created into
+   doing needs its :requires met, one created into done needs evidence for
+   every check it :establishes, exactly as a move there would. nil when
+   allowed (always when the guards are off). `ports` defaults to the live
+   reads."
+  ([params cctx] (create-triple-refusal params cctx nil))
+  ([{:keys [requires establishes sha]} {:keys [status]} ports]
+   (let [entry {:content (cond-> {:task-type "kanban" :status "todo"}
+                           (seq requires)    (assoc :requires (vec requires))
+                           (seq establishes) (assoc :establishes (vec establishes))
+                           sha               (assoc :sha sha))
+                :tags  []}
+         event [:kanban/move {:new-status status :sha sha}]
+         ctx   (if ports (triple/ctx-for entry event ports) (triple/ctx-for entry event))]
+     (or (decl/declaration-refusal "(new card)" (:content entry) (or ports (triple/default-ports)))
+         (triple/refusal {:task-id "(new card)" :path :create :new-status status :ctx ctx})))))
+
 (defn- persist-card!
   "Boundary stage: write the card through the generic memory-add pipeline
    (embedding + duplicate detection + KG edges stay on `mem-crud/handle-add`;
    only the IMemoryStore slot changes — :default in legacy mode, :kanban after
-   the cutover flag flips), then record the movement for wrap harvest."
+   the cutover flag flips), then record the movement for wrap harvest. The
+   card triple (:requires, :establishes, :sha) is stored only while the
+   card-triple guards are on (`triple/enabled?`); off, a create writes the
+   same content as before the guards existed. `:phase-agents` is card data
+   and is stored whenever it is valid."
   [{:keys [title] :as params}
    {:keys [eff-dir eff-agent priority status project-id idem-key]}]
-  (let [content     (create-card-content
+  (let [triple?     (triple/enabled?)
+        content     (create-card-content
                      {:title title :status status :priority priority
                       :context (:context params)
                       :description (create-description params)
+                      :requires (when triple? (:requires params))
+                      :establishes (when triple? (:establishes params))
+                      :sha (when triple? (:sha params))
+                      :phase-agents (phase-agents-param params)
                       :now (kt/kanban-timestamp)})
         tags        (create-card-tags status priority project-id
                                       (create-extra-tags (:tags params))
@@ -253,6 +326,9 @@
                                           :tags tags :directory eff-dir
                                           :agent_id eff-agent :duration "permanent"
                                           :knowledge_gaps []
+                                          ;; a retry of a timed-out create names the id the
+                                          ;; timeout error reserved; see handle-add
+                                          :reserved_id (:reserved_id params)
                                           :store-key (kanban-facade/active-key)})]
     (log/info "kanban-create result:" crud-result)
     (if (:isError crud-result)
@@ -264,7 +340,9 @@
 
 (defn- create*
   "Create a kanban card: validate -> collect context -> (idempotency hit |
-   persist). Each stage is a small named fn; this is the pipeline."
+   card-triple guard | persist). Each stage is a small named fn; this is the
+   pipeline. A card created straight into doing or done passes the same
+   guard as a move there (`create-triple-refusal`)."
   [params]
   (validate-create-params! params)
   (let [{:keys [existing-id idem-key] :as cctx} (resolve-create-context params)]
@@ -273,7 +351,9 @@
         (log/info "kanban-create idempotency hit — returning existing id"
                   {:idempotency-key idem-key :id existing-id})
         {:type "text" :text existing-id})
-      (persist-card! params cctx))))
+      (if-let [refused (create-triple-refusal params cctx)]
+        (mcp-error (:message refused))
+        (persist-card! params cctx)))))
 
 (defn- live-child-deps
   "Production reads for `children/open-children`: the KG edge queries and a
@@ -329,12 +409,18 @@
    payload instead of doing an immediate backend read. Some vector
    backends are read-after-write eventual here, so reading the entry
    back can echo the old status even though the write succeeded.
-   A move to done also lists the card's open KG children."
-  [{:keys [task_id new_status status id directory] :as params}]
+   A move to done also lists the card's open KG children.
+
+   `reset_context` is the optional boolean flag the move records on the
+   card (`pred/coerce-flag` accepts a boolean or its string spelling; any
+   other value is refused as :kanban/invalid-reset-context). Both spellings
+   are read (see `reset-context-param`)."
+  [{:keys [task_id new_status status id directory sha] :as params}]
   (let [task-id    (or task_id id)
         new-status (or new_status status)
         result (kanban-events/dispatch-move!
-                (merge {:task-id task-id :new-status new-status :directory directory}
+                (merge {:task-id task-id :new-status new-status :directory directory :sha sha
+                        :reset-context (reset-context-param params)}
                        (claim-params params)))]
     (if (r/ok? result)
       (let [{:keys [content tags]} (get-in result [:ok :kanban/facade-update :payload])
@@ -346,12 +432,15 @@
       (mcp-error (or (:message result) (str "Move failed: " (:error result)))))))
 
 (defn- edit*
-  "Edit a kanban task's title/description/priority via the event bus, and
-   with a status given move it in the SAME commit (`dispatch-update!`): the
-   store takes the whole update or none of it (kanban 20261020212530-132e3ea7).
+  "Edit a kanban task's title/description/priority/phase-agents via the event
+   bus, and with a status given move it in the SAME commit (`dispatch-update!`):
+   the store takes the whole update or none of it (kanban 20261020212530-132e3ea7).
    Like `move*`, the slim view is derived from the committed effect payload
    rather than a read-back, because some vector backends are eventual here.
-   A move to done also lists the card's open KG children."
+   A move to done also lists the card's open KG children.
+
+   `phase_agents` is the per-phase agent profile map the card declares;
+   `reset_context` the optional boolean flag a move records on the card."
   [{:keys [task_id id new_status status title description append_description priority directory agent_id
            add_tags remove_tags] :as params}]
   (let [task-id    (or task_id id)
@@ -359,13 +448,19 @@
         tag-deltas? (or (seq add_tags) (seq remove_tags))
         payload {:task-id task-id :title title :description description
                  :append-description append_description :priority priority
+                 :requires (:requires params) :establishes (:establishes params)
                  ;; passed as given: dispatch coerces a tag string to [tag]
                  ;; and refuses a bad shape or a reserved tag
                  :add-tags add_tags :remove-tags remove_tags
                  :agent-id (or agent_id (swallow/attempt (ctx/current-agent-id)))
+                 :phase-agents (phase-agents-param params)
+                 :_caller_id (or (:_caller_id params) (swallow/attempt (ctx/current-caller-id)))
+                 :steal-claim? (contains? #{true "true"} (:steal_claim params))
                  :directory directory}
         result (if new-status
-                 (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status)
+                 (kanban-update/dispatch-update! (merge (assoc payload :new-status new-status
+                                                               :sha (:sha params)
+                                                               :reset-context (reset-context-param params))
                                                         (claim-params params)))
                  (kanban-events/dispatch-edit! payload))]
     (if (r/ok? result)
@@ -381,17 +476,25 @@
 (defn- update*
   "Route a `kanban update` call to a status move, a content edit, or both.
 
-   `new_status`/`status` moves; `title`/`description`/`priority` edit. When
-   both are given `edit*` sends them as ONE commit, so the returned slim view
-   carries both changes or the call fails with nothing applied.
+   `new_status`/`status` moves; `title`/`description`/`priority`/`phase_agents`
+   edit. When both are given `edit*` sends them as ONE commit, so the returned
+   slim view carries both changes or the call fails with nothing applied.
    `append_description` extends the existing description without replacing it.
    `add_tags`/`remove_tags` ride the same commit as the move and the edit, so
-   closing a card with a verdict tag is one call (RUN-LEDGER-3)."
-  [{:keys [new_status status title description append_description priority add_tags remove_tags] :as params}]
+   closing a card with a verdict tag is one call (RUN-LEDGER-3).
+   `reset_context` rides the move: the flag the card records on it. Both
+   spellings of phase_agents / reset_context are read (`phase-agents-param`,
+   `reset-context-param`).
+   `requires`/`establishes` (an array; empty clears it) edit the card triple
+   in the same commit; they are refused while the guards are off."
+  [{:keys [new_status status title description append_description priority add_tags remove_tags]
+    :as params}]
   (let [given? (fn [v] (and (string? v) (not (str/blank? v))))
         move?  (some given? [new_status status])
         edit?  (or (some given? [title description append_description priority])
-                   (seq add_tags) (seq remove_tags))]
+                   (some? (phase-agents-param params))
+                   (seq add_tags) (seq remove_tags)
+                   (contains? params :requires) (contains? params :establishes))]
     (cond
       edit?  (edit* (cond-> params (not move?) (dissoc :new_status :status)))
       :else  (move* params))))
@@ -442,12 +545,29 @@
     (kanban-facade/delete-entry! task-id)
     (mcp-json {:deleted true :id task-id :previous-status old-status})))
 
-(defn- delete* [{:keys [task_id id]}]
+(defn- delete*
+  "Delete a kanban card. With the card-triple guards on, a card that open
+   cards require is refused, naming them: deleting it would lock them. The
+   dependents scan runs only once the card is known to exist, and fails
+   CLOSED: a scan that errored or truncated refuses the delete (F5)."
+  [{:keys [task_id id]}]
   (let [task-id (or task_id id)]
     (if-let [entry (kanban-facade/get-entry-by-id task-id)]
-      (if (kp/kanban-task-type? (:content entry))
-        (delete! entry task-id)
-        (mcp-error (str "Entry is not a kanban task: " task-id)))
+      (cond
+        (not (kp/kanban-task-type? (:content entry))) (mcp-error (str "Entry is not a kanban task: " task-id))
+        :else
+        (let [scan (when (triple/enabled?)
+                     ((requiring-resolve 'hive-mcp.tools.kanban.requires-check/open-dependents) task-id))]
+          (cond
+            (#{:scan-failed :truncated} (:error scan))
+            (mcp-error (str "Card " task-id " could not be checked for dependent cards ("
+                            (name (:error scan)) "): nothing was deleted, retry"))
+
+            (seq (:ids scan))
+            (mcp-error (str "Card " task-id " is required by open cards " (vec (:ids scan))
+                            ": edit their requires (kanban update requires=[...]) before deleting it"))
+
+            :else (delete! entry task-id))))
       (mcp-error (str "Task not found: " task-id)))))
 
 ;; ============================================================
@@ -548,7 +668,8 @@
       (kt/extract-project-id-from-tags entry)       (assoc :project (kt/extract-project-id-from-tags entry))
       (seq out)                                     (assoc :kg_outgoing out)
       (seq in)                                      (assoc :kg_incoming in)
-      (pos? revs)                                   (assoc :description_revisions revs))))
+      (pos? revs)                                   (assoc :description_revisions revs)
+      (seq (attachments/attachments-of content))    (assoc :attachments (attachments/listing (attachments/attachments-of content))))))
 
 (m/=> compact-view [:=> [:cat :any [:maybe :map] [:maybe :map]] :map])
 
@@ -582,11 +703,13 @@
           (mcp-json (compact-view target entry (kg-summary target)))
 
           entry
-          (let [revs (count (kt/description-history (kt/entry-content entry)))]
+          (let [revs (count (kt/description-history (kt/entry-content entry)))
+                atts (attachments/attachments-of (kt/entry-content entry))]
             (mcp-json (cond-> (-> (fmt/entry->json-alist entry)
                                   (assoc :store store-label
                                          :is_kanban (kp/kanban-entry? entry))
                                   (merge (kg-summary target)))
+                        (seq atts) (assoc :attachments (attachments/listing atts))
                         (pos? revs) (assoc :description_revisions revs
                                            :description_history_hint
                                            (str revs " earlier description(s) kept; kanban history task_id="
@@ -685,6 +808,43 @@
   [params]
   (safe-call :kanban/list-failed #(with-store (list-slim* params))))
 
+(defn short-task-id?
+  "True when `s` is the bare 8-hex suffix of a kanban id (the part after the
+   timestamp and dash)."
+  [s]
+  (and (string? s) (boolean (re-matches #"[0-9a-f]{8}" s))))
+
+(defn expand-short-task-id
+  "Pure given `list-ids` (a thunk answering every kanban id). When the params'
+   :task_id (or :id) is a bare 8-hex suffix, resolve it to the full id: a unique
+   match rewrites the id in `params`; several matches refuse, listing them. No
+   match, or a full id, leaves the params untouched so the normal not-found path
+   answers. Returns {:params p} or {:error mcp-error-response}."
+  [{:keys [task_id id] :as params} list-ids]
+  (let [k      (cond (some? task_id) :task_id (some? id) :id)
+        given  (get params k)]
+    (if-not (short-task-id? given)
+      {:params params}
+      (let [suffix  (str "-" given)
+            matches (->> (list-ids)
+                         (filter #(and (string? %) (str/ends-with? % suffix)))
+                         distinct sort vec)]
+        (case (count matches)
+          0 {:params params}
+          1 {:params (assoc params k (first matches))}
+          {:error (mcp-error (str "Ambiguous task id suffix " given ": "
+                                  (str/join ", " matches)
+                                  ". Use the full id."))})))))
+
+(defn- kanban-ids
+  "Every kanban entry id the facade can list; nil-safe on backend failure."
+  []
+  (try (mapv :id (kanban-facade/query-entries :type "note" :tags ["kanban"]
+                                              :limit 10000 :include-content? false))
+       (catch Throwable t
+         (log/debug "short task id lookup failed (non-fatal):" (ex-message t))
+         [])))
+
 (defn handle-mem-kanban-move
   "Update a task via the kanban event bus: status move, content edit, or both.
    Moving to `done` is a SOFT transition: status retagged, entry preserved,
@@ -694,7 +854,10 @@
    priority edit rewrites the `priority-*` tag too, so `list :priority` and
    `get` cannot disagree."
   [params]
-  (safe-call :kanban/move-failed #(with-store (update* params))))
+  (safe-call :kanban/move-failed
+             #(with-store
+                (let [{:keys [params error]} (expand-short-task-id params kanban-ids)]
+                  (or error (update* params))))))
 
 (defn handle-mem-kanban-retag
   "Retag a kanban entry: scope-move (project_id) + optional ±tags.
@@ -737,6 +900,59 @@
   [params]
   (safe-call :kanban/restore-failed #(with-store (restore* params))))
 
+(defn- attach*
+  [params]
+  (let [{:keys [ok error]} (attachments/attach!
+                            (attachments/live-store-fn)
+                            (assoc params
+                                   :directory (ctx/resolve-caller-directory params)
+                                   :agent_id (or (:agent_id params) (swallow/attempt (ctx/current-agent-id)))))]
+    (if error (mcp-error error) (mcp-json ok))))
+
+(defn- attachments*
+  [{:keys [task_id id]}]
+  (let [task-id (or task_id id)
+        {:keys [entry error]} (fetch-kanban-entry task-id)]
+    (or error
+        (mcp-json {:task_id task-id
+                   :attachments (attachments/listing
+                                 (attachments/attachments-of (kt/entry-content entry)))}))))
+
+(defn- detach*
+  [{:keys [task_id id] :as params}]
+  (let [task-id (or task_id id)
+        {:keys [entry error]} (fetch-kanban-entry task-id)]
+    (or error
+        (let [{:keys [ok error]} (attachments/detach!
+                                  (attachments/attachments-of (kt/entry-content entry))
+                                  (assoc params :task_id task-id))]
+          (if error (mcp-error error) (mcp-json ok))))))
+
+(defn handle-mem-kanban-attach
+  "Attach an image to a task: the file at `path` is copied into the hive-owned
+   kanban-images artifact lane (sha256-named) and its record (path, caption,
+   role context|evidence, sha256) is added to the card. Bytes never enter the
+   card."
+  [params]
+  (safe-call :kanban/attach-failed #(with-store (attach* params))))
+
+(defn handle-mem-kanban-attachments
+  "List a task's attachments: path, caption, role and sha256 of each."
+  [params]
+  (safe-call :kanban/attachments-failed #(with-store (attachments* params))))
+
+(defn handle-mem-kanban-detach
+  "Drop an attachment record from a task by sha256 (or an 8+ char prefix).
+   The owned file stays for `memory artifact reap` to report."
+  [params]
+  (safe-call :kanban/detach-failed #(with-store (detach* params))))
+
+(m/=> handle-mem-kanban-attach [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-attachments [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-detach [:=> [:cat [:maybe :map]] core/McpResponse])
+
 (defn handle-mem-kanban-quick
   [{:keys [title directory agent_id]}]
   (handle-mem-kanban-create {:title title :directory directory :agent_id agent_id}))
@@ -756,6 +972,13 @@
 (m/=> handle-mem-kanban-list-slim [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (m/=> handle-mem-kanban-move [:=> [:cat [:maybe :map]] core/McpResponse])
+
+;; An 8-hex suffix test: any value in, a strict boolean out.
+(m/=> short-task-id? [:=> [:cat :any] :boolean])
+
+;; Resolves a bare id suffix against the ids `list-ids` answers: either the
+;; (possibly rewritten) params under :params, or the refusal under :error.
+(m/=> expand-short-task-id [:=> [:cat :map ifn?] [:map-of :keyword :any]])
 
 (m/=> handle-mem-kanban-retag [:=> [:cat [:maybe :map]] core/McpResponse])
 

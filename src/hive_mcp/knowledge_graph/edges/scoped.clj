@@ -79,16 +79,20 @@
 
 (defn visible-edge-eids
   "Entity ids of the edges visible from `scope-set` (see `visible?`),
-   ascending. A set reads the :kg-edge/scope index for its values plus the
-   scope-less edges; nil (no filter) walks :kg-edge/id. Pulls nothing."
+   ascending. nil (no filter) walks :kg-edge/id. A set, on an engine with an
+   AEVT walk, folds one streamed merge-join of :kg-edge/id and :kg-edge/scope
+   (two index walks); elsewhere it reads the :kg-edge/scope index for its
+   values plus the scope-less edges by Datalog. Pulls nothing."
   [scope-set]
   (if (nil? scope-set)
     (vec (sort (conn/eids-by-attr :kg-edge/id)))
-    (let [scoped   (if (seq scope-set)
-                     (conn/query scoped-eids-query (vec scope-set))
-                     [])
-          unscoped (conn/query unscoped-eids-query)]
-      (vec (sort (distinct (concat scoped unscoped)))))))
+    (if-let [rows (conn/entity-rows :kg-edge/id [:kg-edge/scope])]
+      (into [] (keep (fn [[e edge]] (when (visible? edge scope-set) e))) rows)
+      (let [scoped   (if (seq scope-set)
+                       (conn/query scoped-eids-query (vec scope-set))
+                       [])
+            unscoped (conn/query unscoped-eids-query)]
+        (vec (sort (distinct (concat scoped unscoped))))))))
 
 (defn visible-edges
   "Edges visible from `scope-set`, ascending by entity id, shaped like

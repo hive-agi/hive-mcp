@@ -80,6 +80,7 @@
              :status "done",
              :priority "medium"}},
            :task-id "t1"},
+          :card-done {:task-id "t1", :project-id "p"},
           :edit-temporal-record
           {:entry-id "t1",
            :op :kanban-edit,

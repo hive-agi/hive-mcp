@@ -6,7 +6,6 @@
    - transport.websocket-mcp  → start-websocket-server!
    - transport.ws-channel     → start-ws-channel-with-healing!
    - transport.olympus-ws     → start-olympus-ws!
-   - transport.a2a-gateway    → start-a2a-gateway!
    - transport.legacy         → start-legacy-channel!
 
    Callers should migrate to direct sub-namespace requires over time."
@@ -14,7 +13,6 @@
             [hive-mcp.server.transport.websocket-mcp :as ws-mcp]
             [hive-mcp.server.transport.ws-channel :as ws-ch]
             [hive-mcp.server.transport.olympus-ws :as oly-ws]
-            [hive-mcp.server.transport.a2a-gateway :as a2a-gw]
             [hive-mcp.server.transport.legacy :as legacy-ch]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -82,18 +80,6 @@
   (oly-ws/start-olympus-ws!))
 
 (m/=> start-olympus-ws! [:=> [:cat] :nil])
-
-;; =============================================================================
-;; A2A Gateway (delegated to hive-mcp.server.transport.a2a-gateway)
-;; =============================================================================
-
-(defn start-a2a-gateway!
-  "Start A2A JSON-RPC gateway for external agent interoperability.
-   Delegates to hive-mcp.server.transport.a2a-gateway."
-  ([] (a2a-gw/start-a2a-gateway!))
-  ([component-config] (a2a-gw/start-a2a-gateway! component-config)))
-
-(m/=> start-a2a-gateway! [:function [:=> [:cat] StartStatus] [:=> [:cat ComponentConfig] StartStatus]])
 
 ;; =============================================================================
 ;; Legacy Channel (delegated to hive-mcp.server.transport.legacy)

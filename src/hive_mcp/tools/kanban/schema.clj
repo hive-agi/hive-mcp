@@ -167,14 +167,19 @@
    [:title :any]])
 
 (def Edits
-  "The editable fields of a kanban edit; non-blank strings take effect."
+  "The editable fields of a kanban edit; non-blank strings take effect.
+   :phase-agents is the per-phase agent profile map, carried only when it is
+   a valid value (see hive-mcp.tools.kanban.phase-agents), and :reset-context
+   the optional move flag recorded on the card."
   [:maybe [:map
            [:title {:optional true} :any]
            [:description {:optional true} :any]
            [:append-description {:optional true} :any]
            [:priority {:optional true} :any]
            [:at {:optional true} :any]
-           [:agent-id {:optional true} :any]]])
+           [:agent-id {:optional true} :any]
+           [:phase-agents {:optional true} :any]
+           [:reset-context {:optional true} :any]]])
 
 (def EditResult
   "`edit-transition`: the derived content edit."
@@ -213,7 +218,11 @@
    [:old-priority :any]
    [:new-priority :any]
    [:added-tags {:optional true} [:vector TagIn]]
-   [:removed-tags {:optional true} [:vector TagIn]]])
+   [:removed-tags {:optional true} [:vector TagIn]]
+   [:old-requires {:optional true} :any]
+   [:new-requires {:optional true} :any]
+   [:old-establishes {:optional true} :any]
+   [:new-establishes {:optional true} :any]])
 
 (def EditPlan
   "`edit-plan`: an edit over an entry, as the values its effects are built
@@ -233,7 +242,8 @@
   "What the kanban event handlers read from the coeffect map."
   [:map
    [:kanban/entry {:optional true} MaybeEntry]
-   [:kanban/project-id {:optional true} [:maybe ProjectId]]])
+   [:kanban/project-id {:optional true} [:maybe ProjectId]]
+   [:kanban/triple-ctx {:optional true} [:map [:enabled? :boolean]]]])
 
 (def Event
   "A dispatched event tuple `[id payload]`."
@@ -273,10 +283,28 @@
    [:kanban/notify-done {:optional true} [:map [:entry :map] [:task-id :any]]]
    [:kanban/archive-external {:optional true} [:map [:entry :map] [:task-id :any]]]])
 
+(def TripleRefused
+  "Effect map of a write the card-triple guard refused: nothing is written.
+   :rule :declaration is a triple that can never be met (`declaration-refusal`);
+   its :problems carry the reasons (N1)."
+  [:map {:closed true}
+   [:kanban/triple-refused
+    [:map [:refused [:= true]]
+     [:rule [:enum :requires-met :establishes-evidence :declaration]]
+     [:task-id :any] [:path :keyword] [:message :string]
+     [:problems {:optional true} [:vector :map]]]]])
+
+(def RequiresHeld
+  "Effect map of a requires check that had nothing to change."
+  [:map {:closed true}
+   [:kanban/requires-held [:map [:task-id :any] [:guarded? :boolean] [:requires-met :boolean]]]])
+
 (def FxMap
   "Effect map of a kanban handler. The soft commit is always present, except
-   in a refused claim (`ClaimRefused`), which writes nothing."
-  [:or ClaimRefused CommitFxMap])
+   in a refused claim (`ClaimRefused`), a refused card-triple guard
+   (`TripleRefused`) or a requires check with nothing to do (`RequiresHeld`),
+   which write nothing."
+  [:or ClaimRefused TripleRefused RequiresHeld CommitFxMap])
 
 (def DispatchPayload
   "Payload of a public kanban dispatch entry point."
@@ -295,6 +323,12 @@
    [:agent-id {:optional true} :any]
    [:owner {:optional true} :any]
    [:steal-claim? {:optional true} :any]
+   ;; the commit a move into done is judged on (card-triple evidence basis)
+   [:sha {:optional true} :any]
+   ;; per-phase agent profiles (phase-agents/PhaseAgents) and the optional
+   ;; reset-context flag a move records; both validated at their boundary.
+   [:phase-agents {:optional true} :any]
+   [:reset-context {:optional true} :any]
    [:directory {:optional true} [:maybe :string]]])
 
 (def Result

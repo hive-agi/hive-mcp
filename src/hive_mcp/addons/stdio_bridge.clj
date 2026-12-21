@@ -16,7 +16,8 @@
             [clojure.data.json :as json]
             [taoensso.timbre :as log]
             [malli.core :as m]
-            [hive-mcp.system.child-scope :as child-scope])
+            [hive-mcp.system.child-scope :as child-scope]
+            [propolis.core.jsonrpc :as jsonrpc])
   (:import [java.io BufferedReader InputStreamReader OutputStreamWriter BufferedWriter]
            [java.util.concurrent.atomic AtomicLong]
            [java.util.concurrent TimeUnit]))
@@ -42,10 +43,9 @@
    Returns parsed response map or throws on I/O failure."
   [^BufferedWriter writer ^BufferedReader reader ^AtomicLong id-counter method params]
   (let [id      (.getAndIncrement id-counter)
-        request (cond-> {"jsonrpc" "2.0"
-                         "id"      id
-                         "method"  method}
-                  params (assoc "params" params))
+        request (if params
+                  (jsonrpc/request id method params)
+                  (jsonrpc/request id method))
         line    (json/write-str request)]
     (locking writer
       (.write writer line)
@@ -64,9 +64,9 @@
      method - JSON-RPC method string
      params - Optional params map"
   [^BufferedWriter writer method params]
-  (let [notification (cond-> {"jsonrpc" "2.0"
-                              "method"  method}
-                       params (assoc "params" params))
+  (let [notification (if params
+                       (jsonrpc/notification method params)
+                       (jsonrpc/notification method))
         line         (json/write-str notification)]
     (locking writer
       (.write writer line)

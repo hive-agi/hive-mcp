@@ -52,6 +52,15 @@
    A :hive-agent-run owner has no :run-id until `arm` binds it."
   [:map [:kind :keyword]])
 
+(def Forwarded
+  "One `agent dispatch` addressed to a parked ling's id while its awaiter was
+   live: kept on the awaiter and handed to the successor at wake."
+  [:map
+   [:prompt :string]
+   [:at :int]
+   [:files {:optional true} [:maybe [:sequential :string]]]
+   [:priority {:optional true} [:maybe :string]]])
+
 (def Awaiter
   "One parked wait. :deadline is epoch ms or nil (wait forever). :prompt is
    the continuation the owner resumes with. :seen holds dedup values already
@@ -68,7 +77,9 @@
    [:seen {:optional true} [:maybe [:set :any]]]
    [:pending-wake {:optional true} [:maybe :map]]
    [:wake {:optional true} [:maybe :map]]
-   [:attempt {:optional true} [:maybe :int]]])
+   [:attempt {:optional true} [:maybe :int]]
+   [:forwarded {:optional true} [:maybe [:vector Forwarded]]]
+   [:successor {:optional true} [:maybe :string]]])
 
 (def Event
   "One event a source delivers: its source :type and its :data."
@@ -305,11 +316,44 @@
 (m/=> begin-wake [:=> [:cat Awaiter [:maybe :map]] Awaiter])
 
 (defn mark-woken
-  "`awaiter` woken: its resume is done. Pure."
-  [awaiter]
-  (assoc awaiter :status :woken))
+  "`awaiter` woken: its resume is done. `successor` (optional) is the name
+   of the ling the resumer started, kept so a dispatch sent to the parked
+   ling's old id can be redirected to it. Pure."
+  ([awaiter] (assoc awaiter :status :woken))
+  ([awaiter successor]
+   (cond-> (assoc awaiter :status :woken)
+     (and (string? successor) (seq successor)) (assoc :successor successor))))
 
-(m/=> mark-woken [:=> [:cat Awaiter] Awaiter])
+(m/=> mark-woken [:function
+                  [:=> [:cat Awaiter] Awaiter]
+                  [:=> [:cat Awaiter [:maybe :any]] Awaiter]])
+
+(def max-forwarded
+  "How many dispatches one awaiter keeps for its successor."
+  50)
+
+(defn can-forward?
+  "True when `awaiter` is parked (:armed, or :waking while its resume runs)
+   and has room to keep another forwarded dispatch. Pure."
+  [awaiter]
+  (boolean (and (contains? #{:armed :waking} (:status awaiter))
+                (< (count (:forwarded awaiter)) max-forwarded))))
+
+(m/=> can-forward? [:=> [:cat Awaiter] :boolean])
+
+(defn forwarded-section
+  "The text that hands the dispatches sent to the parked ling's id, while it
+   was parked, to its successor; \"\" when there are none. Pure."
+  [forwarded]
+  (if (empty? forwarded)
+    ""
+    (str "\n\nDispatches sent to you while you were parked (oldest first):"
+         (apply str (map-indexed (fn [i {:keys [prompt files]}]
+                                   (str "\n" (inc i) ". " prompt
+                                        (when (seq files) (str " [files: " (pr-str (vec files)) "]"))))
+                                 forwarded)))))
+
+(m/=> forwarded-section [:=> [:cat [:maybe [:sequential :map]]] :string])
 
 (defn cancel
   "`awaiter` cancelled, when it is still live; otherwise unchanged. A
@@ -338,7 +382,8 @@
   [awaiter payload]
   (str (or (:prompt awaiter) "You were parked on an awaiter and it woke.")
        "\n\nWake payload (awaiter " (:id awaiter) "):\n"
-       (pr-str payload)))
+       (pr-str payload)
+       (forwarded-section (:forwarded awaiter))))
 
 (def WakeEntry
   "One resume attempt as the registry's wake observer records it

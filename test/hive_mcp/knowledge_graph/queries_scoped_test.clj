@@ -18,7 +18,8 @@
             [hive-mcp.knowledge-graph.scope :as scope]
             [hive-mcp.knowledge-graph.store.datascript :as ds-store]
             [hive-mcp.knowledge-graph.store.harness :as harness]
-            [hive-spi.kg.protocol :as spi]))
+            [hive-spi.kg.protocol :as spi]
+            [hive-mcp.knowledge-graph.edges.queries :as edge-queries]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -39,7 +40,10 @@
   (entity [_ eid] (spi/entity delegate eid))
   (eids-by-attr [_ attr] (spi/eids-by-attr delegate attr))
   (query [_ q] (spi/query delegate q))
-  (query [_ q inputs] (spi/query delegate q inputs))
+  (query [_ q inputs]
+    (when (some #(and (seq? %) (= 'pull (first %))) q)
+      (swap! pulled into (first inputs)))
+    (spi/query delegate q inputs))
   (pull-entity [_ pattern eid]
     (swap! pulled conj eid)
     (spi/pull-entity delegate pattern eid)))
@@ -99,12 +103,17 @@
 ;; Reference: the former implementations, over every edge
 ;; =============================================================================
 
+(defn- all-edges-pulled
+  "The former full scan: every edge pulled, ascending by entity id."
+  []
+  (edge-queries/pull-edge-batch (sort (conn/eids-by-attr :kg-edge/id))))
+
 (defn- in-scope? [edge scope-set]
   (or (nil? (:kg-edge/scope edge)) (contains? scope-set (:kg-edge/scope edge))))
 
 (defn- old-subgraph [s]
   (let [scope-set (set (scope/visible-scope-tags s))
-        visible   (filter #(in-scope? % scope-set) (edges/get-all-edges))
+        visible   (filter #(in-scope? % scope-set) (all-edges-pulled))
         nodes     (set (concat (map :kg-edge/from visible) (map :kg-edge/to visible)))]
     {:nodes nodes :edges (vec visible)}))
 
@@ -127,7 +136,7 @@
     (filterv #(or (within (:kg-edge/from %)) (within (:kg-edge/to %))) visible)))
 
 (defn- old-orphans []
-  (let [all (edges/get-all-edges)]
+  (let [all (all-edges-pulled)]
     (set (keys (filter #(= 1 (val %))
                        (frequencies (concat (map :kg-edge/from all)
                                             (map :kg-edge/to all))))))))

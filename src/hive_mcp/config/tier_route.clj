@@ -9,8 +9,8 @@
      promote  `choose-route` is pure: a chain and the preflight answers in,
               {:route :skipped} out.
      port     the preflight is a 1-arg fn route -> nil (usable) or a reason
-              map. `default-preflight` composes the provider preflight
-              (secret configured, OpenRouter limit_remaining) with the
+              map. `default-preflight` composes the spawn-route slot's
+              preflight (secret configured, a credit limit) with the
               `credit-exhausted` marker a provider 402 records for a TTL.
      boundary `choose!` runs the port, keeps the per-tier route state and
               calls the notify port ONCE when a tier falls through to its
@@ -19,6 +19,7 @@
    A route is a model string as `agent spawn` takes it: a bare alias
    (\"opus\"), a full id, or \"<provider>:<model>\"."
   (:require [clojure.string :as str]
+            [hive-spi.agent.spawn-route.registry :as spawn-route]
             [hive-dsl.result :as r]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -30,13 +31,13 @@
 (def shipped-chains
   "Tier chains used when config.edn names none: cheap runs opus, frontier
    (review) runs claude-fable-5-2. Cheaper routes go IN FRONT in config, e.g.
-     [:ling :tiers :cheap] [\"venice:deepseek-v4-flash\"
-                            \"openrouter:deepseek/deepseek-v4-flash\" \"opus\"]
+     [:ling :tiers :cheap] [\"some-provider:cheap-model\"
+                            \"another-provider:cheap-model\" \"opus\"]
    Each is skipped by the preflight while its provider is unconfigured,
-   out of credit (OpenRouter limit_remaining) or under a recorded 402, and
-   taken again once funded with no further change. They are not shipped
-   here because Venice exposes no balance probe: an unfunded Venice key
-   would pass until something records its 402."
+   out of credit or under a recorded 402, and taken again once funded with
+   no further change. They are not shipped here because a key-only provider
+   exposes no balance probe: an unfunded key would pass until something
+   records its 402."
   {:cheap    ["opus"]
    :frontier ["claude-fable-5-2"]})
 
@@ -55,8 +56,9 @@
    [:fell-through? :boolean]])
 
 (defn route-provider
-  "The provider a route names by prefix (\"venice:x\" -> :venice), or nil for
-   a bare model (its provider is resolved later, by the spawn's routing)."
+  "The provider a route names by prefix (\"some-provider:x\" -> :some-provider),
+   or nil for a bare model (its provider is resolved later, by the spawn's
+   routing)."
   [route]
   (when (string? route)
     (when-let [[_ p] (re-matches #"([a-z][a-z0-9-]*):.+" route)]
@@ -150,12 +152,14 @@
   "The production preflight port: route -> nil or reason map. A route with no
    provider prefix passes (subscription routes authenticate in their own
    client). A prefixed route fails on a live 402 marker, then on the
-   provider preflight (secret missing, key rejected, limit_remaining <= 0)."
+   spawn-route slot's preflight (asked through
+   `hive-spi.agent.spawn-route.registry/preflight`, which resolves the
+   installed router on every call: secret missing, key rejected, rate limit).
+   Core names no vendor; with no router installed the Noop refuses nothing."
   [route]
   (when-let [provider (route-provider route)]
     (or (marker-refusal @exhausted provider (System/currentTimeMillis))
-        (r/rescue nil
-          ((requiring-resolve 'hive-mcp.agent.provider.preflight/refusal) provider)))))
+        (spawn-route/preflight (name provider)))))
 
 (m/=> default-preflight [:=> [:cat :any] [:maybe :map]])
 
@@ -165,11 +169,55 @@
     (when-let [getter (requiring-resolve 'hive-mcp.config.core/get-in-config)]
       (getter path))))
 
-(defn configured-chain
-  "The chain of TIER: config.edn [:ling :tiers <tier>], else the shipped one."
+(def ling-default-path
+  "Where the ling default lives: the route an unconfigured cheap tier runs."
+  [:agent-defaults :ling])
+
+(defn ling-default-route
+  "Pure: the route string of a ling default {:provider p :model m}:
+   \"p:m\", or m when no provider is named, nil when no model is."
+  [{:keys [provider model]}]
+  (let [txt (fn [v] (let [s (if (keyword? v) (name v) (some-> v str))]
+                      (when-not (str/blank? s) (str/trim s))))
+        p (txt provider) mdl (txt model)]
+    (cond (and p mdl) (str p ":" mdl)
+          mdl mdl)))
+
+(m/=> ling-default-route [:=> [:cat [:maybe :map]] [:maybe :string]])
+
+(defn chain-of
+  "Pure: TIER's chain and where it came from, given the config values
+   CONFIGURED ([:ling :tiers <tier>]) and LING-DEFAULT ([:agent-defaults
+   :ling]). A configured chain wins. An unconfigured :cheap tier runs the
+   ling default, the model an unnamed spawn runs (HIVE-FB-2 item 2): never
+   a shipped premium route the operator did not choose. Else the shipped
+   chain. Answers {:chain vec|nil :source :config|:ling-default|:shipped
+   :path [..]}."
+  [tier configured ling-default]
+  (if-let [c (->chain configured)]
+    {:chain c :source :config :path (conj config-path tier)}
+    (if-let [d (and (= :cheap tier) (ling-default-route ling-default))]
+      {:chain [d] :source :ling-default :path ling-default-path}
+      {:chain (get shipped-chains tier) :source :shipped :path nil})))
+
+(m/=> chain-of [:=> [:cat :keyword :any [:maybe :map]]
+                [:map [:chain [:maybe Chain]] [:source :keyword] [:path [:maybe vector?]]]])
+
+(defn configured-chain-source
+  "TIER's chain and its source, read from live config (see `chain-of`)."
   [tier]
-  (or (->chain (config-value (conj config-path tier)))
-      (get shipped-chains tier)))
+  (chain-of tier (config-value (conj config-path tier))
+            (let [d (config-value ling-default-path)] (when (map? d) d))))
+
+(m/=> configured-chain-source [:=> [:cat :keyword]
+                               [:map [:chain [:maybe Chain]] [:source :keyword]
+                                [:path [:maybe vector?]]]])
+
+(defn configured-chain
+  "The chain of TIER: config.edn [:ling :tiers <tier>], else for :cheap the
+   ling default ([:agent-defaults :ling]), else the shipped one."
+  [tier]
+  (:chain (configured-chain-source tier)))
 
 (m/=> configured-chain [:=> [:cat :keyword] [:maybe Chain]])
 
@@ -193,15 +241,20 @@
   "Choose the route of TIER. PORTS: {:chain vec (default configured-chain)
    :preflight fn (default default-preflight) :notify fn (event map -> any)
    :state atom (default route-state) :now-ms fn}. Answers the Choice plus
-   :tier and :chain; notify is called only on a transition."
+   :tier, :chain, :source (:config, :ling-default, :shipped or :given) and
+   :path (the config path the chain was read from); notify is called only on
+   a transition."
   ([tier] (choose! tier {}))
   ([tier {:keys [chain preflight notify state now-ms]
           :or {preflight default-preflight state route-state
                now-ms #(System/currentTimeMillis)}}]
-   (let [chain   (or chain (configured-chain tier))
+   (let [{src :source path :path :as found}
+         (if chain {:chain chain :source :given :path nil} (configured-chain-source tier))
+         chain   (:chain found)
          answers (into {} (map (fn [rt] [rt (preflight rt)])) chain)
-         choice  (assoc (choose-route chain answers) :tier tier :chain chain
-                        :at-ms (now-ms))
+         choice  (cond-> (assoc (choose-route chain answers) :tier tier :chain chain
+                                :source src :at-ms (now-ms))
+                   path (assoc :path path))
          prev    (get @state tier)]
      (swap! state assoc tier choice)
      (when-let [ev (and notify (transition prev choice))]

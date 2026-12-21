@@ -7,6 +7,9 @@
             [hive-test.isolation :as iso]
             [hive-mcp.isolation-methods]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-mcp.swarm.datascript.queries :as queries]
+            [hive-mcp.transport.delivery :as delivery]
+            [hive-agent.swarm.tools.agent.broadcast :as broadcast]
             [clojure.data.json :as json]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -93,6 +96,45 @@
       (is (string? (:task opts)))
       (is (= {:run-id "run-a" :prompt "go on"} (:resume ctx)))))
   (testing "a bare resume with no task also starts"
+    (let [b (hb/->backend :hive-agent)
+          [resp _] (spawn-headless b {:name "resume-bare-2" :resume {:run_id "run-a"}})]
+      (is (true? (:task-attached (json/read-str (:text resp) :key-fn keyword)))))))
+
+(deftest a-resume-with-no-task-is-collectable-and-reachable
+  (testing "the answer names the task id the run serves, and the backend gets the same id"
+    (let [b (hb/->backend :hive-agent)
+          [resp ctx] (spawn-headless b {:name "resume-collect" :parent "coordinator:2238473"
+                                        :_caller_id "coordinator:2238473"
+                                        :resume {:run_id "run-a"}})
+          opts (some-> (hb/calls-of b :spawn!) first second)
+          body (json/read-str (:text resp) :key-fn keyword)
+          id   (:agent-id body)]
+      (is (not (:isError resp)) (:text resp))
+      (is (some? ctx))
+      (is (re-matches #"task-\d+-.+" (str (:task-id body))) (:text resp))
+      (is (= (:task-id body) (:task-id opts)))
+      (testing "the registry row the answer names is a ling target for delivery"
+        (is (some? (queries/get-slave id)))
+        (is (= :ling (delivery/target-kind id))))
+      (testing "broadcast scope=children reaches the resumed ling"
+        (let [sent (atom [])
+              host {:all-slaves queries/get-all-slaves
+                    :dispatch (fn [i _] (swap! sent conj i)
+                                {:type "text" :text (json/write-str {:task-id "t"})})}
+              out (broadcast/handle-broadcast* host {:prompt "status?" :scope "children"
+                                                     :_caller_id "coordinator:2238473"})]
+          (is (not (:isError out)) (:text out))
+          (is (= [id] @sent))))))
+  (testing "a resume WITH a task is named by an id too"
+    (let [b (hb/->backend :hive-agent)
+          [resp _] (spawn-headless b {:name "resume-with-task" :task "go" :resume {:run_id "run-a"}})
+          body (json/read-str (:text resp) :key-fn keyword)]
+      (is (re-matches #"task-\d+-.+" (str (:task-id body))))))
+  (testing "a plain spawn has no task id either"
+    (let [b (hb/->backend :hive-agent)
+          [resp _] (spawn-headless b {:name "plain-no-resume" :task "go"})]
+      (is (nil? (:task-id (json/read-str (:text resp) :key-fn keyword))))))
+  (testing "a bare duplicate keeps the original check"
     (let [b (hb/->backend :hive-agent)
           [resp _] (spawn-headless b {:name "resume-bare" :resume {:run_id "run-a"}})]
       (is (true? (:task-attached (json/read-str (:text resp) :key-fn keyword)))))))

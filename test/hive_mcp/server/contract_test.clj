@@ -47,7 +47,9 @@
    :exempt {}})
 
 (deftest the-gate-is-not-vacuous
-  (is (= 83  (count (:universe (coverage/coverage {:paths batch-paths}))))))
+  ;; The legacy A2A gateway facade left this batch; its replacement seam lives
+  ;; in server.transport.a2a-mount and is covered by its focused suite.
+  (is (= 83 (count (:universe (coverage/coverage {:paths batch-paths}))))))
 
 (deftest every-server-contract-generates-both-sides
   (doseq [ns-sym '[hive-mcp.server.core hive-mcp.server.init hive-mcp.server.lifecycle

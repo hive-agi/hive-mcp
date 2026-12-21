@@ -241,6 +241,29 @@
 ;; Event System Initialization
 ;; =============================================================================
 
+(defn install-owner-liveness!
+  "Install hive-mcp's coordinator adapter into the hive-spi.worktree
+   IOwnerLiveness slot (hive-mcp.tools.kanban.owner-liveness). Called by
+   `load-extensions!` just before the extension loader mounts the addons,
+   on both boot paths (the Integrant :hive/extensions key and nrepl-init!),
+   and by that key's :discover :none branch, so an addon that installs its
+   own adapter (the swarm addon's ling and park-lineage adapter) wraps this
+   one. The order rests on this call position alone: system.edn has no
+   :hive/events edge to :hive/extensions, and nothing else may install into
+   the slot before load-extensions! runs. The answers do not depend on that
+   order: each adapter answers what it knows and asks the one below for the
+   rest, and a re-install replaces this adapter where it sits in the chain.
+   Non-fatal: without it every coordinator reads :unknown, which removes
+   nothing."
+  []
+  (result/rescue-log "install-owner-liveness!" nil
+                 (when-let [install! (requiring-resolve 'hive-mcp.tools.kanban.owner-liveness/install!)]
+                   (install!)
+                   (log/info "owner liveness: coordinator adapter installed")
+                   nil)))
+
+(m/=> install-owner-liveness! [:=> [:cat] :nil])
+
 (defn init-events!
   "Initialize hive-events system (re-frame inspired event dispatch).
    EVENTS-01: Event system must init after hooks but before channel."
@@ -520,7 +543,9 @@
 (defn- build-swarm-bootstrap
   "Construct the configured ISwarmBootstrap.
    Honors explicit opts, falling back to `services.swarm-sync.source` in
-   config.edn (default :emacs for backwards compatibility)."
+   config.edn. The shipped default is `:datahike` when the durable backend is
+   on the classpath, else `:none` — never `:emacs`, which is opt-in through
+   config for a host whose editor really is the swarm's source of truth."
   [opts]
   (bootstrap-factory/make-bootstrap
    opts
@@ -892,6 +917,8 @@
    Ends with the multi-dispatch coherence check over the served surface
    (claims applied), WARN-only."
   []
+  ;; before any addon mounts: see install-owner-liveness!
+  (install-owner-liveness!)
   (result/rescue-log "load-extensions!" nil
                  (require 'hive-mcp.extensions.loader)
                  (let [load-fn (resolve 'hive-mcp.extensions.loader/load-extensions!)]

@@ -25,7 +25,8 @@
     hive-mcp.tools.kanban.port hive-mcp.tools.kanban.predicates
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
-    hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief])
+    hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief
+    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -37,8 +38,38 @@
     ;; gather-board, caller-section, cached-board
     ;; 145 = 140 + RS2-I2: card-brief triple-lines, dag-prompt,
     ;; rules-section, report-line, render
-    (is (= 145 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 145 (count (:covered report))))))
+    ;; 144 = 145 - filters/->instant: hive-schemas 0.2.5's scanner reads
+    ;; `(defn ^:private ...)` as private (0.2.2 looked only at the head), and
+    ;; ->instant is a private var. Its m/=> contract stays.
+    ;; 149 = 144 + HYGIENE-C6: effects card-done-payload; owner-liveness
+    ;; coordinator-status, adapter?, liveness, install!
+    ;; 150 = 149 + C6 fix round 2: effects publish-card-done! (the publish
+    ;; moved out of the fx runner, after the commit)
+    ;; 174 = 150 + CBC-CARD-TRIPLE-IMPL: triple (22 public defns: enabled?,
+    ;; claim-gated?, withdrawal-step, evidence-basis, requires-of,
+    ;; establishes-of, declares?, tag-facts, entry-facts, established?,
+    ;; evidence-state, default-ports, card-evidence, requires-state, read-ctx,
+    ;; holder-verdict?, required-rules, refusal, close-content, relevant?,
+    ;; ctx-for, register!) + events requires-check-fx, dispatch-requires-check!
+    ;; 191 = 174 + CBC-CARD-TRIPLE-ON: triple evidence-tag?, writer-of;
+    ;; triple-attest evidence-writers, attested, record-writer; triple-decl
+    ;; declaration-problems, declaration-refusal, triple-edit,
+    ;; apply-triple-edit, with-triple-edit, dependents, register!;
+    ;; requires-check open-dependents, reopened?, after-commit!; events
+    ;; after-commit, triple-off-error
+    ;; 207 = 198 + KANBAN-IMAGES: attachments (attachments-of, listing,
+    ;; with-attachment, without-attachment, attachments-fx, register!,
+    ;; attach!, detach!, live-store-fn)
+    ;; 221 = 207 + L1216-PHASE-AGENTS: 9 in phase-agents (normalize, valid?,
+    ;; explain, shape, profile-ref?, ref-of, declared, agent-for, phases),
+    ;; card-brief phase-agents-lines, predicates coerce-flag, events
+    ;; invalid-phase-agents-error, invalid-reset-context-error and
+    ;; reset-context-clear?. The snake/kebab param readers
+    ;; (phase-agents-param, reset-context-param) live on
+    ;; hive-mcp.tools.memory-kanban, which this gate does not walk (it covers
+    ;; src/hive_mcp/tools/kanban only); they carry m/=> contracts too.
+    (is (= 221 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 221 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

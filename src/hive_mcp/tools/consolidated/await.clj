@@ -17,6 +17,10 @@
             [hive-mcp.await.resumers.hive-agent-run]
             [hive-mcp.await.resumers.session]
             [hive-mcp.await.sources.manual :as manual]
+            [hive-mcp.await.sources.poll :as poll]
+            [hive-mcp.await.sources.sql-predicate]
+            [hive-mcp.await.sources.k8s-log-regex]
+            [hive-mcp.await.sources.prom-predicate]
             [hive-mcp.channel.audience :as audience]
             [hive-mcp.nats.inbox :as inbox]
             [hive-mcp.tools.core :as tc :refer [mcp-json mcp-error]]
@@ -207,7 +211,8 @@
          flt    (default-filter source (not-empty (keyword-keys (:filter params))) owner)
          dedup  (->kw (:dedup_key params))
          deadline (->long (:deadline params))
-         timeout  (->long (:timeout_ms params))]
+         timeout  (->long (:timeout_ms params))
+         poll-ms  (->long (:poll_ms params))]
      (cond
        (nil? (:kind owner))
        (r/err :await/bad-request {:message "await create: pass `owner` {kind ...} or `owner_kind`"})
@@ -218,9 +223,17 @@
        (and (some? (:timeout_ms params)) (not (and timeout (pos? timeout))))
        (r/err :await/bad-request {:message "await create: timeout_ms must be a positive integer"})
 
+       (and (some? (:poll_ms params)) (not (and poll-ms (pos? poll-ms))))
+       (r/err :await/bad-request {:message "await create: poll_ms must be a positive integer"})
+
+       (and (some? (:spec params)) (not (map? (:spec params))))
+       (r/err :await/bad-request {:message "await create: spec must be an object"})
+
        :else
        (r/ok (cond-> {:owner owner
-                      :subscription {:type source :filter flt :dedup-key dedup}
+                      :subscription (cond-> {:type source :filter flt :dedup-key dedup}
+                                      (map? (:spec params)) (assoc :spec (poll/kw-keys (:spec params)))
+                                      poll-ms (assoc :poll-ms poll-ms))
                       :prompt (blank->nil (:prompt params))}
                (blank->nil (:id params)) (assoc :id (str (:id params)))
                deadline (assoc :deadline deadline)
@@ -294,26 +307,62 @@
 
 (m/=> handle-arm [:=> [:cat [:maybe :map]] tc/McpResponse])
 
+(def ^:private default-list-limit 50)
+
+(defn list-selection
+  "The awaiters a `list` call answers, newest first, as
+   {:awaiters [...] :total n :truncated? bool}. Pure.
+
+   Bounded by default: only LIVE awaiters (pending, armed, waking), at most
+   `limit` (default 50). An explicit `status` names one status (done ones
+   included); `include_done` true lifts the live-only default. `ling_id`,
+   `parent` and `owner_kind` narrow by owner. A full dump of every awaiter
+   ever created ran past 1 MB and hid the one record the caller needed
+   (friction 20261207093637-6371f7f3)."
+  [awaiters params]
+  (let [status   (->kw (:status params))
+        done?    (true? (->bool (:include_done params)))
+        ling     (blank->nil (:ling_id params))
+        parent   (blank->nil (:parent params))
+        kind     (->kw (:owner_kind params))
+        limit    (let [l (->long (:limit params))] (if (and l (pos? l)) l default-list-limit))
+        matching (cond->> awaiters
+                   status          (filter #(= status (:status %)))
+                   (and (not status) (not done?)) (filter domain/live?)
+                   ling            (filter #(= ling (get-in % [:owner :ling-id])))
+                   parent          (filter #(= parent (get-in % [:owner :parent])))
+                   kind            (filter #(= kind (get-in % [:owner :kind]))))
+        sorted   (sort-by #(- (long (or (:created %) 0))) matching)]
+    {:awaiters   (vec (take limit sorted))
+     :total      (count sorted)
+     :truncated? (> (count sorted) limit)}))
+
+(m/=> list-selection [:=> [:cat [:sequential :map] [:maybe :map]] :map])
+
 (defn handle-list
-  "Every awaiter (or only those with `status` pending|armed|waking|woken|
-   cancelled), plus the registered sources and owner kinds, and the resume
+  "Awaiters, bounded: live ones only unless `status` or `include_done` says
+   otherwise, newest first, at most `limit` (default 50); filters `status`
+   pending|armed|waking|woken|cancelled, `ling_id`, `parent`, `owner_kind`
+   (see list-selection). Answers :count (returned), :total (matching) and
+   :truncated?, plus the registered sources and owner kinds, and the resume
    result of each woken or waking one."
   [params]
   (run-verb "list"
             (fn []
-              (let [reg    (current-registry)
-                    status (->kw (:status params))
-                    as     (cond->> (registry/awaiters reg)
-                             status (filter #(= status (:status %))))]
-                {:awaiters (mapv (fn [a]
-                                   (cond-> a
-                                     (contains? #{:woken :waking} (:status a))
-                                     (assoc :resume (registry/resume-result reg (:id a)))))
-                                 as)
-                 :count    (count as)
-                 :sources  (ports/known-sources)
-                 :resumers (ports/known-resumers)
-                 :statuses domain/statuses}))))
+              (let [reg (current-registry)
+                    {:keys [awaiters total truncated?]}
+                    (list-selection (registry/awaiters reg) params)]
+                {:awaiters   (mapv (fn [a]
+                                     (cond-> a
+                                       (contains? #{:woken :waking} (:status a))
+                                       (assoc :resume (registry/resume-result reg (:id a)))))
+                                   awaiters)
+                 :count      (count awaiters)
+                 :total      total
+                 :truncated? truncated?
+                 :sources    (ports/known-sources)
+                 :resumers   (ports/known-resumers)
+                 :statuses   domain/statuses}))))
 
 (m/=> handle-list [:=> [:cat [:maybe :map]] tc/McpResponse])
 
@@ -344,30 +393,52 @@
 
 (m/=> addressed-data [:=> [:cat :map [:maybe :map]] :map])
 
+(defn fire-refusal
+  "Why a fire is refused before it is sent, or nil. A fire is addressed
+   either to one awaiter (`id`, or its alias `awaiter_id`) or, as a
+   broadcast, to filtered awaiters by `data`. A fire with neither used to
+   be offered to EVERY filtered awaiter on the host, including other lanes'
+   (friction 20261120023517-4c10b52a: the caller passed `agent_id`, which
+   names the caller and not an awaiter, so the fire went out as a broadcast
+   and the response listed foreign awaiters as offered). Pure."
+  [id data]
+  (when (and (nil? id) (empty? data))
+    (str "await fire: name the awaiter with `id` (the id from your own park line),"
+         " or address a ling with data.to=<ling_id>. A fire with no id and no data"
+         " would be offered to every filtered awaiter on this host, other lanes'"
+         " included. `agent_id` names the caller, not an awaiter.")))
+
+(m/=> fire-refusal [:=> [:cat [:maybe :string] :map] [:maybe :string]])
+
 (defn handle-fire
   "Inject one :manual event with `data` (an object, default {}) into the
-   awaiter `id` (its filter :to is filled in when `data` names none, see
-   addressed-data), or, when no id is given, into every listening :manual
-   awaiter that has a filter; each awaiter's filter and dedup decide whether
-   it wakes. An awaiter with no filter hears only a fire naming its id. Answers
-   the ids offered the event and the ids that woke, with their resume
-   results. An :armed awaiter wakes; a :pending one RECORDS the wake."
+   awaiter `id` (alias `awaiter_id`; its filter :to is filled in when `data`
+   names none, see addressed-data), or, when no id is given, into every
+   listening :manual awaiter that has a filter; a fire naming neither an id
+   nor any data is refused (see fire-refusal). Each awaiter's
+   filter and dedup decide whether it wakes. An awaiter with no filter hears
+   only a fire naming its id. Answers the ids offered the event and the ids
+   that woke, with their resume results. An :armed awaiter wakes; a :pending
+   one RECORDS the wake."
   [params]
   (run-verb "fire"
             (fn []
               (let [reg     (current-registry)
-                    id      (blank->nil (:id params))
-                    data    (addressed-data (or (keyword-keys (:data params)) {})
-                                            (when id (registry/lookup reg id)))
-                    before  (set (map :id (filter domain/live? (registry/awaiters reg))))
-                    offered (manual/fire! data id)
-                    status  (fn [wid] (:status (registry/lookup reg wid)))
-                    woke    (filterv #(contains? #{:woken :waking} (status %)) offered)]
-                {:offered offered
-                 :woke    (mapv (fn [w] {:id w :resume (registry/resume-result reg w)})
-                                (filter before woke))
-                 :pending (mapv (fn [w] {:id w :pending-wake (:pending-wake (registry/lookup reg w))})
-                                (filter #(= :pending (status %)) offered))}))))
+                    id      (or (blank->nil (:id params)) (blank->nil (:awaiter_id params)))
+                    raw     (or (keyword-keys (:data params)) {})
+                    refusal (fire-refusal id raw)]
+                (if refusal
+                  (r/err :await/bad-request {:message refusal})
+                  (let [data    (addressed-data raw (when id (registry/lookup reg id)))
+                        before  (set (map :id (filter domain/live? (registry/awaiters reg))))
+                        offered (manual/fire! data id)
+                        status  (fn [wid] (:status (registry/lookup reg wid)))
+                        woke    (filterv #(contains? #{:woken :waking} (status %)) offered)]
+                    {:offered offered
+                     :woke    (mapv (fn [w] {:id w :resume (registry/resume-result reg w)})
+                                    (filter before woke))
+                     :pending (mapv (fn [w] {:id w :pending-wake (:pending-wake (registry/lookup reg w))})
+                                    (filter #(= :pending (status %)) offered))}))))))
 
 (m/=> handle-fire [:=> [:cat [:maybe :map]] tc/McpResponse])
 
@@ -380,7 +451,7 @@
 
 (def tool-def
   {:name "await"
-   :description "Park on an event instead of polling: create (a PENDING awaiter: source, filter, deadline, continuation prompt, owner; then end your run parked with awaiter_id — it arms when the park is observed and a wake arriving before then is recorded, not lost), arm (id, run_id?: promote a pending awaiter now, the same promotion hive-agent's park performs), list (awaiters, sources, owner kinds), cancel (id), fire (inject a manual event: id?, data; without id only FILTERED awaiters hear it, so address a ling with data.to=<ling_id>)."
+   :description "Park on an event instead of polling: create (a PENDING awaiter: source, filter, deadline, continuation prompt, owner; then end your run parked with awaiter_id — it arms when the park is observed and a wake arriving before then is recorded, not lost), arm (id, run_id?: promote a pending awaiter now, the same promotion hive-agent's park performs), list (live awaiters, newest first, default 50; filters status, include_done, limit, ling_id, parent, owner_kind; the answer carries total and truncated?), cancel (id), fire (inject a manual event: id?, data; without id only FILTERED awaiters hear it, so address a ling with data.to=<ling_id>)."
    :inputSchema {:type "object"
                  :properties {"owner"      {:type "object" :description "[await create] Who resumes on the wake: {kind, ...}; kind hive-agent-run takes cwd plus the authority to inherit"}
                               "owner_kind" {:type "string" :description "[await create] Flat alias for owner.kind: hive-agent-run (a parked ling, resumed by a successor), session (an app coordinator session: the wake is sent to its hive inbox and journaled; armed at create), journal (nobody resumed, the wake is only journaled; armed at create)"}
@@ -401,11 +472,17 @@
                               "token_budget" {:type "integer" :description "[await create] Context-reconstruction budget of the successor"}
                               "time_budget_ms" {:type "integer" :description "[await create] Wall-clock budget of the successor"}
                               "max_budget_usd" {:type "number" :description "[await create] Spend cap of the successor"}
-                              "source"     {:type "string" :description "[await create] Event source type (default manual)"}
+                              "source"     {:type "string" :description "[await create] Event source type: manual (default), sql-predicate (NEEDS ADDON hive.await-sql; poll one read-only SQL query: spec {connection_ref k8s:<ns>/<secret>/<key>|vault:<row> (operator-allowlisted), query with $1.., params [..] (ids, never secrets), predicate {kind exists|count|scalar, op, value, column?}, dialect?, row_cap?, statement_timeout_ms?, sample_rows? (default 0)}), k8s-log-regex (poll kubectl logs of an allowlisted namespace: spec {namespace, pod|selector, container?, context?, regex, lookback_ms?, tail?}), prom-predicate (poll PromQL on a configured target: spec {query, op, threshold, match any|all, target?}). Specs are closed (unknown keys refused). Polling sources REQUIRE a deadline or timeout_ms"}
+                              "spec"       {:type "object" :description "[await create] Source-specific spec of a polling source (see source)"}
+                              "poll_ms"    {:type "integer" :description "[await create] Poll interval of a polling source (minimum: sql-predicate 30000, k8s-log-regex and prom-predicate 10000)"}
                               "filter"     {:type "object" :description "[await create] Every key must equal the event data's value. Default for a manual awaiter naming ling_id: {to: <ling_id>}; an awaiter with no filter wakes only on a fire naming its id"}
                               "dedup_key"  {:type "string" :description "[await create] Event data key whose value never wakes twice"}
                               "timeout_ms" {:type "integer" :description "[await create] Wake with reason timeout after this long"}
                               "deadline"   {:type "integer" :description "[await create] Absolute deadline, epoch ms"}
-                              "data"       {:type "object" :description "[await fire] The manual event's data"}}}})
+                              "data"       {:type "object" :description "[await fire] The manual event's data"}
+                              "awaiter_id" {:type "string" :description "[await fire] Alias for id: the one awaiter the event is addressed to. A fire with no id and no data is refused"}
+                              "status"     {:type "string" :description "[await list] Only awaiters in this status: pending|armed|waking|woken|cancelled (default: live ones only)"}
+                              "include_done" {:type "boolean" :description "[await list] Also list woken and cancelled awaiters (default false)"}
+                              "limit"      {:type "integer" :description "[await list] Newest first, at most this many (default 50); the answer carries total and truncated?"}}}})
 
 (def tools [tool-def])

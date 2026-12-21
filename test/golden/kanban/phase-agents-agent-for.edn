@@ -1,0 +1,8 @@
+{:inline-from-field {:model :opus},
+ :inline-plan {:provider :anthropic, :model :opus, :effort :high},
+ :malformed-field nil,
+ :nil-phase nil,
+ :no-phase-agents nil,
+ :ref-review #:profile{:ref :card-reviewer},
+ :string-phase {:provider :anthropic},
+ :undeclared-phase nil}

@@ -123,6 +123,55 @@
         (is (:isError (await-tool/handle-arm {})))
         (is (:isError (await-tool/handle-create {:owner_kind "no-such-kind"})))))))
 
+(deftest list-is-bounded-by-default
+  ;; friction 20261207093637-6371f7f3: an unfiltered list answered every
+  ;; awaiter ever made (880 rows, over 1 MB).
+  (with-temp-registry
+    (fn [_reg]
+      (doseq [i (range 5)]
+        (await-tool/handle-create {:id (str "l" i) :owner_kind "verb-stub" :ling_id (str "ling-" (mod i 2))}))
+      (await-tool/handle-cancel {:id "l0"})
+      (testing "live only, with total and truncated?"
+        (let [b (body (await-tool/handle-list {}))]
+          (is (= 4 (:count b)))
+          (is (= 4 (:total b)))
+          (is (false? (:truncated? b)))
+          (is (not-any? #{"cancelled"} (map :status (:awaiters b))))))
+      (testing "include_done lifts the live-only default"
+        (is (= 5 (:count (body (await-tool/handle-list {:include_done true}))))))
+      (testing "an explicit status names it"
+        (is (= ["l0"] (mapv :id (:awaiters (body (await-tool/handle-list {:status "cancelled"})))))))
+      (testing "limit truncates and says so"
+        (let [b (body (await-tool/handle-list {:limit 2}))]
+          (is (= 2 (:count b)))
+          (is (= 4 (:total b)))
+          (is (true? (:truncated? b)))))
+      (testing "ling_id narrows by owner"
+        (is (= #{"l1" "l3"}
+               (set (map :id (:awaiters (body (await-tool/handle-list {:ling_id "ling-1"}))))))))
+      (testing "newest first"
+        (let [as [{:id "a" :created 1 :status :armed} {:id "b" :created 3 :status :armed}
+                  {:id "c" :created 2 :status :armed}]]
+          (is (= ["b" "c" "a"] (mapv :id (:awaiters (await-tool/list-selection as {}))))))))))
+
+(deftest fire-with-no-address-is-refused
+  ;; friction 20261120023517-4c10b52a: a fire naming neither an awaiter nor
+  ;; any data was a broadcast to every filtered awaiter on the host.
+  (with-temp-registry
+    (fn [_reg]
+      (await-tool/handle-create {:id "o1" :owner_kind "verb-stub" :ling_id "other-lane"})
+      (await-tool/handle-arm {:id "o1" :run_id "run-o1"})
+      (testing "agent_id names the caller, not an awaiter: refused, nothing offered"
+        (let [r (await-tool/handle-fire {:agent_id "my-lander-awaiter"})]
+          (is (:isError r))
+          (is (re-find #"name the awaiter" (:text r)))))
+      (testing "awaiter_id is an alias of id"
+        (let [r (await-tool/handle-fire {:awaiter_id "o1"})]
+          (is (not (:isError r)))
+          (is (= ["o1"] (:offered (body r))))))
+      (testing "a broadcast with data still works"
+        (is (not (:isError (await-tool/handle-fire {:data {"to" "nobody"}}))))))))
+
 (deftest arm-answers-before-the-wake-is-woken
   ;; CI flake 2026-11-25 (verb_test.clj:93): arm! hands the wake to the
   ;; resume executor and returns, so a list read right after arm can see the

@@ -206,21 +206,32 @@
 
 (def ReadyTask
   "One ready task find-ready-tasks answers. :routing is what the card asks the
-   spawn router for (task-routing), present only when it asks for something."
+   spawn router for (task-routing), present only when it asks for something.
+   :requires and :establishes are the card's CBC triple, present only when
+   the card declares them; the DAG prompt renders them."
   [:map [:task-id :any] [:title :any] [:description :any] [:role :any]
    [:routing {:optional true} TaskRouting]
+   [:requires {:optional true} :any] [:establishes {:optional true} :any]
    [:deps [:set :any]] [:dep-count [:int {:min 0}]]])
 
 (defn- card-routing
   "task-routing of a board ROW. A slim board row may not carry the plan step's
-   :context, so a row that names nothing is read again as the full card
-   (through the kanban port, rescued) before concluding the card asks for no
-   routing."
-  [row]
+   :context, so a row that names nothing is read from FULL, the full card (a
+   delay over the kanban port, rescued), before concluding the card asks for
+   no routing."
+  [row full]
   (let [from-row (task-routing row)]
     (if (or (seq from-row) (contains? row :context))
       from-row
-      (task-routing (get-kanban-task (:id row))))))
+      (task-routing @full))))
+
+(defn- card-triple
+  "The :requires / :establishes a card declares, only the non-empty ones. A
+   slim board row carries neither, so a row without them is read from FULL,
+   the full card (a delay over the kanban port, rescued)."
+  [row full]
+  (let [src (if (or (contains? row :requires) (contains? row :establishes)) row @full)]
+    (into {} (filter (comp seq val)) (select-keys src [:requires :establishes]))))
 
 (def LingOutcome [:enum :succeeded :failed])
 
@@ -279,13 +290,16 @@
                    (when-not (set? deps)
                      (log/warn "DAGWaves: dependencies of" task-id "unreadable; not ready this tick"))
                    (when all-deps-done?
-                     (let [routing (card-routing task)]
-                       (cond-> {:task-id task-id
-                                :title   (:title task)
-                                :description (:description task)
-                                :role    (task-role task)
-                                :deps    deps
-                                :dep-count (count deps)}
+                     (let [full    (delay (get-kanban-task task-id))
+                           routing (card-routing task full)
+                           triple  (card-triple task full)]
+                       (cond-> (merge {:task-id task-id
+                                       :title   (:title task)
+                                       :description (:description task)
+                                       :role    (task-role task)
+                                       :deps    deps
+                                       :dep-count (count deps)}
+                                      triple)
                          (seq routing) (assoc :routing routing)))))))
          vec))))
 

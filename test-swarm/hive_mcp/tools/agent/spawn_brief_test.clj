@@ -9,6 +9,7 @@
             [hive-mcp.agent.ling.spawn :as ling-spawn]
             [hive-mcp.agent.ling.headless-registry :as hreg]
             [hive-mcp.extensions.registry :as ext]
+            [hive-mcp.tools.consolidated.workflow.spawn :as w-spawn]
             [hive-dsl.result :as r]
             [clojure.string :as str]
             [hive-test.isolation :as iso]
@@ -86,7 +87,7 @@
 
 (def ^:private card
   {:id card-id :title "[RS2] card as brief" :status "todo" :priority "high"
-   :description "Do the card's work."})
+   :tags ["kanban" "todo"] :description "Do the card's work."})
 
 (defn- with-card-world*
   "Run F with a recording kanban port seeded with CARDS, a KG port answering
@@ -101,7 +102,7 @@
     (try
       (kport/install! stub)
       (binding [spawn/*card-edges*      (fn [_] edges)
-                spawn/*memory-entry*    (fn [id] (get entries id))
+                spawn/*card-plans*      (fn [_ _] (vals entries))
                 ling-spawn/*card-retag!* (or retag (fn [p] (swap! log conj p) (r/ok {})))]
         (f log))
       (finally
@@ -111,7 +112,7 @@
             (hive-spi.kanban.registry/unregister! p)))))))
 
 (def ^:private plan-entry
-  {:id "plan-1" :type "plan"
+  {:id "plan-1" :type "plan" :tags ["plan" (str "plan-task:" card-id)]
    :content "# P\n\n## Rules for every card of this plan\n- Port 7910 is the operator's.\n\n## Next\n"})
 
 (def ^:private card-edges
@@ -213,3 +214,30 @@
           (finally
             (ext/deregister! :spawn/card-brief)
             (when before (ext/register! :spawn/card-brief before))))))))
+
+(deftest forge-spark-sends-one-brief-on-a-card
+  ;; RS2-F1 S2: spark! spawns through the REAL handle-spawn (stub backend).
+  ;; The spawn answers brief-source "card", so the ling starts on the card
+  ;; brief and forge sends no second prompt; the card is still marked
+  ;; in progress.
+  (with-card-world* {:cards [card]}
+    (fn [_]
+      (let [b         (hb/->backend :hive-agent)
+            dispatches (atom [])
+            kanban    (atom [])]
+        (hb/with-backend :hive-agent b
+          (let [out (w-spawn/spark!
+                     {:directory "/tmp/spawn-brief" :spawn_mode "headless" :max_slots 1
+                      :model "venice:test-model" :tasks [card]}
+                     {:await-ready-fn (fn [id _] {:ready? true :slave {:slave/id id}})
+                      :send-prompt-fn (fn [p] (swap! dispatches conj p) {:text "{}"})
+                      :kanban-fn      (fn [p] (swap! kanban conj p) nil)
+                      :agents-fn      (constantly [])
+                      :project-id-fn  (constantly "p")})]
+            (is (= 1 (:count out)) (pr-str out))
+            (is (= 1 (count (hb/calls-of b :spawn!))) "one spawn")
+            (is (str/includes? (-> (hb/calls-of b :spawn!) first second :task)
+                               "Kanban card card-rs2 is your brief."))
+            (is (empty? (hb/calls-of b :dispatch!)) "no backend dispatch")
+            (is (empty? @dispatches) "forge sends no second brief")
+            (is (= [card-id] (map :task_id @kanban)) "the card is still marked in progress")))))))
