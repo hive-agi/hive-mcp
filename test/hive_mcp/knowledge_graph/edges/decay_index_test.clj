@@ -37,7 +37,15 @@
     (swap! counts update :eids-by-attr inc)
     (spi/eids-by-attr delegate attr))
   (query [_ q] (swap! counts update :query inc) (spi/query delegate q))
-  (query [_ q inputs] (swap! counts update :query inc) (spi/query delegate q inputs))
+  (query [_ q inputs]
+    ;; A read bound to entity ids (`pull-edge-batch` reads a batch of edges
+    ;; by id in one query) touches exactly those entities: it counts as
+    ;; pulling them, not as a Datalog scan.
+    (let [bound (first inputs)]
+      (if (and (sequential? bound) (seq bound) (every? int? bound))
+        (swap! counts update :pulled into bound)
+        (swap! counts update :query inc)))
+    (spi/query delegate q inputs))
   (pull-entity [_ pattern eid]
     (swap! counts update :pulled conj eid)
     (spi/pull-entity delegate pattern eid))
@@ -127,10 +135,10 @@
 (deftest decay-cycle-on-10k-edges-touches-o-limit-entities
   (seed-edges! 10000)
   (let [limit 100]
-    (testing "before: the old fetch pulls every edge"
-      (reset-counts!)
-      (old-candidates {:limit limit})
-      (is (= 10000 (count (:pulled (counts))))))
+    (testing "before: the old fetch reads every edge"
+      ;; get-all-edges walks the AEVT index of the store's snapshot, which
+      ;; the recording store does not see, so the contrast is the row count.
+      (is (= 10000 (count (queries/get-all-edges)))))
     (testing "after: the decay cycle reads the index and pulls only the chosen edges"
       (reset-counts!)
       (let [tally (decay/decay-unverified-edges! {:limit limit})

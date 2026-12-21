@@ -96,7 +96,19 @@
     :fix     "fix ~/.config/hive-mcp/model-matrix.edn so it reads and validates"}
    :matrix-stale
    {:symptom "every spawn asks the operator (spawn-model guard: matrix stale)"
-    :fix     "review the model matrix and bump :matrix/updated-at"}))
+    :fix     "review the model matrix and bump :matrix/updated-at"}
+   :seed-not-seeded
+   {:symptom "catchup and memory search return nothing about how hive works"
+    :fix     "run `memory seed` (idempotent; `memory seed dry_run=true` shows what it writes)"}
+   :seed-diverged
+   {:symptom "memory holds an older or partial copy of hive's shipped guidance"
+    :fix     "run `memory seed`: it adds what is missing and updates untouched entries, keeping your edits and tags"}
+   :seed-store-down
+   {:symptom "memory seed and catchup fail: the memory store does not answer"
+    :fix     "start the memory store (e.g. Milvus), then run `memory seed`"}
+   :no-memory-store
+   {:symptom "memory commands answer that no store is configured"
+    :fix     "configure a memory backend in config.edn, restart hive-mcp, then run `memory seed`"}))
 
 ;;; ----------------------------------------------------------------- schemas
 
@@ -114,7 +126,10 @@
    [:shipped-tiers [:map-of :keyword [:vector :string]]]
    [:editor {:optional true} [:map [:emacs-up? :boolean] [:vessels [:vector :any]]
                               [:editor-services {:optional true} [:vector :any]]]]
-   [:matrix {:optional true} [:maybe :map]]])
+   [:matrix {:optional true} [:maybe :map]]
+   ;; hive-mcp.memory.seed/seed-state, or {:state :no-store} when no memory
+   ;; store is configured; absent when the seed namespace is not loadable.
+   [:seed {:optional true} [:maybe [:map [:state :keyword]]]]])
 
 ;;; ----------------------------------------------------------------- promote
 
@@ -269,9 +284,43 @@
                               :editor-free (get editor-free-alternative port)}))))
                  (sort-by :port) vec)}))
 
+(defn seed-report
+  "Pure: the seed section of the report: where memory stands against the
+   shipped seed pack, and the command that fixes it. SEED is the Facts
+   :seed value (nil when it could not be read)."
+  [seed]
+  (if (nil? seed)
+    {:state :unknown :note "the seed pack namespace is not loadable; nothing to compare"}
+    (let [st (:state seed)]
+      (cond-> (select-keys seed [:state :pack/version :stored-versions :missing :outdated :edited :error])
+        (#{:not-seeded :diverged :store-down :no-store} st)
+        (assoc :fix (get-in problem-catalog [(case st
+                                               :not-seeded :seed-not-seeded
+                                               :diverged   :seed-diverged
+                                               :store-down :seed-store-down
+                                               :no-store   :no-memory-store)
+                                              :fix]))))))
+
+(defn seed-problems
+  "Pure: the problem SEED (Facts :seed) raises, if any."
+  [seed]
+  (case (:state seed)
+    :not-seeded [(problem :seed-not-seeded
+                          (str "memory holds none of the shipped seed pack v" (:pack/version seed)))]
+    :diverged   [(problem :seed-diverged
+                          (str "the seed pack v" (:pack/version seed) " differs from memory"
+                               (when (seq (:missing seed)) (str "; missing: " (str/join ", " (:missing seed))))
+                               (when (seq (:outdated seed)) (str "; older text: " (str/join ", " (:outdated seed))))
+                               (when (seq (:stored-versions seed))
+                                 (str "; memory holds pack version " (str/join ", " (:stored-versions seed))))))]
+    :store-down [(problem :seed-store-down
+                          (str "the memory store did not answer the seed check: " (:error seed)))]
+    :no-store   [(problem :no-memory-store "no memory store is configured, so nothing is seeded")]
+    []))
+
 (defn problems
   "Pure: every problem found in the report sections, each with its fix."
-  [{:keys [backends matrix editor]}
+  [{:keys [backends matrix editor seed]}
    {:keys [spawn tiers editor-view providers-view]}]
   (let [emacs-up? (boolean (:emacs-up? editor))
         configured (get-in spawn [:backend :configured])]
@@ -313,7 +362,8 @@
       (when (:invalid matrix)
         [(problem :matrix-invalid "the model matrix does not read or validate")])
       (when (:stale? matrix)
-        [(problem :matrix-stale (str "the model matrix is " (:age-days matrix) " days old"))])))))
+        [(problem :matrix-stale (str "the model matrix is " (:age-days matrix) " days old"))])
+      (seed-problems seed)))))
 
 (defn diagnose
   "Pure: the doctor report for FACTS."
@@ -328,6 +378,7 @@
      :tiers       tiers
      :editor      editor-view
      :matrix      (:matrix facts)
+     :seed        (seed-report (:seed facts))
      :problems    (problems facts {:spawn spawn :tiers tiers :editor-view editor-view
                                    :providers-view providers-view})
      :note        (str "Hive runs headless with no editor. Only vessel features "
@@ -389,6 +440,22 @@
                :age-days (soft 'hive-guard.spawn-model.matrix/age-days mx now)
                :stale? (boolean (soft 'hive-guard.spawn-model.matrix/stale? mx now))}))))
 
+(defn collect-seed
+  "Where the memory store stands against the shipped seed pack, read-only:
+   hive-mcp.memory.seed/seed-state over the active store, {:state :no-store}
+   when none is configured, nil when the seed namespaces are not loadable.
+   STORE-SET?, GET-STORE, LOAD-PACK and SEED-STATE default to the live ones."
+  ([] (r/rescue nil
+        (collect-seed (requiring-resolve 'hive-mcp.protocols.memory/store-set?)
+                      (requiring-resolve 'hive-mcp.protocols.memory/get-store)
+                      (requiring-resolve 'hive-mcp.memory.seed.pack/load-pack)
+                      (requiring-resolve 'hive-mcp.memory.seed/seed-state))))
+  ([store-set? get-store load-pack seed-state]
+   (r/rescue nil
+     (if-not (store-set?)
+       {:state :no-store}
+       (seed-state (get-store) (load-pack))))))
+
 (defn collect-facts
   "The live Facts. Read-only: no config write, no secret resolution."
   []
@@ -410,7 +477,8 @@
                    :vessels (vec (keep #(soft 'hive-mcp.protocols.vessel/vessel-id %)
                                        (soft 'hive-mcp.protocols.vessel/get-vessels)))
                    :editor-services (vec (keys (soft 'hive-spi.editor.services/registered)))}
-     :matrix      (collect-matrix)}))
+     :matrix      (collect-matrix)
+     :seed        (collect-seed)}))
 
 (defn doctor
   "The doctor report for this process."
@@ -434,4 +502,9 @@
 (m/=> credential-source [:=> [:cat [:maybe :map] :keyword [:maybe :string] [:maybe :string] ifn? ifn?]
                          CredSource])
 (m/=> collect-facts [:=> [:cat] :map])
+(m/=> seed-report [:=> [:cat [:maybe [:map [:state :keyword]]]] [:map [:state :keyword]]])
+(m/=> seed-problems [:=> [:cat [:maybe :map]] [:vector [:map [:id :keyword] [:what :string]]]])
+(m/=> collect-seed [:function
+                    [:=> [:cat] [:maybe [:map [:state :keyword]]]]
+                    [:=> [:cat ifn? ifn? ifn? ifn?] [:maybe [:map [:state :keyword]]]]])
 (m/=> doctor [:=> [:cat] Report])
