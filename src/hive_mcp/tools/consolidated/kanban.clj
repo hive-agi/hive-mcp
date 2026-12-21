@@ -346,6 +346,10 @@
                                         :description "[diff] Run B: tags every card of the second run carries, e.g. [\"run:AGT-1125R4\"]. Cards of both runs are matched on their scenario:<x> + persona:<p> tags."}
                               "include_session_todos" {:type "boolean"
                                                        :description "[list|status] Include cards tagged `session-todo` (an agent's private todo_write step list, mirrored by hive-agent). Default false: they are hidden from list, status and the catchup kanban block. Naming the `session-todo` tag in `tags` also opts in. Only true (or the text \"true\") opts in."}
+                              "phase_agents" {:type "object"
+                                              :description "[create|update] Per-phase agent profiles: a map of open phase keyword -> inline profile {:provider, :model, :effort, :presets, :role} (every key optional) OR {:profile/ref <keyword or memory-id>} naming a profile kept elsewhere. Validated on shape, not on phase names. Example: {\"plan\": {\"provider\": \"anthropic\", \"model\": \"opus\", \"effort\": \"high\"}, \"review\": {\"profile/ref\": \"card-reviewer\"}}. Rendered in the card brief."}
+                              "reset_context" {:type "boolean"
+                                               :description "[update] Optional move flag recorded on the card (:reset-context true + :reset-context-at). Accepts true/false or their string spelling. Card data only: no spawn behaviour in this release."}
                               "priority" {:type "string"
                                           :enum ["high" "medium" "low"]
                                           :description "[list] Filter by exact priority. [create|update] Set the task priority — an update rewrites the `priority-*` tag together with the content field, so `list` and `get` cannot disagree."}

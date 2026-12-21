@@ -11,7 +11,8 @@
    `rules-section` cuts the plan's 'Rules for every card' section out of the
    plan memory's markdown."
   (:require [clojure.string :as str]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.phase-agents :as pa]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -96,6 +97,48 @@
     (str (block "Requires" requires) "\n" (block "Establishes" establishes))))
 
 (m/=> triple-lines [:=> [:cat [:maybe :map]] :string])
+
+(def max-phase-agents-chars
+  "Cap of the phase-agents block in a rendered card brief."
+  1200)
+
+(def phase-agents-label
+  "Heading of the phase-agents block in a rendered card brief."
+  "Phase agents:")
+
+(defn- profile-line
+  "One phase's agent spec on one line: an inline profile as `k=v` pairs,
+   sorted by key, or a reference as `ref=<x>`."
+  [spec]
+  (let [m (pa/normalize spec)]
+    (if (contains? m :profile/ref)
+      (let [r (pa/ref-of m)]
+        (str "ref=" (if (keyword? r) (name r) r)))
+      (str/join " " (map (fn [[k v]]
+                           (str (if (keyword? k) (name k) k) "="
+                                (if (and (sequential? v) (not (string? v)))
+                                  (str/join "," (map #(if (keyword? %) (name %) %) v))
+                                  (if (keyword? v) (name v) v))))
+                         (sort-by (comp str key) m))))))
+
+(defn phase-agents-lines
+  "Pure: the `Phase agents:` block of a card brief — one line per declared
+   phase, the phase name then its agent spec — or nil when the card declares
+   no valid :phase-agents. The card's :phase-agents field may sit on the card
+   map or inside its :content (the kanban entry content), keyword or string
+   keys. Phases are open keywords, listed sorted by name; a phase value is an
+   inline {:provider :model :effort :presets :role} profile or a
+   {:profile/ref x} reference, rendered as declared. Reads no store."
+  [card]
+  (let [pa-map (pa/declared card)]
+    (when (seq pa-map)
+      (str phase-agents-label "\n"
+           (str/join "\n" (map (fn [[k v]] (str "- " (name k) ": " (profile-line v)))
+                               (sort-by (comp name key) pa-map)))))))
+
+(m/=> phase-agents-lines [:=> [:cat :any] [:maybe :string]])
+
+(m/=> phase-agents-lines [:=> [:cat [:maybe :map]] [:maybe :string]])
 
 (defn- declares-triple? [card]
   (boolean (or (seq (:requires card)) (seq (:establishes card)))))
@@ -188,18 +231,20 @@
 (defn render
   "Pure: the brief of a ling spawned on CARD with no task.
    CARD is a kanban Task map (:id :title :description, plus content
-   :requires / :establishes when the card declares them). OPTS: :linked, the
+   :requires / :establishes when the card declares them, and :phase-agents
+   when the card declares per-phase agent profiles). OPTS: :linked, the
    ids of the memories the card links (ids only, never content); :rules, the
    card's own plan's 'Rules for every card' section; :plan-id, that plan's
    id; :omitted, the names of the parts that were not read in time.
 
    Sections, in order: title (one line); the pointer to the card; the
    description, fenced so the card author's text cannot pass for a host
-   section; Requires and Establishes; linked memory ids; what was left out;
-   the plan rules; the report line; and, always last, the workspace line.
-   Title, triple, links and rules have caps of their own; the description is
-   what is cut to keep the whole within `max-chars`. Cuts never split a
-   surrogate pair."
+   section; Requires and Establishes; the Phase agents block (only when the
+   card declares :phase-agents); linked memory ids; what was left out; the
+   plan rules; the report line; and, always last, the workspace line.
+   Title, triple, phase agents, links and rules have caps of their own; the
+   description is what is cut to keep the whole within `max-chars`. Cuts
+   never split a surrogate pair."
   ([card] (render card nil))
   ([{:keys [id title description] :as card} {:keys [linked rules plan-id omitted]}]
    (let [sections (fn [desc]
@@ -208,6 +253,8 @@
                                " `project kanban get task_id=" id "`.")
                           desc
                           (truncate (triple-lines card) max-triple-chars)
+                          (some-> (phase-agents-lines card)
+                                  (truncate max-phase-agents-chars))
                           (truncate (str "Linked memories: "
                                          (if (seq linked) (str/join ", " (distinct linked)) "none"))
                                     max-linked-chars)

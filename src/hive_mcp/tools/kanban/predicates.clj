@@ -90,9 +90,27 @@
     (and (or (sequential? x) (set? x)) (every? string? x)) (not-empty (vec x))
     :else       :invalid))
 
+(defn coerce-flag
+  "An optional boolean flag as a caller sends it: nil stays nil (absent),
+   true/false stay, the strings \"true\"/\"false\" (any case, trimmed) become
+   the boolean — an MCP client may hand a boolean back as text — and anything
+   else is :invalid so the boundary refuses it rather than recording a
+   truthy-looking value nothing reads."
+  [x]
+  (cond
+    (nil? x)      nil
+    (true? x)     true
+    (false? x)    false
+    (string? x)   (case (str/lower-case (str/trim x))
+                    "true"  true
+                    "false" false
+                    :invalid)
+    :else         :invalid))
+
 (m/=> reserved-tag? [:=> [:cat :any] :boolean])
 (m/=> reserved-tags [:=> [:cat :any] [:vector :string]])
 (m/=> coerce-tags [:=> [:cat :any] [:or [:maybe [:vector :string]] [:= :invalid]]])
+(m/=> coerce-flag [:=> [:cat :any] [:or [:maybe :boolean] [:= :invalid]]])
 (m/=> normalize-status [:=> [:cat [:maybe ks/StatusText]] [:maybe :string]])
 (m/=> valid-status? [:=> [:cat [:maybe ks/StatusText]] :boolean])
 (m/=> done? [:=> [:cat [:maybe ks/StatusText]] :boolean])
