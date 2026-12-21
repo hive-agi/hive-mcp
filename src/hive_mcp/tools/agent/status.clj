@@ -26,16 +26,31 @@
    ago its loop last made progress as `:liveness-age-ms` in its
    `headless-status`. The registry row alone says `:working` for as long as a
    dispatch has not finished, so a ling whose loop stalled kept reading
-   \"working\"; copying the age onto the row lets `format-agent` show it."
+   \"working\"; copying the age onto the row lets `format-agent` show it.
+
+   The same status carries the run's TELEMETRY (feedback 2026-12-15, item 7):
+   `:backend` (the headless backend id), `:effort`, `:turns` and `:cost-usd`
+   are copied onto the row when the backend reports them. A key the backend
+   did not report is ABSENT, never a zero: a terminal-mode ling reports no
+   turns and no cost, and \"0 turns spent\" is a different fact from \"this
+   backend does not report turns\"."
   [status-fn rows]
   (mapv (fn [row]
-          (let [age (try (:liveness-age-ms (status-fn row))
-                         (catch Exception e
-                           (log/debug "liveness status failed:" (ex-message e))
-                           nil))]
-            (if (and (number? age) (not (neg? age)))
-              (assoc row :slave/liveness-age-ms age)
-              row)))
+          (let [status (try (status-fn row)
+                            (catch Exception e
+                              (log/debug "liveness status failed:" (ex-message e))
+                              nil))
+                age    (:liveness-age-ms status)
+                turns  (:turns status)
+                cost   (:cost-usd status)
+                be     (:backend status)
+                eff    (:effort status)]
+            (cond-> row
+              (and (number? age) (not (neg? age))) (assoc :slave/liveness-age-ms age)
+              (some? turns) (assoc :slave/turns turns)
+              (some? cost) (assoc :slave/cost-usd cost)
+              (some? be) (assoc :ling/backend be)
+              (some? eff) (assoc :ling/effort eff))))
         rows))
 
 (defn backend-status-fn
@@ -91,6 +106,20 @@
         (log/error "Failed to get agent status" {:error (ex-message e)})
         (mcp-error (str "Failed to get status: " (ex-message e)))))))
 
+(defn shout-ring
+  "The swarm's agent shout ring as a plain {agent-id entry} map, resolved ON
+   EVERY CALL (`hive-mcp.hivemind.state/current-agent-registry`), or nil when
+   the swarm addon is not on the classpath.
+
+   `hm-state/agent-registry` is a LOAD-TIME snapshot: after the addon reloads
+   (or was absent when this host loaded) it names an atom nobody writes to, so
+   reading it gave a digest with no rows while lings were working (feedback
+   2026-12-15, item 6). The live registry is the one `hivemind status` reads."
+  []
+  (some-> (hm-state/current-agent-registry) :atom deref))
+
+(m/=> shout-ring [:=> [:cat] [:maybe :map]])
+
 (defn handle-digest
   "Compact per-agent status rows projected from the hivemind shout ring.
 
@@ -106,7 +135,7 @@
           :parent spawner :idle-s seconds :shouts ring-depth}, freshest first."
   [{:keys [agent_id verbose]}]
   (try
-    (let [registry @(:atom hm-state/agent-registry)
+    (let [registry (or (shout-ring) {})
           rows (digest/roster (System/currentTimeMillis) registry
                               {:only-children-of agent_id})]
       (mcp-json
@@ -133,8 +162,14 @@
 
 (def AnnotatedRow
   "A row after `annotate-liveness`: :slave/liveness-age-ms, when copied, is
-   a non-negative number."
-  [:map [:slave/liveness-age-ms {:optional true} [:and number? [:>= 0]]]])
+   a non-negative number; :slave/turns and :slave/cost-usd, when the backend
+   reported them, ride along and are absent otherwise."
+  [:map
+   [:slave/liveness-age-ms {:optional true} [:and number? [:>= 0]]]
+   [:slave/turns {:optional true} number?]
+   [:slave/cost-usd {:optional true} number?]
+   [:ling/backend {:optional true} [:maybe [:or :keyword :string]]]
+   [:ling/effort {:optional true} [:maybe [:or :keyword :string]]]])
 
 (m/=> annotate-liveness
       [:=> [:cat helpers/Port [:maybe [:sequential :map]]] [:vector AnnotatedRow]])
