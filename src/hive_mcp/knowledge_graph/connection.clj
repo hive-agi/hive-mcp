@@ -18,7 +18,8 @@
             [hive-mcp.knowledge-graph.connection.strategy :as strategy]
             [hive-mcp.knowledge-graph.tx-hooks :as tx-hooks]
             [hive-mcp.knowledge-graph.connection.temporal :as temporal]
-            [hive-mcp.knowledge-graph.connection.avet :as avet]))
+            [hive-mcp.knowledge-graph.connection.avet :as avet]
+            [hive-mcp.knowledge-graph.connection.aevt :as aevt]))
 
 (declare ensure-writer! stop-writer! writer-stats flush-pending! in-flight)
 
@@ -170,6 +171,17 @@
    Realizing the first N eids touches O(N) datoms."
   [attr value]
   (avet/eids-with-value (ensure-store!) attr value))
+
+(defn entity-rows
+  "Lazy seq of [eid {attr value}] for every entity holding `driver-attr`,
+   ascending by eid, carrying each of `attrs` the entity has, read as one
+   AEVT walk per attribute from one snapshot of the active store (see
+   connection.aevt). nil when the active engine has no AEVT walk."
+  [driver-attr attrs]
+  (aevt/entity-rows (ensure-store!) driver-attr attrs))
+
+(m/=> entity-rows [:=> [:cat :keyword [:sequential :keyword]]
+                   [:maybe [:sequential [:tuple :int :map]]]])
 
 (m/=> eids-with-value [:=> [:cat :keyword :any] [:sequential :int]])
 
