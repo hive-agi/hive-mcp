@@ -34,6 +34,9 @@
                 :probe-interval-ms 5000}
    :spawn      {:chain [:headless :tmux :vterm]}
    :repl       {:chain [:headless-nrepl :emacs-cider]}
+   ;; Emacs is a vessel, never a requirement: the head is plain git (hive-git
+   ;; on the CLI), so every verb runs with no Emacs daemon and no wait on one;
+   ;; the editor is an optional enhancement for the ops it alone can run.
    :git-editor {:chain [:hive-git :emacs]}
    ;; a dispatch starts an agent and is not idempotent: one attempt per adapter
    :task-dispatch {:chain [:hive-agent-swarm :local-headless]

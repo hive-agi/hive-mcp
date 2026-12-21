@@ -24,7 +24,8 @@
             [hive-mcp.context.request :as request-ctx]
             [hive-mcp.channel.audience :as audience]
             [hive-mcp.resilience.swallow :as swallow]
-            [hive-mcp.presets.resolve :as preset-resolve]))
+            [hive-mcp.presets.resolve :as preset-resolve]
+            [hive-mcp.extensions.spawn-admission :as admission]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -759,7 +760,11 @@
   IAgent
 
   (spawn! [this opts]
+    ;; The overlay is the last layer that rewrites :model/:provider, so the
+    ;; route is judged HERE, before the plan registers a row or starts a
+    ;; process (GUARD-ROUTE-PIN 20261215161830-1fb55723).
     (let [opts (apply-spawn-overlay opts this)
+          _    (admission/admit! (admission/route-of this opts))
           plan (compute-spawn-plan this opts)]
       (execute-spawn-plan! plan opts)))
 

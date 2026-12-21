@@ -90,14 +90,28 @@
 
 (m/=> search-directory-refusal [:=> [:cat :any :any] [:maybe :string]])
 
+(defn search-pattern
+  "Pure: the text a project search looks for, `pattern`, else `query` (the
+   name every other hive search verb takes, so callers reach for it), nil when
+   both are blank."
+  [{:keys [pattern query]}]
+  (some #(when-not (str/blank? %) %) [(some-> pattern str) (some-> query str)]))
+
+(m/=> search-pattern [:=> [:cat :map] [:maybe :string]])
+
 (defn handle-projectile-search
   "Search project for a pattern using ripgrep or grep. A `directory` other than
-   the session's project is refused, not ignored (see `search-directory-refusal`)."
-  [{:keys [pattern directory]}]
-  (log/info "projectile-search" {:pattern pattern :directory directory})
-  (if-let [refusal (search-directory-refusal directory (some-> (ctx/current-directory) str))]
-    (mcp-error refusal)
-    (dispatch-projectile {:op :project/search :pattern pattern})))
+   the session's project is refused, not ignored (see `search-directory-refusal`).
+   `query` is accepted for `pattern`; with neither, the call is refused with
+   the parameter to pass instead of a schema dump."
+  [{:keys [directory] :as params}]
+  (let [pattern (search-pattern params)]
+    (log/info "projectile-search" {:pattern pattern :directory directory})
+    (if-let [refusal (or (search-directory-refusal directory (some-> (ctx/current-directory) str))
+                         (when-not pattern
+                           "project search needs `pattern` (or `query`): the text to search for, ripgrep syntax. Nothing was searched."))]
+      (mcp-error refusal)
+      (dispatch-projectile {:op :project/search :pattern pattern}))))
 
 (defn handle-projectile-recent
   "Get recently visited files in current project."

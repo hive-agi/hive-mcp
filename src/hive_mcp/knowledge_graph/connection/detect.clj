@@ -38,6 +38,24 @@
 
 (m/=> walk-hierarchy-for-kg-backend [:=> [:cat] [:maybe :keyword]])
 
+(defn backend-from
+  "The KG backend for detection inputs: PROPERTY (hive.kg.backend), TEST-RUN?,
+   HIERARCHY (a thunk reading the .hive-project.edn hierarchy, not called in a
+   test run), ENV (HIVE_KG_BACKEND) and CONFIG (:services.kg.backend), each a
+   keyword or nil. Answers {:backend ... :hierarchy ...}."
+  [{:keys [property test-run? hierarchy env config]}]
+  (let [hierarchy-backend (when-not test-run? (when hierarchy (hierarchy)))]
+    {:backend (or property hierarchy-backend env config config/default-kg-backend)
+     :hierarchy hierarchy-backend}))
+
+(m/=> backend-from [:=> [:cat [:map
+                               [:property {:optional true} [:maybe :keyword]]
+                               [:test-run? {:optional true} :boolean]
+                               [:hierarchy {:optional true} [:maybe ifn?]]
+                               [:env {:optional true} [:maybe :keyword]]
+                               [:config {:optional true} [:maybe :keyword]]]]
+                    [:map [:backend :keyword] [:hierarchy [:maybe :keyword]]]])
+
 (defn detect-backend
   "Detect the desired KG backend from configuration sources.
 
@@ -53,12 +71,14 @@
    4. Fallback: config/default-kg-backend"
   []
   (let [prop-backend (some-> (System/getProperty "hive.kg.backend") keyword)
-        hierarchy-backend (when-not (config-path/test-run?)
-                            (walk-hierarchy-for-kg-backend))
         env-backend (some-> (System/getenv "HIVE_KG_BACKEND") keyword)
         config-backend (config/get-service-value :kg :backend :parse keyword)
-        backend (or prop-backend hierarchy-backend env-backend config-backend
-                    config/default-kg-backend)]
+        {:keys [backend] hierarchy-backend :hierarchy}
+        (backend-from {:property prop-backend
+                       :test-run? (config-path/test-run?)
+                       :hierarchy walk-hierarchy-for-kg-backend
+                       :env env-backend
+                       :config config-backend})]
     (log/info "KG backend detection"
               {:property prop-backend
                :hierarchy hierarchy-backend
