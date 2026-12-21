@@ -35,6 +35,79 @@
       (is (:isError (lifecycle/handle-collect tasks-for {:agent_id "ghost"})))
       (is (:isError (lifecycle/handle-collect tasks-for {}))))))
 
+(deftest run-answer-reads-a-native-run-backend-status
+  (testing "run-answer projects the backend status to {:status :result :error}"
+    (is (= {:status "succeeded" :result "PONG from Gemini"}
+           (lifecycle/run-answer "agy-1" (constantly {:run/state :succeeded
+                                                      :result {:result "PONG from Gemini"}}))))
+    (is (= {:status "working"}
+           (lifecycle/run-answer "agy-2" (constantly {:slave/status :working})))
+        "a run in progress has a state but no text yet")
+    (is (= {:status "failed" :error ":run/quota-exhausted"}
+           (lifecycle/run-answer "agy-3" (constantly {:run/state :failed
+                                                      :run/error :run/quota-exhausted})))
+        "a failed run carries its reason, not a bare status")
+    (is (= {:status "error" :error "spawn refused"}
+           (lifecycle/run-answer "agy-4" (constantly {:slave/status :error
+                                                      :ling/error-message "spawn refused"})))
+        ":ling/error-message is the reason when :run/error is absent")
+    (is (nil? (lifecycle/run-answer "gone" (constantly nil)))
+        "no backend status at all is nil, so collect still errors")
+    (is (nil? (lifecycle/run-answer "boom" (fn [_] (throw (ex-info "x" {})))))
+        "a throwing status port is nil, never an escaping throw")))
+
+(deftest collect-falls-back-to-the-run-status-when-no-task-row-exists
+  (let [tasks-for (constantly nil)
+        no-bound (constantly nil)
+        answer (body (lifecycle/handle-collect
+                      tasks-for
+                      no-bound
+                      (constantly {:run/state :succeeded
+                                   :result {:result "final agy answer"}})
+                      {:agent_id "agy-run-1"}))]
+    (testing "a native subscription run with no dispatched task still collects"
+      (is (= "succeeded" (:status answer)))
+      (is (= "final agy answer" (:result answer)))
+      (is (= "agy-run-1" (:agent_id answer)))
+      (is (= "run-status" (:source answer))))
+    (testing "a run still working collects as a success with NO :result"
+      (let [resp (lifecycle/handle-collect tasks-for no-bound
+                                           (constantly {:run/state :running})
+                                           {:agent_id "agy-run-2"})]
+        (is (not (:isError resp)) (:text resp))
+        (is (= "running" (:status (body resp))))
+        (is (not (contains? (body resp) :result)))))
+    (testing "with neither a task row nor a backend status it is still an MCP error"
+      (is (:isError (lifecycle/handle-collect tasks-for no-bound (constantly nil)
+                                              {:agent_id "agy-ghost"}))))
+    (testing "the narrow arities close the backend port: no fallback, still an error"
+      (is (:isError (lifecycle/handle-collect tasks-for {:agent_id "agy-run-1"})))
+      (is (:isError (lifecycle/handle-collect tasks-for no-bound {:agent_id "agy-run-1"}))))))
+
+(deftest current-run-bound-and-run-status-fallback-compose
+  (let [old-task (str "task-old-" (random-uuid))
+        tasks {"ling-reused-agy" [{:task/id old-task :task/started-at (java.util.Date. 1000)}]}
+        tasks-for #(get tasks %)
+        spawned-at-for (constantly (java.util.Date. 5000))]
+    (channel/record-task-result! old-task {:status "completed" :result "stale"})
+    (testing "a reused name whose current run has no task answers its backend's run, never the old task"
+      (let [resp (lifecycle/handle-collect tasks-for spawned-at-for
+                                           (constantly {:run/state :succeeded
+                                                        :result {:result "fresh answer"}})
+                                           {:agent_id "ling-reused-agy"})
+            b (body resp)]
+        (is (not (:isError resp)) (:text resp))
+        (is (nil? (:task_id b)))
+        (is (= "fresh answer" (:result b)))
+        (is (= "run-status" (:source b)))
+        (is (= "no task yet for the current run of ling-reused-agy" (:message b)))))
+    (testing "with no backend status it is still the current-run 'no task yet' status"
+      (let [b (body (lifecycle/handle-collect tasks-for spawned-at-for (constantly nil)
+                                              {:agent_id "ling-reused-agy"}))]
+        (is (nil? (:task_id b)))
+        (is (nil? (:result b)))
+        (is (= "no task yet for the current run of ling-reused-agy" (:message b)))))))
+
 (deftest current-run-tasks-bounds-by-spawn-time
   (let [old (java.util.Date. 1000)
         at-spawn (java.util.Date. 5000)
