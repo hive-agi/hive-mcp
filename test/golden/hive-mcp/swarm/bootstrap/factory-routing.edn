@@ -1,7 +1,8 @@
-{:config-none :noop,
- :config-throws :emacs,
+{:config-none :null,
+ :config-throws :null,
  :datahike :datahike,
- :default-emacs :emacs,
- :explicit-none :noop,
- :string-source :noop,
- :unknown-source :noop}
+ :default-headless :null,
+ :emacs-opt-in :emacs,
+ :explicit-none :null,
+ :string-source :null,
+ :unknown-source :null}

@@ -13,7 +13,8 @@
             [clojure.string                   :as str]
             [hive-mcp.tools.core              :as tcore]
             [hive-mcp.tools.events.commands   :as cmd]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; =============================================================================
 ;; Subcommand dispatch
@@ -106,5 +107,10 @@
                                        :description "[unreg-fx] FX id to remove"}}
                  :required ["command"]}
    :handler #'handle})
+
+(defmethod tool-contract/tool-presentation "events" [_]
+  ;; unreg-fx removes a registered effect handler.
+  {:title "Agent events and transports"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (def tools [tool-def])

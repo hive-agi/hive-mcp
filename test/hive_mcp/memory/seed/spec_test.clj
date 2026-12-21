@@ -16,11 +16,14 @@
    validate clean. The pack index
    must list every seed skill directory, and each description must say when
    to use the skill."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.memory.seed.pack :as pack]
-            [hive-mcp.memory.seed.spec :as spec]))
+            [hive-mcp.memory.seed.spec :as spec]
+            [propolis.skills.frontmatter :as frontmatter]
+            [propolis.skills.spec :as skills]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -76,6 +79,18 @@
 (defn- mentions? [ps s] (some #(str/includes? % s) ps))
 
 ;;; ------------------------------- ported: skills-ref tests/test_validator.py
+
+(deftest propolis-conformance-cases
+  (let [{:keys [cases]} (edn/read-string (slurp (io/resource "propolis/skills/conformance.edn")))]
+    (is (<= 30 (count cases)) "the shared fixture set is on the classpath")
+    (doseq [{:keys [id dir skill-md codes messages] :as c} cases]
+      (testing id
+        (is (= codes (mapv :code (skills/text-findings skill-md dir))) "finding codes, in order")
+        (when (= :exact messages)
+          (is (= (:problems c) (spec/text-problems skill-md dir)) "problems by text")
+          (is (= (:problems c) (spec/validate-dir (tmp-skill dir skill-md))) "problems of the directory on disk"))
+        (when (= :codes-only messages)
+          (is (= (count (:problems c)) (count (spec/text-problems skill-md dir)))))))))
 
 (deftest reference-valid-skills
   (is (= [] (problems "my-skill" "name: my-skill\ndescription: A test skill")))
@@ -159,7 +174,7 @@
 
 (deftest every-description-says-when-to-use-it
   (doseq [d (spec/skill-dirs skills-root)
-          :let [{fm :front-matter} (spec/split-front-matter (slurp (spec/skill-file d)))
+          :let [{fm :frontmatter} (frontmatter/read-skill-md (slurp (spec/skill-file d)))
                 desc (str (get fm "description"))]]
     (is (re-find #"(?i)\buse (it )?(when|before|for)\b" desc)
         (str (.getName ^java.io.File d) ": the description says what, but not when to use it"))))

@@ -20,7 +20,8 @@
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
             [hive-mcp.tools.kanban.schema :as ks]
             [malli.core :as m]
-            [hive-mcp.tools.kanban.phase-agents :as pa]))
+            [hive-mcp.tools.kanban.phase-agents :as pa]
+            [hive-mcp.tools.kanban.triple-decl :as decl]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -208,29 +209,41 @@
        carries `:tags` ONLY when the priority moved — see
        `kt/edit-transition` for why the tag must travel with the content.
      * `:kanban/temporal-record` op = `:kanban-edit`, emitted only when a
-       field actually changed, so a no-op edit leaves no audit noise.
+       field actually changed, or a triple edit moved :requires/:establishes
+       (`decl/triple-audit` rides it, old and new values), so a no-op edit
+       leaves no audit noise.
      * `:add-tags` / `:remove-tags` apply to the (priority-moved) tags in the
        SAME commit, so a verdict tag rides the update that sets it
        (RUN-LEDGER-3). Scope is untouched: a scope move stays `retag`.
      * `:phase-agents` is carried only when it is a valid value; the boundary
        (`dispatch-edit!` / `dispatch-update!`) refuses an invalid one.
+     * with the card-triple guards on, :requires / :establishes edits and the
+       writer of added evidence tags land in the same commit
+       (`decl/with-triple-edit`); a triple that can never be met, or a
+       claimant weakening its own establishes on a doing/review card, answers
+       only `:kanban/triple-refused` (`:kanban/declaration` coeffect)
      * No completion hooks, no movement tracking, no delete effect"
-  [{:keys [:kanban/entry]} [_ {:keys [task-id title description append-description priority agent-id
-                                      add-tags remove-tags phase-agents]}]]
+  [{:keys [:kanban/entry :kanban/declaration]} [_ {:keys [task-id title description append-description priority agent-id
+                                                         add-tags remove-tags phase-agents] :as payload}]]
   (when (and entry (pred/kanban-entry? entry))
-    (let [{:keys [new-content new-tags audit]}
-          (kt/edit-plan entry
-                        {:title              title
-                         :description        description
-                         :append-description append-description
-                         :priority           priority
-                         :agent-id           agent-id
-                         :phase-agents       phase-agents}
-                        {:add-tags add-tags :remove-tags remove-tags})]
-      (-> {}
-          (fxb/with-facade-update task-id (fxb/edit-payload new-content new-tags))
-          (fxb/with-temporal-record task-id :kanban-edit audit
-                                    (kt/extract-project-id-from-tags entry))))))
+    (if declaration
+      {:kanban/triple-refused declaration}
+      (let [{:keys [new-content new-tags audit]}
+            (kt/edit-plan entry
+                          {:title              title
+                           :description        description
+                           :append-description append-description
+                           :priority           priority
+                           :agent-id           agent-id
+                           :phase-agents       phase-agents}
+                          {:add-tags add-tags :remove-tags remove-tags})
+            old-content (kt/entry-content entry)
+            new-content (decl/with-triple-edit new-content payload)
+            audit'      (decl/merge-triple-audit audit old-content new-content)]
+        (-> {}
+            (fxb/with-facade-update task-id (fxb/edit-payload new-content new-tags))
+            (fxb/with-temporal-record task-id :kanban-edit audit'
+                                      (kt/extract-project-id-from-tags entry)))))))
 
 (defn- result-from-fx
   "Lift a possibly-empty effect map into a Result.
@@ -243,7 +256,8 @@
    (card 20260916162147-173c1d52). The error names the param that carried
    the id, so a caller that sent it under another key can see which one
    was read. A refused claim or card-triple guard wrote nothing and is an
-   error naming why."
+   error naming why; the refusal's structured reasons (:unmet :missing :basis
+   :self-attested :problems :rule :path) ride the Result (N2)."
   [fx-map task-id]
   (cond
     (:kanban/claim-refused fx-map)
@@ -258,7 +272,8 @@
     (let [v (:kanban/triple-refused fx-map)]
       (r/err :kanban/triple-refused
              (merge {:message (:message v) :task-id task-id}
-                    (select-keys v [:rule :path :unmet :missing :basis]))))
+                    (select-keys v [:rule :path :unmet :missing :basis
+                                    :self-attested :problems]))))
 
     (seq fx-map)
     (r/ok fx-map)
@@ -296,6 +311,11 @@
       (cond
         (not (r/ok? res)) res
 
+        ;; A RequiresHeld map is a no-op, not a write: nothing had to be
+        ;; committed, so no outcome is expected (F4: never a false
+        ;; :kanban/write-failed, never a spurious WARN).
+        (:kanban/requires-held (:ok res)) res
+
         (nil? answer)
         (r/err :kanban/write-failed
                {:message (str "The kanban commit for " task-id
@@ -313,6 +333,14 @@
                   :store-answer result}))
 
         :else res))))
+
+(defn after-commit
+  "`res` after the Q2 withdrawal triggers of a committed write on `task-id`
+   ran (hive-mcp.tools.kanban.requires-check, resolved at call time because
+   it dispatches through this namespace)."
+  [res task-id requires-edited?]
+  ((requiring-resolve 'hive-mcp.tools.kanban.requires-check/after-commit!) res task-id requires-edited?)
+  res)
 
 (defn dispatch-committed!
   "Dispatch `event` under the per-id lock of `task-id` and lift the outcome
@@ -366,9 +394,11 @@
    :kanban/retag
    [(cofx/inject-cofx :kanban/entry)]
    retag-fx)
+  (decl/register!)
   (router/reg-event-fx
    :kanban/edit
-   [(cofx/inject-cofx :kanban/entry)]
+   [(cofx/inject-cofx :kanban/entry)
+    (cofx/inject-cofx :kanban/declaration)]
    edit-fx))
 
 (defonce ^:private initialized? (atom false))
@@ -422,7 +452,8 @@
       ;; Router runs the interceptor chain and `fx/do-fx` on the resulting
       ;; effects map, then returns the final context. We surface that
       ;; effects map to the caller as a Result.
-      (dispatch-committed! [:kanban/move normalized] (:task-id normalized)))))
+      (after-commit (dispatch-committed! [:kanban/move normalized] (:task-id normalized))
+                    (:task-id normalized) false))))
 
 (defn dispatch-claim!
   "Public boundary entry point: record `owner`'s claim on `task-id` without
@@ -535,6 +566,16 @@
         {:message (str "reset_context must be true or false; given " (pr-str given))
          :given   given}))
 
+(defn triple-off-error
+  "The Result error of an edit naming :requires or :establishes while the
+   card-triple guards are off (nothing is written, as before the guards), or nil."
+  [payload]
+  (when (and (decl/triple-edit payload) (not (triple/enabled?)))
+    (r/err :kanban/triple-off
+           {:message (str "requires/establishes are edited only while the card-triple guards are on"
+                          " ([:services :kanban :card-triple-guards]); nothing was written")
+            :given   (decl/triple-edit payload)})))
+
 (defn dispatch-edit!
   "Public boundary entry point. Synchronously dispatch a `:kanban/edit` event
    and return a Result wrapping the effect map. Effects run before this returns.
@@ -567,6 +608,7 @@
                         (pred/reserved-tags (concat add-tags remove-tags)))
         pa-given?     (contains? raw-payload :phase-agents)
         pa-value      (:phase-agents raw-payload)
+        triple-off    (triple-off-error raw-payload)
         given?     (fn [v] (or (and (string? v) (not (clojure.string/blank? v)))
                                (and (sequential? v) (boolean (seq v)))))
         priorities #{"high" "medium" "low"}]
@@ -583,11 +625,15 @@
       (seq reserved)
       (reserved-tag-error reserved)
 
+      triple-off
+      triple-off
+
       (and pa-given? (some? pa-value) (not (pa/valid? pa-value)))
       (invalid-phase-agents-error pa-value)
 
       (not (or (some given? [title description append-description priority add-tags remove-tags])
-               (some? pa-value)))
+               (some? pa-value)
+               (decl/triple-edit raw-payload)))
       (r/err :kanban/nothing-to-edit
              {:message "Edit requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags, :phase-agents"
               :task-id task-id})
@@ -598,7 +644,8 @@
               :given   priority})
 
       :else
-      (dispatch-committed! [:kanban/edit event-payload] task-id))))
+      (after-commit (dispatch-committed! [:kanban/edit event-payload] task-id)
+                    task-id (contains? (decl/triple-edit raw-payload) :requires)))))
 
 (m/=> dispatch-committed! [:=> [:cat ks/Event :any] ks/Result])
 
@@ -622,4 +669,6 @@
 (m/=> invalid-phase-agents-error [:=> [:cat :any] :map])
 (m/=> invalid-reset-context-error [:=> [:cat :any] :map])
 (m/=> reset-context-clear? [:=> [:cat :any :any] :boolean])
+(m/=> triple-off-error [:=> [:cat [:maybe :map]] [:maybe :map]])
+(m/=> after-commit [:=> [:cat ks/Result :any :boolean] ks/Result])
 (m/=> dispatch-edit! [:=> [:cat ks/DispatchPayload] ks/Result])
