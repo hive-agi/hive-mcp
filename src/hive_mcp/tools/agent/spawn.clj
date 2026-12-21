@@ -29,6 +29,7 @@
             [hive-mcp.tools.result-bridge :as rb]
             [hive-mcp.context.request :as request-ctx]
             [hive-mcp.agent.ling.spawn :as spawn-impl]
+            [hive-mcp.extensions.spawn-admission :as admission]
             [hive-mcp.system.heap-admission :as heap-admission]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.tools.kanban.card-brief :as card-brief]
@@ -665,7 +666,9 @@
    claim owner is the spawn's `parent` lineage: the explicit parent when
    given, else the caller (`effective-parent`), so the coordinator that spawns
    holds the card and its ling works under that claim. `steal_claim` true
-   takes the card over. No card, no owner, or a claim that cannot be checked
+   takes the card over. A claim the card-triple guard refuses (requires not
+   met, ruling 20261219140226-1a2c6438 item 7a) refuses the spawn with the
+   guard's reason. No card, no owner, or a claim that cannot be checked
    (store down, unknown card) never blocks a spawn."
   [{:keys [kanban_task_id steal_claim] :as params}]
   (when-not (str/blank? (str kanban_task_id))
@@ -676,7 +679,7 @@
                      (catch Throwable e
                        (log/debug "kanban claim on spawn failed (non-fatal):" (ex-message e))
                        nil))]
-        (when (= :kanban/claim-refused (:error res))
+        (when (#{:kanban/claim-refused :kanban/triple-refused} (:error res))
           (:message res))))))
 
 (m/=> kanban-claim-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
@@ -964,6 +967,7 @@
         routed-provider (:provider routed-opts)]
     (when-let [err (backend-provider-refusal (:spawn-mode ling-agent) routed-provider)]
       (throw (ex-info (:message err) {:spawn/refusal err})))
+    (admission/admit! (admission/route-of ling-agent routed-opts))
     (when-let [err (provider-preflight-refusal (:spawn-mode ling-agent) routed-provider)]
       ;; an MCP error (isError), as before; the message is the router's own
       ;; sentence ('provider X has no key (secret :x-api-key); ...') plus its fix
@@ -982,25 +986,22 @@
             (route-spawn! prepared))))
 
 (defn admission-verdict
-  "The model-matrix admission verdict for a planned spawn, through the
-   :spawn/admission extension key: (fn [{:provider :model :tier ...}]) -> nil
-   (admitted) or a refusal map {:reason :message ...}.
-   SEAM: the admission check is owned by card 20261215161830-1fb55723
-   (guard-route-pin: hive-mcp.agent.ling.admission/ext-key, which hive-guard
-   registers its model matrix under). This reads the same key, so dry_run
-   judges exactly what a real spawn is judged by, once that branch lands. With
-   none registered the verdict is {:admitted? true :checked? false}, never a
-   silent pass reported as checked."
-  [plan]
-  (if-let [admit (ext/get-extension :spawn/admission)]
-    (let [refusal (try (admit plan)
-                       (catch Exception e {:error :spawn/admission-failed
-                                           :message (ex-message e)}))]
-      (if refusal
-        {:admitted? false :checked? true :refusal refusal}
-        {:admitted? true :checked? true}))
+  "The model-matrix admission verdict for a planned spawn ROUTE, as data.
+   ROUTE is what a real spawn hands admission (`admission/route-of` over the
+   ling and its routed opts), and the verdict comes from the same
+   `admission/admission-refusal` a real spawn calls at `route-spawn!`, through
+   the `admission/ext-key` extension hive-guard registers its model matrix
+   under (card 20261215161830-1fb55723), so dry_run judges exactly what a real
+   spawn is judged by. With none registered the verdict is
+   {:admitted? true :checked? false}, never a silent pass reported as
+   checked."
+  [route]
+  (if-let [admit (ext/get-extension admission/ext-key)]
+    (if-let [refusal (admission/admission-refusal route admit)]
+      {:admitted? false :checked? true :refusal refusal}
+      {:admitted? true :checked? true})
     {:admitted? true :checked? false
-     :note "no :spawn/admission check is registered (card 20261215161830-1fb55723)"}))
+     :note (str "no " admission/ext-key " check is registered (card 20261215161830-1fb55723)")}))
 
 (m/=> admission-verdict [:=> [:cat :map] :map])
 
@@ -1046,9 +1047,7 @@
                    :routed-model (:model routed-opts) :routed-provider (:provider routed-opts))
         {:keys [mode routed-provider routed-model effort worker-tier requested-mode mode-choice]} ctx
         preflight (preflight-verdicts ctx)
-        admission (admission-verdict {:provider (some-> routed-provider clojure.core/name)
-                                      :model routed-model :tier worker-tier
-                                      :effort effort :backend mode})]
+        admission (admission-verdict (admission/route-of ling-agent routed-opts))]
     (mcp-json
      (cond-> {:dry_run true :spawned false
               :would-spawn (and (:ok? preflight) (:admitted? admission))
@@ -1093,6 +1092,40 @@
                             :token-budget token-budget :task-attached (some? brief)
                             :cwd (:cwd params) :presets presets-vec :project-id project-id}))
 
+(defn- pname [p] (cond (keyword? p) (clojure.core/name p) (some? p) (str p)))
+
+(defn route-why
+  "Pure: one sentence saying why a spawn runs PROVIDER:MODEL. TIER-ROUTE is
+   the tier chain's choice (nil without a tier), CHOICE the router overlay's
+   (nil when it had no opinion), REQUESTED the model the caller named."
+  [{:keys [requested worker-tier tier-route choice provider model]}]
+  (let [resolved (str (pname provider) ":" model)
+        tier-txt (when worker-tier (str "tier " (clojure.core/name worker-tier)))]
+    (cond
+      choice
+      (str (or tier-txt "the request") ": the router's " (pname (:pool choice))
+           " pool (" (pname (:strategy choice)) ", work class " (pname (:work-class choice))
+           ") chose " resolved)
+
+      tier-route
+      (str tier-txt ": "
+           (case (:source tier-route)
+             :config       (str "the configured chain " (pr-str (:path tier-route)))
+             :ling-default (str "the ling default " (pr-str (:path tier-route)))
+             :shipped      "the shipped chain (no [:ling :tiers] configured)"
+             "its chain")
+           " runs " resolved
+           (when (seq (:skipped tier-route))
+             (str ", after skipping " (str/join ", " (map :route (:skipped tier-route))))))
+
+      (not (str/blank? requested))
+      (str "requested model " requested " resolves to " resolved)
+
+      :else
+      (str "no model named: the backend default runs " resolved))))
+
+(m/=> route-why [:=> [:cat :map] :string])
+
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
            seed-model seed-provider token-budget brief params presets-vec project-id
@@ -1105,8 +1138,15 @@
             :backend mode
             :mode-resolved-by (:resolved-by mode-choice)
             :provider routed-provider :model routed-model
-            :tier worker-tier :routed? (some? choice) :requested-model seed-model
-            :requested-provider seed-provider :token-budget token-budget
+            :tier worker-tier :routed? (some? choice)
+            ;; One name each: what the caller asked for, what runs, and why.
+            :requested-model (let [m (:model params)] (when-not (str/blank? m) m))
+            :requested-provider (pname (:provider params))
+            :resolved (str (pname routed-provider) ":" routed-model)
+            :why (route-why {:requested (:model params) :worker-tier worker-tier
+                             :tier-route tier-route :choice choice
+                             :provider routed-provider :model routed-model})
+            :token-budget token-budget
             :task-attached (some? brief) :cwd (:cwd params) :presets presets-vec
             :project-id project-id}
      choice (assoc :router-choice (select-keys choice [:pool :strategy :work-class]))
@@ -1119,7 +1159,9 @@
      task-id (assoc :task-id task-id)
      (:kanban_task_id params) (assoc :kanban-task-id (:kanban_task_id params))
      (= :card brief-source) (assoc :brief-source brief-source)
-     tier-route (assoc :tier-route (select-keys tier-route [:route :chain :skipped :fell-through?]))
+     tier-route (assoc :tier-route (cond-> (select-keys tier-route [:source :path :fell-through?])
+                                     (seq (:skipped tier-route))
+                                     (assoc :skipped (mapv #(select-keys % [:route :reason]) (:skipped tier-route)))))
      (nil? brief) (assoc :warning (str "Spawned with no task: the ling has no brief "
                                        "and will idle until `agent dispatch` sends one.")))))
 

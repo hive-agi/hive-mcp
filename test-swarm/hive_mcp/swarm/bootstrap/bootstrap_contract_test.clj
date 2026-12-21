@@ -21,10 +21,13 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (defn- kind
-  "Which implementation a bootstrap is, by its class name."
+  "Which implementation a bootstrap is, by its class name. NullBootstrap is the
+   in-tree :none null object used when no durable backend is on the classpath;
+   NoopBootstrap is the addon's."
   [bs]
   (let [n (.getName (class bs))]
     (cond (.endsWith n "NoopBootstrap") :noop
+          (.endsWith n "NullBootstrap") :null
           (.endsWith n "DatahikeBootstrap") :datahike
           :else :emacs)))
 
@@ -38,18 +41,23 @@
   (str (System/getProperty "java.io.tmpdir") "/m21-bootstrap-" (random-uuid)))
 
 (defn- routing
-  "Source resolution: explicit arg, then config, then the :emacs default; an
-   unknown or throwing source never escapes."
+  "Source resolution: explicit arg, then config, then the shipped default —
+   :datahike when the durable backend is on the classpath, else :none (never
+   :emacs, which is opt-in through config). An unknown or throwing source
+   never escapes. The classpath probe is PINNED off (addon-available? false),
+   so the golden is the same on a host with and without the addon."
   []
   (let [path (temp-path)
-        built {:explicit-none     (factory/make-bootstrap {:source :none} (constantly "datahike"))
-               :string-source     (factory/make-bootstrap {:source "none"} (constantly nil))
-               :config-none       (factory/make-bootstrap {} (fn [& _] "none"))
-               :config-throws     (factory/make-bootstrap {} (fn [& _] (throw (ex-info "cfg" {}))))
-               :default-emacs     (factory/make-bootstrap {} (constantly nil))
-               :unknown-source    (factory/make-bootstrap {:source :bogus} (constantly nil))
-               :datahike          (factory/make-bootstrap {:source :datahike :db-path path}
-                                                          (constantly nil))}]
+        pin  {:addon-available? false}
+        built {:explicit-none     (factory/make-bootstrap (assoc pin :source :none) (constantly "datahike"))
+               :string-source     (factory/make-bootstrap (assoc pin :source "none") (constantly nil))
+               :config-none       (factory/make-bootstrap pin (fn [& _] "none"))
+               :config-throws     (factory/make-bootstrap pin (fn [& _] (throw (ex-info "cfg" {}))))
+               :default-headless  (factory/make-bootstrap pin (constantly nil))
+               :unknown-source    (factory/make-bootstrap (assoc pin :source :bogus) (constantly nil))
+               :datahike          (factory/make-bootstrap (assoc pin :source :datahike :db-path path)
+                                                          (constantly nil))
+               :emacs-opt-in      (factory/make-bootstrap (assoc pin :source :emacs) (constantly nil))}]
     (into (sorted-map) (map (fn [[k v]] [k (kind v)])) built)))
 
 (golden/deftest-golden factory-routing-golden
@@ -58,16 +66,37 @@
 
 (mut/deftest-mutations make-bootstrap-mutants-caught
   hive-mcp.swarm.bootstrap.factory/make-bootstrap
-  [["always-noop" (fn [_ _] (noop/make-noop-bootstrap))]
+  [["always-null" (fn [_ _] (factory/->NullBootstrap))]
    ["ignores-explicit" (fn [_ config-fn]
                          (if (= "none" (try (config-fn :swarm-sync :source) (catch Exception _ nil)))
-                           (noop/make-noop-bootstrap)
-                           (dh/make-datahike-bootstrap {:db-path (temp-path)})))]]
+                           (factory/->NullBootstrap)
+                           (factory/make-bootstrap {:source :datahike :addon-available? false}
+                                                   (constantly nil))))]]
   (fn []
     (let [r (routing)]
-      (is (= :noop (:explicit-none r)))
-      (is (= :emacs (:default-emacs r)))
+      (is (= :null (:explicit-none r)))
+      (is (= :null (:default-headless r)))
       (is (= :datahike (:datahike r))))))
+
+(deftest default-source-is-datahike-when-the-addon-is-present-test
+  (testing "the shipped default is :datahike with a durable backend, :none without — never :emacs"
+    (is (= :datahike (factory/default-source true)))
+    (is (= :none (factory/default-source false)))
+    (is (= :datahike (kind (factory/make-bootstrap {:addon-available? true} (constantly nil))))
+        "with the durable backend present the default builds the datahike bootstrap")
+    (is (= :null (kind (factory/make-bootstrap {:addon-available? false} (constantly nil))))
+        "with no durable backend the default builds the null bootstrap, not the emacs one")
+    (is (= :emacs (kind (factory/make-bootstrap {:source :emacs :addon-available? false}
+                                               (constantly nil))))
+        ":emacs stays opt-in")))
+
+(deftest null-bootstrap-keeps-nothing-test
+  (let [bs (factory/make-bootstrap {:source :none :addon-available? false} (constantly nil))]
+    (is (m/validate bp/Bootstrap bs))
+    (is (= [] (factory/load-slaves bs)))
+    (is (identical? bs (factory/snapshot-slave! bs "s1" {:name "s1"})))
+    (is (identical? bs (factory/forget-slave! bs "s1")))
+    (is (nil? (factory/close! bs)))))
 
 (deftest every-built-bootstrap-satisfies-the-port-test
   (doseq [bs [(noop/make-noop-bootstrap)
@@ -137,7 +166,10 @@
 
 (deftest factory-without-the-addon-test
   (testing "the :emacs source is built in hive-mcp and needs no addon"
-    (is (= :emacs (kind (factory/make-bootstrap {} (constantly nil)))))
+    (is (= :null (kind (factory/make-bootstrap {} (constantly nil))))
+        "with no addon the shipped default is :none, never :emacs")
+    (is (= :emacs (kind (factory/make-bootstrap {:source :emacs} (constantly nil))))
+        ":emacs is still buildable, opt-in")
     (is (m/validate bp/Bootstrap (factory/make-bootstrap {:source :emacs} (constantly nil)))))
   (when-not (gate/present?)
     (testing "every source the addon builds raises :swarm/addon-missing"

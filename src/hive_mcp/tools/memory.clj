@@ -27,7 +27,8 @@
             [hive-mcp.tools.memory.migration :as migration]
             [hive-mcp.tools.memory.review :as review]
             [hive-mcp.memory.type-registry :as type-registry]
-            [hive-mcp.tools.memory.reconcile :as reconcile]))
+            [hive-mcp.tools.memory.reconcile :as reconcile]
+            [hive-mcp.tools.memory.seed :as seed]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -37,7 +38,17 @@
 ;; ============================================================
 
 ;; CRUD Operations
-(def handle-mcp-memory-add #'crud/handle-add)
+(def handle-mcp-memory-add
+  "Add one entry. Project scope: the entry's project-id is the first
+   `scope:project:<id>` tag in `tags` (caller-explicit wins), else the project
+   of `directory`, else the session project; `scope:global` is a visibility
+   tag and never overrides it. Axiom gate: type=\"axiom\" is NOT written
+   directly, it is a NOMINATION: the entry is parked as type
+   `axiom-candidate`, tagged `axiom-pending`, listed for human review at the
+   next catchup, and the answer carries `queued_for_review`. Write it so a
+   reviewer can judge it: the invariant, and why breaking it is a category
+   error rather than a footgun. Only a human resolves it, via `review`."
+  #'crud/handle-add)
 (def handle-mcp-memory-query #'crud/handle-query)
 (def handle-mcp-memory-query-metadata #'crud/handle-query-metadata)
 (def handle-mcp-memory-get-full #'crud/handle-get-full)
@@ -47,30 +58,61 @@
 (def handle-mcp-memory-update-tags #'crud/handle-update-tags)
 
 (def handle-mcp-memory-edit
-  "Edit a memory entry in place (ID preserved → KG edges preserved)."
+  "Edit an entry in place: the id is kept, so its KG edges are kept. Params:
+   id (required), type, content, find+replace, tags, duration,
+   abstraction_level, reason. find+replace (exclusive with content) swaps the
+   one exact occurrence of find; zero or several occurrences is an error. Any
+   other param is rejected with an error, never ignored. A content change
+   re-embeds the entry. Synchronous by default: a get right after sees it."
   #'crud/handle-edit)
 
 (def handle-mcp-memory-batch-edit
-  "Batch memory edit. Sequential per-op; summary + per-op results."
+  "Batch memory edit over operations:[...] (each one an `edit`), sequential,
+   answering a summary and per-op results; dry-run:true validates without
+   writing. Synchronous by default."
   #'crud/handle-batch-edit)
 
 (def handle-mcp-memory-review
-  "List or resolve the human review queue for write-gated types.
-   No id => list pending. id + verdict => approve (lands the requested type)
-   or reject (lands :as, default principle)."
+  "List or resolve the human review queue for write-gated types. With NO id
+   it lists EVERY gate's pending queue, grouped by queue type (limit per
+   queue, default 25); `type` narrows it to one queue. id + verdict=approve
+   lands the originally requested type (axiom); verdict=reject lands `as`
+   (default principle). Both strip the pending tags and stamp an audit trail.
+   Reviewing is a human decision: do not approve your own nomination unless
+   the user asked you to."
   #'review/handle-review)
 
 (def handle-mcp-memory-reembed
-  "Re-embed a memory entry by id without rewriting content."
+  "Re-vectorize an entry by id without rewriting its content. Use after an
+   embedding-model swap, a vector-index rebuild or stale-vector recovery.
+   Keeps id, content, tags, edges, duration, abstraction-level and
+   project-id."
   #'crud/handle-reembed)
 
 (def handle-mcp-memory-batch-reembed
-  "Batch re-embed; sequential per-op; summary + per-op results."
+  "Batch re-embed over ids:[...], one `reembed` each, sequential, answering a
+   summary and per-op results."
   #'crud/handle-batch-reembed)
 
 (def handle-mcp-memory-reconcile
-  "Report vector-index ids absent from the entry store, and the reverse. Read-only."
+  "Report drift between the entry store (source of truth) and the vector
+   index: orphan-vector-ids (in the index, not the store),
+   unindexed-store-ids, nil-vector-ids and counts (limit caps each id list,
+   default 100). Read-only and synchronous; on a big store it is a full id
+   scan, so run it off-peak. purge=true adds a DRY RUN of deleting the orphan
+   vector records (counts only); purge=true with i_mean_it=true deletes them
+   through the vector index's purge port, after re-reading the store ids so no
+   id the store holds is deleted. It never deletes or edits an entry-store
+   row. Purge mode answers 'refused' (nothing deleted, reason given) unless
+   both sources report complete listings, when the store listing is empty
+   while orphan candidates exist, and when the plan exceeds half of the vector
+   ids; a store whose vectors share the entry row answers 'unsupported'."
   #'reconcile/handle-reconcile)
+
+(def handle-mcp-memory-seed
+  "Import the shipped seed pack (hive's operating knowledge as skill files)
+   into memory + KG. Idempotent; operator-edited entries are kept and reported."
+  #'seed/handle-seed)
 
 ;; Search Operations
 (def handle-mcp-memory-search-semantic #'search/handle-search-semantic)
@@ -92,7 +134,11 @@
 
 ;; Migration Operations
 (def handle-mcp-memory-migrate-project #'migration/handle-migrate-project)
-(def handle-mcp-memory-migrate-scoped #'migration/handle-migrate-scoped)
+(def handle-mcp-memory-migrate-scoped
+  "Move entries to another project scope. A write, so it is queued: when no
+   ---TOOLRESULT--- arrives, read the result back with batch-get and check
+   each entry's project-id."
+  #'migration/handle-migrate-scoped)
 (def handle-mcp-memory-import-json #'migration/handle-import-json)
 (def handle-mcp-memory-rename-project #'migration/handle-rename-project)
 

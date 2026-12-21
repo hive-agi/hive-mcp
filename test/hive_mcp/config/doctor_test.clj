@@ -4,7 +4,10 @@
    Emacs, and the secret-never-printed guarantee."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [hive-mcp.config.doctor :as doctor]))
+            [hive-mcp.config.doctor :as doctor]
+            [hive-mcp.memory.seed :as seed]
+            [hive-mcp.memory.seed.pack :as pack]
+            [hive-mcp.test.stub.memory-store :as mem-stub]))
 
 (def providers
   {:anthropic {:dispatch :anthropic-oauth :secret-key :anthropic-api-key}
@@ -139,6 +142,58 @@
 (deftest every-problem-id-is-in-the-catalog
   (doseq [id [:no-backends :backend-no-providers :configured-backend-missing :no-credentials
               :tier-keyless :tier-unknown-provider :tier-no-route :default-spawn-needs-editor
-              :spawn-chain-editor-only :port-editor-only :matrix-invalid :matrix-stale]]
+              :spawn-chain-editor-only :port-editor-only :matrix-invalid :matrix-stale
+              :seed-not-seeded :seed-diverged :seed-store-down :no-memory-store]]
     (is (get-in doctor/problem-catalog [id :fix]) (str id " has a fix"))
     (is (get-in doctor/problem-catalog [id :symptom]) (str id " has a symptom"))))
+
+;;; ------------------------------------------------------------ seed state
+
+(deftest the-seed-section-reports-each-state-with-its-fix
+  (testing "seeded: no problem, no fix"
+    (let [r (doctor/diagnose (facts :seed {:state :seeded :pack/version "2" :stored-versions ["2"]
+                                           :missing [] :outdated [] :edited []}))]
+      (is (= :seeded (get-in r [:seed :state])))
+      (is (nil? (get-in r [:seed :fix])))
+      (is (= #{} (ids r)))))
+  (testing "not seeded names memory seed"
+    (let [r (doctor/diagnose (facts :seed {:state :not-seeded :pack/version "2" :missing ["a" "b"]}))]
+      (is (contains? (ids r) :seed-not-seeded))
+      (is (str/includes? (get-in r [:seed :fix]) "memory seed"))
+      (is (str/includes? (:fix (first (:problems r))) "memory seed"))))
+  (testing "diverged names what differs and memory seed"
+    (let [r (doctor/diagnose (facts :seed {:state :diverged :pack/version "3" :stored-versions ["2"]
+                                           :missing ["seed-hive-guards"] :outdated ["seed-hive-tools-tour"]}))
+          p (first (filter #(= :seed-diverged (:id %)) (:problems r)))]
+      (is (some? p))
+      (is (str/includes? (:what p) "seed-hive-guards"))
+      (is (str/includes? (:what p) "seed-hive-tools-tour"))
+      (is (str/includes? (:what p) "pack version 2"))
+      (is (str/includes? (:fix p) "memory seed"))))
+  (testing "store down names the store's error"
+    (let [r (doctor/diagnose (facts :seed {:state :store-down :pack/version "2" :error "milvus: refused"}))
+          p (first (filter #(= :seed-store-down (:id %)) (:problems r)))]
+      (is (str/includes? (:what p) "milvus: refused"))
+      (is (str/includes? (:fix p) "memory seed"))))
+  (testing "no store configured"
+    (is (contains? (ids (doctor/diagnose (facts :seed {:state :no-store}))) :no-memory-store)))
+  (testing "no seed facts at all is reported as unknown, not a problem"
+    (let [r (doctor/diagnose (facts :seed nil))]
+      (is (= :unknown (get-in r [:seed :state])))
+      (is (= #{} (ids r))))))
+
+(deftest collect-seed-reads-the-store-through-its-ports
+  (let [pack     (pack/load-pack pack/index-resource nil)
+        seeded   (doto (mem-stub/->stub) (seed/seed! pack nil {}))
+        collect  (fn [store-set? store]
+                   (doctor/collect-seed (constantly store-set?) (constantly store)
+                                        (constantly pack) seed/seed-state))]
+    (is (= :not-seeded (:state (collect true (mem-stub/->stub)))))
+    (is (= :seeded (:state (collect true seeded))))
+    (is (= :store-down (:state (collect true (mem-stub/->observing (mem-stub/->stub) {:get-entry "down"})))))
+    (is (= {:state :no-store} (collect false nil)))
+    (testing "the whole doctor over an empty store: not seeded, fix memory seed"
+      (let [r (doctor/diagnose (facts :seed (collect true (mem-stub/->stub))))]
+        (is (contains? (ids r) :seed-not-seeded))
+        (is (= "run `memory seed` (idempotent; `memory seed dry_run=true` shows what it writes)"
+               (get-in r [:seed :fix])))))))
