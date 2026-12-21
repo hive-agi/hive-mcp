@@ -62,11 +62,13 @@
     ;; + backed-status? (lifecycle, with its m/=> contract; agent cleanup keeps
     ;;   a ling whose headless backend still holds its loop, :aborting included): 60.
     ;; + shout-ring (status, the LIVE agent shout ring the digest projects): 61.
+    ;; + run-answer (lifecycle: collect's run-status fallback for a native
+    ;; subscription run, with its m/=> contract): 62.
     ;; FB-2 (spawn preflight / dry_run) adds 8 contracted public fns in
     ;; tools.agent.spawn (provider-backend, backend-provider-refusal,
     ;; credential-message, vessel-need, accepted-modes, accepted-mode?,
-    ;; admission-verdict, dry-run?): 69 == covered.
-    (is (= 69 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; admission-verdict, dry-run?): 70 == covered.
+    (is (= 70 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)
