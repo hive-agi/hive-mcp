@@ -26,7 +26,7 @@
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
     hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief
-    hive-mcp.tools.kanban.owner-liveness])
+    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -57,8 +57,11 @@
     ;; apply-triple-edit, with-triple-edit, dependents, register!;
     ;; requires-check open-dependents, reopened?, after-commit!; events
     ;; after-commit, triple-off-error
-    (is (= 198 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 198 (count (:covered report))))))
+    ;; 207 = 198 + KANBAN-IMAGES: attachments (attachments-of, listing,
+    ;; with-attachment, without-attachment, attachments-fx, register!,
+    ;; attach!, detach!, live-store-fn)
+    (is (= 207 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 207 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)
