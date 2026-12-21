@@ -7,14 +7,13 @@
             [hive-mcp.tools.agent.dag :as dag]
             [hive-mcp.tools.agent.lifecycle :as lifecycle]
             [hive-mcp.agent.type-registry :as agent-type-registry]
-            [hive-mcp.agent.spawn-mode-registry :as spawn-registry]
             [hive-mcp.schema.tools :as schema]
             [taoensso.timbre :as log]
             [hive-mcp.dispatch.verbs :as verbs]
             [hive-mcp.batch.cli-adapter :as bca]
             [hive-mcp.tools.swarm.batch :as swarm-batch]
             [hive-mcp.extensions.registry :as ext]
-            [hive-mcp.tools.core :refer [mcp-error]]
+            [hive-mcp.tools.core :refer [mcp-error mcp-json]]
             [malli.core :as m]
             [hive-mcp.agent.ling.spawn :as ling-spawn]
             [hive-mcp.extensions.effort :as effort]
@@ -101,13 +100,38 @@
 
 (m/=> handle-gated-spawn [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
 
+(defn batch-spawn-dry-run
+  "`agent batch-spawn dry_run:true`: every operation is planned by the same
+   path as `agent spawn dry_run:true` (backend, provider, model, effort, the
+   rule behind each, preflight and admission verdicts), the outer params
+   merged under each op, and nothing starts. An op's own dry_run:true inside a
+   real batch is already honoured by spawn/handle-spawn."
+  [{:keys [operations] :as params}]
+  (let [shared (dissoc params :operations :parallel :command :dry_run :dry-run)
+        plans (vec (map-indexed
+                    (fn [i op]
+                      (let [res (spawn/handle-spawn (assoc (merge shared (dissoc op :id :tool :depends_on :wave :command))
+                                                           :dry_run true))
+                            body (try (json/read-str (:text res) :key-fn keyword)
+                                      (catch Exception _ {:error (:text res)}))]
+                        (cond-> (assoc body :op (or (:id op) i))
+                          (:isError res) (assoc :refused true))))
+                    operations))]
+    (mcp-json {:dry_run true :executed false :planned plans
+               :would-spawn (every? :would-spawn plans)})))
+
+(m/=> batch-spawn-dry-run [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
+
 (defn handle-gated-batch-spawn
   "`agent batch-spawn`: the gate judges the whole call, every operation
-   included, before any of them spawns."
+   included, before any of them spawns. dry_run:true plans every op and
+   starts nothing (`batch-spawn-dry-run`)."
   [params]
   (if-let [refusal (spawn-gate-refusal :batch-spawn params)]
     (mcp-error refusal)
-    (batch-spawn-handler params)))
+    (if (and (seq (:operations params)) (spawn/dry-run? params))
+      (batch-spawn-dry-run params)
+      (batch-spawn-handler params))))
 
 (m/=> handle-gated-batch-spawn [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
 
@@ -269,9 +293,11 @@
                                           :description (:provider (param-docs))}
                               "task" {:type "string"
                                       :description "Initial task to dispatch on spawn (prompt is accepted as an alias). Without one the ling idles; the response then carries task-attached false and a warning."}
+                              "dry_run" {:type "boolean"
+                                         :description "[spawn, batch-spawn] Plan only: start no process and answer the backend, provider, model and effort the spawn would run, the config path or rule that decided each (because), the preflight verdict (provider served by the backend, provider credential, editor vessel, effort/chat-point support) and the model-matrix admission verdict."}
                               "spawn_mode" {:type "string"
-                                            :enum (spawn-registry/mcp-enum)
-                                            :description "Spawn mode for lings. Default when omitted: operator config.edn [:ling :default-spawn-mode], shipped 'headless' (OS subprocess, no Emacs required); 'claude'/'vterm' run the Claude Code TUI in an Emacs buffer and need a running Emacs daemon: spawn asks the daemon to answer first and refuses up front (naming the headless fallback) when it does not. For 'claude'/'vterm', success:true means Emacs was asked to open the session; the task is typed in only after the session reports ready, in the background, so confirm the ling started with `agent status` before relying on it. Headless mode captures stdout to ring buffer and supports stdin dispatch. NOTE: 'headless' is ABSTRACT — the concrete backend (:hive-agent, …) is resolved at spawn time via the headless-registry: operator override in ~/.config/hive-mcp/config.edn [:headless :default-backend] wins, otherwise priority-ranked addon-contributed backends are tried in registration order. The response's :spawn-mode reflects the resolved backend, not the requested 'headless' alias. To force a specific backend, pass spawn_mode directly (e.g. 'hive-agent') instead of 'headless'."}
+                                            :enum (spawn/accepted-modes)
+                                            :description "Spawn mode for lings: claude | vterm | headless, or any backend name a spawn answer reports under `backend` (e.g. the agent backend, claude-process), which can be passed back as is. The answer reports `requested-mode` and `backend` separately. Default when omitted: operator config.edn [:ling :default-spawn-mode], shipped 'headless' (OS subprocess, no Emacs required); 'claude'/'vterm' run the Claude Code TUI in an Emacs buffer and need a running Emacs daemon: spawn asks the daemon to answer first and refuses up front (naming the headless fallback) when it does not. For 'claude'/'vterm', success:true means Emacs was asked to open the session; the task is typed in only after the session reports ready, in the background, so confirm the ling started with `agent status` before relying on it. Headless mode captures stdout to ring buffer and supports stdin dispatch. NOTE: 'headless' is ABSTRACT — the concrete backend (:hive-agent, …) is resolved at spawn time via the headless-registry: operator override in ~/.config/hive-mcp/config.edn [:headless :default-backend] wins, otherwise priority-ranked addon-contributed backends are tried in registration order. The response's :spawn-mode reflects the resolved backend, not the requested 'headless' alias. To force a specific backend, pass spawn_mode directly (e.g. 'hive-agent') instead of 'headless'."}
                               "agents" {:type "object"
                                         :description "[spawn] Subagent definitions for SDK-style sessions. Map of agent-name to agent definition object. Each definition: {description: string, prompt: string, tools?: string[], model?: 'sonnet'|'opus'|'haiku'|'inherit'}. Only effective when the resolved headless backend supports subagent definitions. Ignored by other headless backends (e.g. :hive-agent)."}
 
