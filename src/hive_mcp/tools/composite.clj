@@ -208,6 +208,15 @@
    Returns the properties map on success, `{}` when SYM's namespace is absent
    or holds no such var.
 
+   The tool-def is read through `dispatch/current`, so a subdomain whose
+   advertised descriptions depend on host state — its def carries a
+   ::dispatch/refresh port, e.g. hive-mcp.tools.consolidated.agent's
+   model/provider docs, which change once an addon installs its spawn router
+   AFTER this namespace loaded — answers its CURRENT properties. The returned
+   properties then carry a ::dispatch/refresh port of their own, which
+   `fold-subdomain-props` sees and keeps on the root it folds into, so every
+   later surface refresh reads the current descriptions too.
+
    Resolution goes through `hive-mcp.dispatch.lazy/resolve-lazily`, the path
    `lazy-resolve-handlers` takes, so a load that THREW is not frozen into `{}`:
    the answer is an empty map whose metadata carries the load error and the
@@ -224,11 +233,29 @@
   ([sym] (lazy-resolve-schema-props sym nil))
   ([sym opts]
    (let [props-of (fn [var-ref]
-                    (let [v  @var-ref
-                          td (cond (fn? v)         (first (v))
-                                   (sequential? v) (first v)
-                                   :else           v)]
-                      (or (get-in td [:inputSchema :properties]) {})))
+                    (let [v       @var-ref
+                          td0     (cond (fn? v)         (first (v))
+                                        (sequential? v) (first v)
+                                        :else           v)
+                          ;; read the port off the RAW def: dispatch/current
+                          ;; answers the refreshed plain map, which has no meta
+                          live?   (boolean (and (map? td0)
+                                                (::dispatch/refresh (meta td0))))
+                          props   (or (get-in (dispatch/current td0)
+                                              [:inputSchema :properties])
+                                      {})]
+                      (if live?
+                        (let [self (volatile! nil)]
+                          (vreset! self
+                                   (with-meta props
+                                     {::dispatch/refresh
+                                      (fn []
+                                        (let [p2 (or (get-in (dispatch/current td0)
+                                                             [:inputSchema :properties])
+                                                     {})]
+                                          (if (= p2 @self) @self p2)))}))
+                          @self)
+                        props)))
          r        (lazy/resolve-lazily sym props-of opts)]
      (if-let [msg (lazy/load-error r)]
        (let [self (volatile! nil)
@@ -246,31 +273,39 @@
    (`lazy-resolve-schema-props`) merged UNDER its own, so a root description
    wins, and `command` left to the root.
 
-   When a subdomain's load threw, the answer carries a ::dispatch/refresh
-   port. Reading it through `dispatch/current` (the tool registry does, for
-   every root it advertises) re-reads the failed subdomains, each retrying at
-   most once per cooldown, and answers the tool-def folded over what they
-   advertise now, so tools/list carries the recovered params with no reload of
-   the root. Once none is failed that tool-def is kept and answered from then
-   on. OPTS are `resolve-lazily`'s test seams."
+   The answer carries a ::dispatch/refresh port when either
+     - a subdomain's load threw, or
+     - a subdomain advertises params that depend on host state (its own
+       ::dispatch/refresh port, e.g. hive-mcp.tools.consolidated.agent's
+       model/provider descriptions, which change once an addon installs its
+       spawn router AFTER this tree loaded).
+   Reading the tool-def through `dispatch/current` (the tool registry does,
+   for every root it advertises) re-reads every subdomain through its own
+   port — each retrying a failed load at most once per cooldown — and answers
+   the tool-def folded over what they advertise NOW, so tools/list carries
+   the recovered params and the current descriptions with no reload of the
+   root. A subdomain set that is settled at fold time (nothing failed, nothing
+   live) is folded once and carries no port. OPTS are `resolve-lazily`'s test
+   seams."
   ([base syms] (fold-subdomain-props base syms nil))
   ([base syms opts]
-   (let [subs    (mapv #(lazy-resolve-schema-props % opts) syms)
-         fold    (fn [ps]
-                   (update-in base [:inputSchema :properties]
-                              #(merge (dissoc (apply merge-with merge {} ps) "command") %)))
-         failed? (fn [ps] (boolean (some lazy/load-error ps)))]
-     (if-not (failed? subs)
+   (let [subs     (mapv #(lazy-resolve-schema-props % opts) syms)
+         fold     (fn [ps]
+                    (update-in base [:inputSchema :properties]
+                               #(merge (dissoc (apply merge-with merge {} ps) "command") %)))
+         failed?  (fn [ps] (boolean (some lazy/load-error ps)))
+         ;; the port lives on the RAW subdomain props: dispatch/current answers
+         ;; the refreshed plain map, which carries no meta
+         live?    (fn [ps] (boolean (some #(::dispatch/refresh (meta %)) ps)))
+         settled? (fn [ps] (and (not (failed? ps)) (not (live? ps))))]
+     (if (settled? subs)
        (fold subs)
-       (let [done (volatile! nil)]
-         (with-meta (fold subs)
+       (let [last* (volatile! (fold subs))]
+         (with-meta @last*
            {::dispatch/refresh
             (fn []
-              (or @done
-                  (let [ps (mapv dispatch/current subs)
-                        td (fold ps)]
-                    (when-not (failed? ps) (vreset! done td))
-                    td)))}))))))
+              (let [td (fold (mapv dispatch/current subs))]
+                (if (= td @last*) @last* (do (vreset! last* td) td))))}))))))
 
 ;; =============================================================================
 ;; Composite Handler Builder

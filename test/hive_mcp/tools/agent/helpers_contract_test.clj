@@ -5,7 +5,7 @@
    merge-with-elisp-lings with the elisp rows and the liveness probe
    injected (DataScript rows win, every surviving elisp row is reconciled),
    and a golden over format-agent."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [hive-mcp.tools.agent.helpers :as h]
             [hive-mcp.tools.agent.reconcile :as rc]
             [hive-schemas.test :refer [deftrifecta-from-schema]]
@@ -80,3 +80,31 @@
   (is (re-matches #"ling-[0-9a-f-]{36}" (h/generate-agent-id :ling)))
   (is (not= (h/generate-agent-id :ling) (h/generate-agent-id :ling)))
   (is (nil? (h/query-elisp-lings)) "no swarm addon in the unit JVM: unavailable, not empty"))
+
+(deftest a-row-reports-what-the-ling-runs-on-and-what-it-spent
+  ;; feedback 2026-12-15, item 7: status rows carried no backend, model, turns
+  ;; or cost, though spawn stamps provider and model on the registry row.
+  (let [row (h/format-agent {:slave/id "a" :slave/depth 1 :slave/status :working
+                             :ling/spawn-mode :hive-agent
+                             :ling/provider "venice"
+                             :ling/model "deepseek-v4-flash"
+                             :ling/effort :high
+                             :slave/turns 12
+                             :slave/cost-usd 0.0042})]
+    (is (= :hive-agent (:backend row)))
+    (is (= "venice" (:provider row)))
+    (is (= "deepseek-v4-flash" (:model row)))
+    (is (= :high (:effort row)))
+    (is (= 12 (:turns row)))
+    (is (= 0.0042 (:cost-usd row)))
+    (testing "a backend that reported no telemetry leaves the keys ABSENT, never zero"
+      (let [bare (h/format-agent {:slave/id "a" :slave/depth 1 :ling/spawn-mode :claude})]
+        (is (not (contains? bare :turns)))
+        (is (not (contains? bare :cost-usd)))
+        (is (not (contains? bare :provider)))
+        (is (= :claude (:backend bare)) "the spawn mode stands in when no backend id was reported")))
+    (testing "a reported zero IS reported (0 spent is a fact, not an absent value)"
+      (let [zero (h/format-agent {:slave/id "a" :slave/depth 1
+                                  :slave/turns 0 :slave/cost-usd 0.0})]
+        (is (= 0 (:turns zero)))
+        (is (= 0.0 (:cost-usd zero)))))))
