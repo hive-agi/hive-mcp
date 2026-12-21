@@ -218,7 +218,11 @@
    [:old-priority :any]
    [:new-priority :any]
    [:added-tags {:optional true} [:vector TagIn]]
-   [:removed-tags {:optional true} [:vector TagIn]]])
+   [:removed-tags {:optional true} [:vector TagIn]]
+   [:old-requires {:optional true} :any]
+   [:new-requires {:optional true} :any]
+   [:old-establishes {:optional true} :any]
+   [:new-establishes {:optional true} :any]])
 
 (def EditPlan
   "`edit-plan`: an edit over an entry, as the values its effects are built
@@ -280,11 +284,15 @@
    [:kanban/archive-external {:optional true} [:map [:entry :map] [:task-id :any]]]])
 
 (def TripleRefused
-  "Effect map of a write the card-triple guard refused: nothing is written."
+  "Effect map of a write the card-triple guard refused: nothing is written.
+   :rule :declaration is a triple that can never be met (`declaration-refusal`);
+   its :problems carry the reasons (N1)."
   [:map {:closed true}
    [:kanban/triple-refused
-    [:map [:refused [:= true]] [:rule [:enum :requires-met :establishes-evidence]]
-     [:task-id :any] [:path :keyword] [:message :string]]]])
+    [:map [:refused [:= true]]
+     [:rule [:enum :requires-met :establishes-evidence :declaration]]
+     [:task-id :any] [:path :keyword] [:message :string]
+     [:problems {:optional true} [:vector :map]]]]])
 
 (def RequiresHeld
   "Effect map of a requires check that had nothing to change."

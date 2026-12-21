@@ -229,9 +229,12 @@
     :message "Task queued - waiting for file conflicts to clear"}))
 
 (defn handle-swarm-dispatch
-  "Dispatch a prompt to a slave with pre-flight conflict checks."
+  "Dispatch a prompt to a slave with pre-flight conflict checks. Goes through
+   the editor vessel; with none, the error names `agent dispatch`, the
+   headless route."
   [{:keys [slave_id prompt timeout_ms files]}]
-  (core/with-swarm
+  (if-not (core/swarm-addon-available?)
+    (core/dispatch-unavailable-error)
     (let [ctx (dispatch-ctx/ensure-context prompt)
           resolved-prompt (:prompt (dispatch-ctx/resolve-context ctx))
           preflight (coord/dispatch-or-queue!

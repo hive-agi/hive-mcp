@@ -13,7 +13,8 @@
             [hive-mcp.tools.result-bridge :as rb]
             [taoensso.timbre :as log]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -279,5 +280,10 @@
   ;; description wins over the subdomain's and every subdomain param that the
   ;; root does not restate still reaches its handler.
   (composite/fold-subdomain-props base-tool-def subdomain-tool-syms))
+
+(defmethod tool-contract/tool-presentation "project" [_]
+  ;; kanban delete removes a card.
+  {:title "Projects, kanban and sessions"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (def tools [tool-def])
