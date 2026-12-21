@@ -204,7 +204,9 @@
      :chatgpt-oauth    `:chatgpt`, the ChatGPT backend client, which takes the
                        codex login's OAuth token only.
      :subscription     a hive-agent subscription runtime of the same name
-                       (`:codex`, `:kimi`), run as its own CLI.
+                       (`:codex`, `:kimi`, `:agy`), run as its own CLI. `:agy`
+                       is Gemini through the Antigravity CLI login: one text
+                       turn per call, no tools.
    All others hit OpenAI-compat /v1/chat/completions endpoints.
 
    This is a SEED, not the definition: config `:llm-providers` extends,
@@ -229,6 +231,8 @@
    :codex         {:dispatch      :subscription
                    :secret-key    nil}
    :kimi          {:dispatch      :subscription
+                   :secret-key    nil}
+   :agy           {:dispatch      :subscription
                    :secret-key    nil}
    :openrouter    {:api-url       "https://openrouter.ai/api/v1/chat/completions"
                    :secret-key    :openrouter-api-key
