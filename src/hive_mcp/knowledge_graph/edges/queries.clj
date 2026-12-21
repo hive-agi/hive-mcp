@@ -149,35 +149,49 @@
           candidates (conn/query query (vec node-id-set))]
       (filterv #(contains? node-id-set (:kg-edge/to %)) candidates))))
 
+(def ^:private edge-batch-query
+  ;; One read for a whole batch: `[?e :kg-edge/id]` keeps only eids that
+  ;; still name an edge, `?e` in :find keeps one row per entity.
+  (list :find '?e (list 'pull '?e edge-pull-pattern)
+        :in '$ '[?e ...]
+        :where '[?e :kg-edge/id]))
+
 (defn pull-edge-batch
-  "Pull `edge-pull-pattern` for a batch of entity IDs.
-   Drops nils (e.g. if an edge was retracted between enumeration and pull)
-   and strips :db/id so callers see the same shape as the old query path."
+  "Pull `edge-pull-pattern` for a batch of entity IDs as ONE store read,
+   answered in the order of `eids`. Drops eids that no longer name an edge
+   (retracted between enumeration and pull) and strips :db/id so callers see
+   the same shape as the old query path."
   [eids]
-  (into []
-        (keep (fn [eid]
-                (when-let [pulled (conn/pull-entity edge-pull-pattern eid)]
-                  ;; Datahike returns an empty map on retracted eids; treat
-                  ;; missing :kg-edge/id as "not an edge anymore".
-                  (when (:kg-edge/id pulled)
-                    (dissoc pulled :db/id)))))
-        eids))
+  (if (empty? eids)
+    []
+    (let [by-eid (into {} (map (fn [[e pulled]] [e (dissoc pulled :db/id)]))
+                       (conn/query edge-batch-query (vec eids)))]
+      (into [] (keep by-eid) eids))))
+
+(defn edge-rows
+  "Lazy seq of [eid edge] for every edge, ascending by entity id, each edge
+   shaped like a `pull-edge-batch` row, read as one AEVT walk per
+   `edge-pull-pattern` attribute from one snapshot. nil when the active
+   engine has no AEVT walk; callers then pull per entity."
+  []
+  (conn/entity-rows :kg-edge/id edge-pull-pattern))
+
+(m/=> edge-rows [:=> [:cat] [:maybe [:sequential [:tuple :int :map]]]])
 
 (defn get-all-edges
-  "Get all edges in the KG, streamed via batched narrow pulls.
+  "Get all edges in the KG, streamed.
 
-   Iterates the attribute-first index on :kg-edge/id to enumerate edge
-   entity IDs without materializing values, then pulls a fixed set of
-   edge attributes in batches of `:batch-size` entities. Avoids the OOM
-   that `(pull ?e [*])` on 1.2M edges hit against a 4GB heap.
+   On an engine with an AEVT walk (Datahike, DataScript) the edges come from
+   `edge-rows`: one index walk per edge attribute, merge-joined on the entity
+   id, from one snapshot. Elsewhere it enumerates :kg-edge/id and pulls
+   `edge-pull-pattern` in batches of `:batch-size` entities. Either way no
+   `(pull ?e [*])`, the OOM trigger on 1.2M edges.
 
-   Returns a lazy sequence of edge maps with :kg-edge/* keys. Callers that
-   need realized collections (counting, sort-by, seq-into-vec) will naturally
-   force the sequence — that's fine and expected; the savings come from
-   per-batch allocation, not from deferring the whole walk.
+   Returns a lazy sequence of edge maps with :kg-edge/* keys, ascending by
+   entity id.
 
    Options:
-     :batch-size - Edges pulled per batch (default 500)
+     :batch-size - Edges pulled per batch on the pull path (default 500)
 
    Arities:
      (get-all-edges)                => all edges
@@ -188,14 +202,11 @@
   ([scope]
    (get-all-edges scope nil))
   ([scope {:keys [batch-size] :or {batch-size default-edge-batch-size}}]
-   (let [batch (max 1 (long batch-size))
-         eids (conn/eids-by-attr :kg-edge/id)
-         batches (partition-all batch eids)
-         ;; mapcat over batches keeps the outer seq lazy — one batch at
-         ;; a time is materialized. Callers that do (doall all-edges) will
-         ;; walk everything; callers that do (take 1000 all-edges) only
-         ;; pay for 2 batches.
-         all (mapcat pull-edge-batch batches)]
+   (let [all (if-let [rows (edge-rows)]
+               (map second rows)
+               (let [batch (max 1 (long batch-size))]
+                 (mapcat pull-edge-batch
+                         (partition-all batch (conn/eids-by-attr :kg-edge/id)))))]
      (if scope
        (filter #(= scope (:kg-edge/scope %)) all)
        all))))

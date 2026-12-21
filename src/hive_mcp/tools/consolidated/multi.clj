@@ -15,7 +15,8 @@
             [hive-mcp.multi.registry.tools :as r-tools]
             [hive-mcp.context.request :as ctx]
             [hive-mcp.multi.param-coerce :as param-coerce]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-spi.tool.contract :as tool-contract]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -638,5 +639,10 @@
                  :additionalProperties true
                  :required []}
    :handler #'handle-multi})
+
+(defmethod tool-contract/tool-presentation "multi" [_]
+  ;; multi reaches every other root, so it carries the union of their effects.
+  {:title "Any hive operation, or several at once"
+   :annotations {:destructiveHint true :openWorldHint true}})
 
 (def tools [tool-def])

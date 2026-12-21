@@ -8,17 +8,7 @@
    :age-minutes nil}},
  :other {},
  :broadcast
- {:type "text",
-  :text
-  "Swarm host unavailable: no :vessel :dispatch capability is registered, or the vessel reports its swarm addon unloaded.",
-  :isError true},
- :presets
- {:type "text",
-  :text
-  "Swarm host unavailable: no :vessel :dispatch capability is registered, or the vessel reports its swarm addon unloaded.",
-  :isError true},
- :status
- {:type "text",
-  :text
-  "Swarm host unavailable: no :vessel :dispatch capability is registered, or the vessel reports its swarm addon unloaded.",
-  :isError true}}
+ {:isError true,
+  :keys (:delivered-count :error :failed :message :recipient-ids :via)},
+ :presets [],
+ :status {:isError false, :keys (:by-status :count :slaves-detail :via)}}

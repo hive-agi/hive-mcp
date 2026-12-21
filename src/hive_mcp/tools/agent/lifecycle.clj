@@ -14,10 +14,11 @@
             [taoensso.timbre :as log]
             [clojure.string :as str]
             [hive-mcp.swarm.sync :as sync]
-            [malli.core :as m]
-            [hive-mcp.tools.result-bridge :as rb]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
-            [hive-spi.addon.headless :as headless]))
+            [hive-spi.addon.headless :as headless]
+            [hive-system.process.liveness :as liveness]
+            [malli.core :as m]
+            [hive-mcp.tools.result-bridge :as rb]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -55,37 +56,111 @@
   [slave-id]
   (:success (svc/invoke :vessel :dispatch {:op :swarm/kill :slave-id slave-id} 5000)))
 
+(def ^:private terminal-headless-statuses
+  "Headless statuses that mean the ling's loop is gone for good. Every other
+   status a backend answers (:running, :idle, :aborting -- a loop told to
+   stop that is still finishing its turn -- or any status a backend adds)
+   means something in this JVM still holds the ling, so cleanup keeps it.
+   A destructive sweep treats the unknown as alive."
+  #{:done :error :killed :dead :terminated :exited})
+
+(defn backed-status?
+  "Pure: true when a headless backend's STATUS for a ling means its loop
+   still exists. nil (the backend does not know the id) is not backed; a
+   terminal status is not backed; anything else, :aborting included, is."
+  [status]
+  (boolean (and (some? status)
+                (not (contains? terminal-headless-statuses (keyword status))))))
+
+(defn- headless-backing?
+  "True when a registered headless backend reports the row's ling still
+   holding a loop (see `backed-status?`). A row with no registered backend
+   for its spawn mode, or a backend that does not know the id, is not backed."
+  [row]
+  (when-let [backend (some-> (:ling/spawn-mode row)
+                             headless-registry/get-headless-backend)]
+    (try
+      (backed-status?
+       (:slave/status (headless/headless-status backend {:id (:slave/id row)} nil)))
+      (catch Exception _ false))))
+
+(defn- row-pid
+  "Pure: the process pid a registry row records. Rows read from the registry
+   (queries/get-all-slaves) carry it as :slave/process-pid; the bootstrap
+   snapshot shape carries :process-pid. Either is honoured."
+  [row]
+  (or (:slave/process-pid row) (:process-pid row)))
+
+(defn- process-backing?
+  "True when the row's recorded process pid is alive."
+  [row]
+  (boolean
+   (when-let [pid (row-pid row)]
+     (= :liveness/alive (:adt/variant (liveness/check-pid-alive pid))))))
+
+(defn- live-row?
+  "True when something in THIS JVM or the OS still backs the registry row:
+   the headless backend answers for it or its process pid is alive."
+  [row]
+  (or (headless-backing? row) (process-backing? row)))
+
+(defn- orphan-ling-ids
+  "The ling rows of DS-AGENTS nothing backs.
+
+   With an editor answering (`elisp-lings` a sequence, never nil) a row is an
+   orphan when the editor's slave table lacks it — the legacy membership
+   check. Without one (`elisp-lings` nil) membership answers nothing, so a row
+   is an orphan only when nothing else backs it either: no registered
+   headless backend reports it live and its process pid is dead. The editor
+   is an optional vessel, never the judge of a headless ling's liveness."
+  [ds-agents elisp-lings]
+  (let [lings (->> ds-agents (filter grant/ling-row?))]
+    (if (some? elisp-lings)
+      (let [elisp-ids (set (map :slave/id elisp-lings))]
+        (->> lings
+             (filter #(sync/missing-from-emacs? (:slave/id %) elisp-ids))
+             (map :slave/id)))
+      (->> lings
+           (remove live-row?)
+           (map :slave/id)))))
+
 (defn handle-cleanup
-  "Reconcile DataScript registry with actual Emacs state, removing orphan
-   agents, and drop Emacs-side lings orphaned by a JVM restart (their
-   registry row is retired and no loop in this JVM backs them)."
+  "Reconcile the DataScript registry with the lings that actually exist,
+   removing orphan agents, and drop editor-side lings orphaned by a JVM
+   restart (their registry row is retired and no loop in this JVM backs them).
+
+   Headless by default: a ling row is judged against its headless backend and
+   process liveness, and the Emacs slave table is consulted only when a vessel
+   is registered and its swarm addon answers. With no editor the vessel half
+   is skipped instead of emptying the registry."
   [_params]
   (try
     (let [ds-agents (queries/get-all-slaves)
-          elisp-lings (or (helpers/query-elisp-lings) [])
-          elisp-ids (set (map :slave/id elisp-lings))
-          orphan-lings (->> ds-agents
-                            (filter grant/ling-row?)
-                            (filter #(sync/missing-from-emacs? (:slave/id %) elisp-ids))
-                            (map :slave/id))
+          ;; nil = the editor did not answer (no vessel, or addon unloaded)
+          elisp-lings (helpers/query-elisp-lings)
+          orphan-lings (orphan-ling-ids ds-agents elisp-lings)
           removed (doall
                    (for [slave-id orphan-lings]
                      (do
                        (log/info "Removing orphan ling from DataScript" {:slave-id slave-id})
                        (registry/remove-slave! slave-id)
                        slave-id)))
-          reaped (reap-orphaned-elisp-lings! elisp-lings (reconcile/live-evidence) emacs-forget!)]
+          reaped (if (some? elisp-lings)
+                   (reap-orphaned-elisp-lings! elisp-lings (reconcile/live-evidence) emacs-forget!)
+                   [])]
       (log/info "Cleanup completed" {:orphans-removed (count removed)
                                      :orphaned-reaped (count reaped)
                                      :ds-total (count ds-agents)
-                                     :elisp-lings (count elisp-lings)})
+                                     :elisp-lings (count elisp-lings)
+                                     :vessel? (some? elisp-lings)})
       (mcp-json {:success true
                  :orphans-removed (count removed)
                  :removed-ids (vec removed)
                  :orphaned-reaped (count reaped)
                  :reaped-ids reaped
                  :ds-agents-before (count ds-agents)
-                 :elisp-lings-found (count elisp-lings)}))
+                 :elisp-lings-found (count elisp-lings)
+                 :vessel (if (some? elisp-lings) "emacs" "absent")}))
     (catch Exception e
       (log/error "Cleanup failed" {:error (ex-message e)})
       (mcp-error (str "Cleanup failed: " (ex-message e))))))
@@ -336,6 +411,8 @@
 (m/=> handle-interrupt LifecycleHandler)
 
 (m/=> handle-cleanup [:=> [:cat :any] rb/McpResponse])
+
+(m/=> backed-status? [:=> [:cat [:maybe [:or :keyword :string]]] :boolean])
 
 (m/=> handle-claims LifecycleHandler)
 
