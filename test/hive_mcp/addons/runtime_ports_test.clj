@@ -2,7 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [hive-mcp.addons.runtime-ports :as runtime-ports]
             [clojure.test.check.generators :as gen]
-            [hive-test.trifecta :refer [deftrifecta]]))
+            [hive-test.trifecta :refer [deftrifecta]]
+            [hive-mcp.embeddings.shared-gate :as shared]))
 
 (def expected-port-keys
   #{:tools/invoke
@@ -10,6 +11,7 @@
     :host/shared-jvm?
     :memory/store
     :embedding/embed-batch
+    :embedding/embed-interactive
     :embedding/provider
     :embedding/configured?
     :kg/register-schema!
@@ -104,6 +106,27 @@
            @calls))
     (testing "an unknown ling is nil, not an error"
       (is (nil? ((:emacs/lookup-ling-fn (runtime-ports/emacs-ling-ports (constantly nil))) "zz"))))))
+
+(deftest interactive-embed-runs-in-the-callers-lane
+  (let [calls   (atom [])
+        call-fn (fn [sym & args]
+                  (swap! calls conj [(name sym) (shared/current-lane)])
+                  (case (name sym)
+                    "resolve-provider-for-type" {:provider ::p}
+                    "embed-batch" (mapv (fn [_] [0.5 0.5]) (second args))))]
+    (testing "one provider call, in the lane the caller carries, never :batch"
+      (is (= [[0.5 0.5] [0.5 0.5]]
+             (shared/with-lane :interactive
+               (runtime-ports/embed-interactive call-fn :carto-snippet ["a" "b"]))))
+      (is (= [["resolve-provider-for-type" :interactive]
+              ["embed-batch" :interactive]]
+             @calls)))
+    (testing "no provider for the type answers nil and embeds nothing"
+      (reset! calls [])
+      (is (nil? (runtime-ports/embed-interactive
+                 (fn [sym & _] (swap! calls conj (name sym)) nil)
+                 :carto-snippet ["a"])))
+      (is (= ["resolve-provider-for-type"] @calls)))))
 
 (deftest terminal-ports-route-to-the-host-registries
   (let [calls   (atom [])

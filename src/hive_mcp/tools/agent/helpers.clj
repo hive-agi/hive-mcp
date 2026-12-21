@@ -68,7 +68,10 @@
 
 (defn query-elisp-lings
   "Query elisp for lings that may not be in DataScript. nil means unavailable,
-   while an empty sequence means a successful, empty membership query."
+   while an empty sequence means a successful, empty membership query.
+   The vessel is asked only when one is registered (`swarm-core/vessel-registered?`),
+   so a headless host with no editor answers nil at once instead of waiting
+   out a vessel timeout."
   []
   (when (swarm-core/swarm-addon-available?)
     (let [{:keys [success result timed-out]}

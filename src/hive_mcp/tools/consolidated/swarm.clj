@@ -9,7 +9,8 @@
 
    Addons can extend via contribute-commands! \"swarm\" (for example the
    hive-agent addon contributes `swarm ling-wave dispatch`)."
-  (:require [hive-mcp.tools.composite :as composite]))
+  (:require [hive-mcp.tools.composite :as composite]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -76,5 +77,10 @@
      hive-mcp.tools.consolidated.preset/tools
      hive-mcp.tools.consolidated.inbox/tools
      hive-mcp.tools.consolidated.await/tools]))
+
+(defmethod tool-contract/tool-presentation "swarm" [_]
+  ;; kill ends a running agent; a spawned ling calls an LLM provider.
+  {:title "Agents and swarm"
+   :annotations {:destructiveHint true :openWorldHint true}})
 
 (def tools [tool-def])
