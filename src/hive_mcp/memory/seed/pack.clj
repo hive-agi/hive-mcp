@@ -22,7 +22,9 @@
             [clojure.string :as str]
             [hive-spi.crypto.hash :as hash]
             [malli.core :as m]
-            [hive-mcp.memory.seed.spec :as spec]))
+            [hive-mcp.config.path :as cfg-path]
+            [hive-mcp.memory.seed.spec :as spec]
+            [propolis.skills.frontmatter :as frontmatter]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -62,8 +64,8 @@
 
 ;;; ------------------------------------------------------------------ parse
 
-;; One parser: SKILL.md text is split by hive-mcp.memory.seed.spec/split-front-matter
-;; (string keys, problems reported), the same parse the spec validator judges.
+;; One parser: SKILL.md text is read by propolis.skills.frontmatter (string
+;; keys), the same reader propolis.skills.spec, and so the spec validator, judges.
 
 (defn content-hash
   "Pure: sha256 hex of S, the hash the seed compares entries by."
@@ -73,6 +75,17 @@
 (m/=> content-hash [:=> [:cat [:maybe :string]] :string])
 
 (defn- strings [xs] (mapv str (or xs [])))
+
+(defn- read-skill
+  "Pure: {:front-matter map :body string} of SKILL.md TEXT, read by
+   propolis.skills.frontmatter (string keys). The body is trimmed, the text
+   the seed hashes and stores. A file the reader refuses answers an empty
+   map; `parse-skill` then reports why through spec/text-problems."
+  [text]
+  (try
+    (let [{:keys [frontmatter body]} (frontmatter/read-skill-md (str text))]
+      {:front-matter frontmatter :body (str/trim body)})
+    (catch Exception _ {:front-matter {} :body ""})))
 
 (defn parse-skill
   "Pure: the Skill map of index entry ENTRY ({:skill/name :skill/path
@@ -85,7 +98,7 @@
    spec, names another skill, carries a primer over `max-primer-chars`, or
    when the index entry has no :skill/memory :id."
   [{:skill/keys [name path memory]} text]
-  (let [{fm :front-matter body :body} (spec/split-front-matter text)
+  (let [{fm :front-matter body :body} (read-skill text)
         primer   (some-> (get-in fm ["metadata" "hive-primer"]) str str/trim not-empty)
         dir-name (some-> path (str/split #"/") butlast last)
         skill    {:skill/name         name
@@ -115,27 +128,85 @@
 (defn- read-resource [path]
   (some-> (io/resource path) slurp))
 
+;;; ------------------------------------------------------------- maps-to
+
+;; The shipped index names no install's memory ids: :maps-to (the operator
+;; entries a seeded entry links to) is empty in the pack. An install that has
+;; its own hubs names them in an optional overlay file, `seed-maps.edn`
+;; beside config.edn: {"seed-hive-guards" ["<entry id>" ...], ...}, keyed by
+;; the seeded entry id (the hub's id included). Without the file no entry
+;; maps anywhere, so a new install shows no dangling ids.
+
+(def Maps
+  "The maps-to overlay: seeded entry id -> the install's entry ids it maps to."
+  [:map-of :string [:vector :string]])
+
+(defn maps-path
+  "Where the maps-to overlay lives: seed-maps.edn in the directory of
+   CONFIG-PATH (default: this process's config.edn)."
+  ([] (maps-path cfg-path/config-path))
+  ([config-path]
+   (str (or (.getParent (io/file (str config-path))) ".") "/seed-maps.edn")))
+
+(m/=> maps-path [:function [:=> [:cat] :string] [:=> [:cat [:maybe :string]] :string]])
+
+(defn read-maps
+  "The overlay at PATH as Maps, or nil when PATH holds no file. Throws when
+   the file does not read as Maps, naming the path."
+  [path]
+  (let [f (io/file (str path))]
+    (when (.isFile f)
+      (let [raw (edn/read-string (slurp f))
+            v   (when (map? raw)
+                  (into {} (map (fn [[k ids]] [(if (keyword? k) (name k) (str k)) (strings ids)])) raw))]
+        (when-not (and v (m/validate Maps v))
+          (throw (ex-info (str "seed maps overlay " path " is not {\"<seeded id>\" [\"<entry id>\" ...]}")
+                          {:path path})))
+        v))))
+
+(m/=> read-maps [:=> [:cat [:maybe :string]] [:maybe Maps]])
+
+(defn with-maps
+  "Pure: PACK with each entry's :maps-to taken from MAPS (seeded id -> ids).
+   An entry MAPS does not name maps nowhere; nil MAPS clears every mapping."
+  [pack maps]
+  (let [ids-for (fn [id] (vec (get maps id [])))]
+    (-> pack
+        (update :pack/hub #(assoc % :maps-to (ids-for (:id %))))
+        (update :pack/skills (fn [ss] (mapv #(assoc-in % [:skill/memory :maps-to]
+                                                       (ids-for (get-in % [:skill/memory :id])))
+                                            ss))))))
+
+(m/=> with-maps [:=> [:cat Pack [:maybe Maps]] Pack])
+
 (defn load-pack
-  "The seed pack read from the classpath (INDEX defaults to `index-resource`).
+  "The seed pack read from the classpath (INDEX defaults to `index-resource`),
+   with :maps-to from the overlay MAPS-FILE (default `maps-path`; nil or a
+   missing file leaves the index's own :maps-to, empty in the shipped pack).
    Throws when the index or a listed skill file is missing."
-  ([] (load-pack index-resource))
-  ([index]
+  ([] (load-pack index-resource (maps-path)))
+  ([index] (load-pack index (maps-path)))
+  ([index maps-file]
    (let [text (or (read-resource index)
                   (throw (ex-info (str "seed pack index not on the classpath: " index) {:index index})))
-         idx  (edn/read-string text)]
-     {:pack/version    (str (:pack/version idx))
-      :pack/project-id (str (:pack/project-id idx))
-      :pack/hub        (-> (:pack/hub idx)
-                           (update :id str)
-                           (update :title str)
-                           (update :maps-to strings))
-      :pack/skills     (mapv (fn [{:skill/keys [path] :as e}]
-                               (parse-skill e (or (read-resource path)
-                                                  (throw (ex-info (str "seed pack skill not on the classpath: " path)
-                                                                  {:index index :path path})))))
-                             (:pack/skills idx))})))
+         idx  (edn/read-string text)
+         pack {:pack/version    (str (:pack/version idx))
+               :pack/project-id (str (:pack/project-id idx))
+               :pack/hub        (-> (:pack/hub idx)
+                                    (update :id str)
+                                    (update :title str)
+                                    (update :maps-to strings))
+               :pack/skills     (mapv (fn [{:skill/keys [path] :as e}]
+                                        (parse-skill e (or (read-resource path)
+                                                           (throw (ex-info (str "seed pack skill not on the classpath: " path)
+                                                                           {:index index :path path})))))
+                                      (:pack/skills idx))}]
+     (if-let [maps (when maps-file (read-maps maps-file))]
+       (with-maps pack maps)
+       pack))))
 
-(m/=> load-pack [:function [:=> [:cat] Pack] [:=> [:cat :string] Pack]])
+(m/=> load-pack [:function [:=> [:cat] Pack] [:=> [:cat :string] Pack]
+                 [:=> [:cat :string [:maybe :string]] Pack]])
 
 (defn skill-by-name
   "Pure: the skill of PACK named NAME, or nil."

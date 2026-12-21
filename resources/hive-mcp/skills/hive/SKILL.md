@@ -20,7 +20,7 @@ editor vessels, and every problem with a one-line fix. **Run it before you guess
 - **Provider**: who serves the model (a subscription via OAuth, or an API key). A keyed provider with no credential is skipped.
 - **Tier**: `cheap` / `frontier`. Each tier is an ordered chain of routes; a spawn takes the first route whose provider passes the preflight. Decided by `[:ling :tiers]`, else the shipped chain.
 - **Model**: what one route names (`opus`, or `<provider>:<model>`).
-- **Requested mode vs resolved backend**: `spawn_mode` is one of `claude`, `vterm`, `headless`. `headless` is abstract: it resolves to a concrete backend chosen by `[:headless :default-backend]` (env `HIVE_HEADLESS_DEFAULT_BACKEND`), else the highest-priority mounted backend. A spawn's answer names the resolved backend, which is not the mode you asked for.
+- **Requested mode vs resolved backend**: `spawn_mode` is one of `claude`, `headless`, `vterm`. `headless` is abstract: it resolves to a concrete backend chosen by `[:headless :default-backend]` (env `HIVE_HEADLESS_DEFAULT_BACKEND`), else the highest-priority mounted backend. A spawn's answer names the resolved backend, which is not the mode you asked for.
 - **Default spawn**: with no `spawn_mode`, the agent tool walks `[:transports :spawn :chain]` (shipped `[:headless :tmux :vterm]`); a ling's own default is `[:ling :default-spawn-mode]` (env `HIVE_LING_DEFAULT_SPAWN_MODE`).
 
 ## Hive needs no editor
@@ -81,7 +81,11 @@ Each row is a problem `config doctor` can report; its `id` appears in the doctor
 | every spawn asks the operator (spawn-model guard: matrix stale) | `matrix-stale` | review the model matrix and bump :matrix/updated-at |
 | agent spawn fails: no headless backend can serve | `no-backends` | activate an addon that contributes a headless backend (`hot lifecycle` lists them), then rerun config doctor |
 | every keyed provider is refused; only subscription (OAuth) models run | `no-credentials` | set the provider's env var, or `config set secrets.<key> pass:<path>` |
+| memory commands answer that no store is configured | `no-memory-store` | configure a memory backend in config.edn, restart hive-mcp, then run `memory seed` |
 | a tool's verbs fail with no editor attached | `port-editor-only` | add the editor-free adapter to that port's [:transports <port> :chain] |
+| memory holds an older or partial copy of hive's shipped guidance | `seed-diverged` | run `memory seed`: it adds what is missing and updates untouched entries, keeping your edits and tags |
+| catchup and memory search return nothing about how hive works | `seed-not-seeded` | run `memory seed` (idempotent; `memory seed dry_run=true` shows what it writes) |
+| memory seed and catchup fail: the memory store does not answer | `seed-store-down` | start the memory store (e.g. Milvus), then run `memory seed` |
 | every spawn without spawn_mode is refused while no editor runs | `spawn-chain-editor-only` | put :headless first in config.edn [:transports :spawn :chain] |
 | tier=cheap or tier=frontier skips a route, or falls through to its last entry | `tier-keyless` | give that provider a credential, or drop the route from config.edn [:ling :tiers <tier>] |
 | tier spawn refused: no route of the chain passes | `tier-no-route` | give one route's provider a credential, or end the chain with a subscription model (e.g. "opus") |

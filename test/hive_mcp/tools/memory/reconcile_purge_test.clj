@@ -416,7 +416,8 @@
 (deftest the-help-advertises-reconcile-and-its-purge-params
   (let [props (get-in cmem/tool-def [:inputSchema :properties])]
     (is (str/includes? (:description cmem/tool-def) "reconcile"))
-    (is (str/includes? (:description cmem/tool-def) "i_mean_it"))
+    ;; The purge rule lives in `reconcile help`, not the always-sent description.
+    (is (str/includes? (str (:text (cmem/handle-memory {:command "reconcile help"}))) "i_mean_it"))
     (is (contains? props "purge"))
     (is (contains? props "i_mean_it")))
   (is (some #{"- reconcile"}

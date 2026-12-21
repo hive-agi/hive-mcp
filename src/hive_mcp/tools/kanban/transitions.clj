@@ -12,7 +12,8 @@
             [clojure.walk :as walk]
             [hive-mcp.tools.kanban.schema :as ks]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow])
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.kanban.phase-agents :as pa])
   (:import [java.time ZonedDateTime]
            [java.time.format DateTimeFormatter]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -93,12 +94,33 @@
   "Pure: derive the new content map for a status transition.
    - `doing` stamps `:started`
    - `done`  stamps `:completed`
-   Other transitions only update `:status`."
-  [content new-status]
-  (let [stamped (cond-> (assoc content :status new-status)
-                  (= new-status "doing") (assoc :started   (kanban-timestamp))
-                  (= new-status "done")  (assoc :completed (kanban-timestamp)))]
-    stamped))
+   Other transitions only update `:status`.
+
+   `reset-context?` is the optional flag a move may carry (kanban update
+   reset_context), as a tri-state:
+     nil      KEEP whatever the card recorded. This is the default and what
+              every INTERNAL transition does (a requires withdrawal, the
+              port's transition!): a stamp written by an explicit user move
+              must survive them;
+     :clear   DROP `:reset-context` and `:reset-context-at` (a user status
+              move that carries no flag: the flag describes THAT move);
+     true     record `:reset-context true` + `:reset-context-at` now;
+     false    record `:reset-context false`, no stamp.
+   The flag is card DATA: the spawner that reads it is another card's work."
+  ([content new-status] (compute-new-content content new-status nil))
+  ([content new-status reset-context?]
+   (let [now   (kanban-timestamp)
+         set+  (fn [c k v] (-> c (dissoc (name k)) (assoc k v)))
+         clear (fn [c] (dissoc c :reset-context :reset-context-at
+                               (name :reset-context) (name :reset-context-at)))
+         base  (cond-> (set+ (if (= :clear reset-context?) (clear (or content {})) (or content {}))
+                             :status new-status)
+                 (= new-status "doing") (set+ :started now)
+                 (= new-status "done")  (set+ :completed now))]
+     (case reset-context?
+       true  (-> base (set+ :reset-context true) (set+ :reset-context-at now))
+       false (set+ base :reset-context false)
+       base))))
 
 (defn compute-new-tags
   "Pure: derive the new tag vector for a status transition, MERGING onto the
@@ -252,6 +274,12 @@
    now) and `:agent` (`:agent-id` in `edits`), so a replace is never a loss.
    An append alone keeps the old text inside the new one and records nothing.
 
+   `:phase-agents` is the per-phase agent profile map
+   (`phase-agents/PhaseAgents`): the edit carries one only when it is a VALID
+   value (`phase-agents/valid?`), written normalised (keyword phase keys);
+   an invalid value is refused at the boundary, and here it leaves the card's
+   field standing rather than storing a shape nothing can read.
+
    `:new-tags` is nil unless the priority changed. Priority lives in BOTH
    the content map and a `priority-*` tag — `kanban get` reads content while
    `kanban list :priority` filters on the tag — so an edit that moves one
@@ -259,8 +287,8 @@
    command found it.
 
    Returns {:old-title .. :new-title .. :old-priority .. :new-priority ..
-            :changed #{:title :description :priority} :new-content ..
-            :new-tags ..}."
+            :changed #{:title :description :priority :phase-agents}
+            :new-content .. :new-tags ..}."
   [entry edits]
   (let [content   (or (:content entry) {})
         pick      (fn [k current]
@@ -273,10 +301,13 @@
         new-desc  (append-description (pick :description old-desc)
                                       (get edits :append-description))
         new-prio  (pick :priority old-prio)
+        new-pa    (pa/shape (get edits :phase-agents))
+        old-pa    (pa/declared content)
         changed   (cond-> #{}
                     (not= new-title old-title) (conj :title)
                     (not= new-desc old-desc)   (conj :description)
-                    (not= new-prio old-prio)   (conj :priority))
+                    (not= new-prio old-prio)   (conj :priority)
+                    (and new-pa (not= new-pa old-pa)) (conj :phase-agents))
         replaced? (and (changed :description)
                        (not= old-desc (pick :description old-desc))
                        (string? old-desc) (not (str/blank? old-desc)))
@@ -289,7 +320,8 @@
                                                          old-desc
                                                          (or (get edits :at) (kanban-timestamp))
                                                          (get edits :agent-id)))
-                      (changed :priority)    (put-field :priority new-prio))]
+                      (changed :priority)    (put-field :priority new-prio)
+                      (changed :phase-agents) (put-field :phase-agents new-pa))]
     {:old-title    old-title
      :new-title    new-title
      :old-priority old-prio
@@ -362,19 +394,25 @@
 (defn transition
   "Pure: derive {:old-status :new-status :new-content :new-tags :title :project-id}.
    Caller supplies project-id (typically from coeffect). Tags MERGE onto the
-   entry's existing tags — see compute-new-tags."
-  [entry new-status project-id]
-  (let [new-status (pred/normalize-status new-status)
-        old-status (current-status entry)
-        priority   (current-priority entry)
-        title      (current-title entry)]
-    {:old-status  old-status
-     :new-status  new-status
-     :priority    priority
-     :title       title
-     :project-id  project-id
-     :new-content (compute-new-content (:content entry) new-status)
-     :new-tags    (compute-new-tags (:tags entry) new-status priority project-id)}))
+   entry's existing tags — see compute-new-tags.
+
+   `reset-context?` is the optional flag a move carries (kanban update
+   reset_context): true records `:reset-context true` + `:reset-context-at`
+   in the new content, false records `:reset-context false`, nil records
+   nothing (see `compute-new-content`)."
+  ([entry new-status project-id] (transition entry new-status project-id nil))
+  ([entry new-status project-id reset-context?]
+   (let [new-status (pred/normalize-status new-status)
+         old-status (current-status entry)
+         priority   (current-priority entry)
+         title      (current-title entry)]
+     {:old-status  old-status
+      :new-status  new-status
+      :priority    priority
+      :title       title
+      :project-id  project-id
+      :new-content (compute-new-content (:content entry) new-status reset-context?)
+      :new-tags    (compute-new-tags (:tags entry) new-status priority project-id)})))
 
 (defn sort-by-priority-then-created
   "Stable order: priority asc, then id asc (id encodes creation timestamp)."

@@ -10,6 +10,7 @@
             [taoensso.timbre :as log]
             [hive-mcp.channel.task-signal :as task-signal]
             [hive-mcp.agent.grant :as grant]
+            [hive-mcp.server.warmup :as warmup]
             [hive-mcp.channel.activation :as activation]
             [malli.core :as m]
             [hive-addon.registry.commands :as acmds]
@@ -145,26 +146,32 @@
    call behave exactly as before."
   ([tool-name arguments] (execute-tool tool-name arguments nil))
   ([tool-name arguments caller]
-   (if-let [tool (registry/get-tool tool-name)]
-     (if-let [no (grant-refusal tool-name arguments)]
-       (do (log/warn "grant: refused a delegated tool call" {:tool tool-name})
-           {:success false :error no})
-       (let [run (fn []
-                   (let [result (r/try-effect* :agent/tool-execution-failed
-                                               (let [handler (:handler tool)]
-                                                 (handler arguments)))]
-                     (if (r/ok? result)
-                       {:success true :result (:ok result)}
-                       (do (log/error "Tool execution failed:" tool-name {:error (:message result)})
-                           {:success false :error (:message result)}))))
-             ctx-map (bound-caller-context caller)]
-         (if ctx-map
-           (ctx/with-request-context ctx-map (run))
-           (run))))
-     {:success false
-      :error (unknown-tool-message
-              tool-name
-              (r/guard Exception [] (*subdomain-owners* (str tool-name))))})))
+   (if-let [p (warmup/await-or-answer (warmup/budget-for arguments))]
+     ;; The server is still booting: answer the typed warming-up payload so the
+     ;; caller retries, instead of running a handler that is not ready and
+     ;; letting the caller's deadline kill its run.
+     (warmup/warming-up-result {:elapsed-ms (:elapsed-ms p)
+                                :retry-in-s (:retry-in-s p)})
+     (if-let [tool (registry/get-tool tool-name)]
+       (if-let [no (grant-refusal tool-name arguments)]
+         (do (log/warn "grant: refused a delegated tool call" {:tool tool-name})
+             {:success false :error no})
+         (let [run (fn []
+                     (let [result (r/try-effect* :agent/tool-execution-failed
+                                                 (let [handler (:handler tool)]
+                                                   (handler arguments)))]
+                       (if (r/ok? result)
+                         {:success true :result (:ok result)}
+                         (do (log/error "Tool execution failed:" tool-name {:error (:message result)})
+                             {:success false :error (:message result)}))))
+               ctx-map (bound-caller-context caller)]
+           (if ctx-map
+             (ctx/with-request-context ctx-map (run))
+             (run))))
+       {:success false
+        :error (unknown-tool-message
+                tool-name
+                (r/guard Exception [] (*subdomain-owners* (str tool-name))))}))))
 
 (defn format-tool-result
   "Format tool result as assistant message for conversation history."

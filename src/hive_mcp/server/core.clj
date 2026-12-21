@@ -30,6 +30,7 @@
             [hive-mcp.engine.manifold-pool :as manifold-pool]
             [hive-mcp.config.io :as config-io]
             [hive-mcp.server.log-sink :as log-sink]
+            [hive-mcp.server.warmup :as warmup]
             [malli.core :as m]
             [hive-mcp.server.log-guard :as log-guard])
   (:gen-class))
@@ -293,6 +294,11 @@
     ;; (the wait-pool fn is delay-cached, so this must precede ig/init).
     (manifold-pool/boot!)
     (install-metrics!)
+    ;; WARM-UP GATE CLOSED: from here until the system is fully initialized a
+    ;; tool call waits for readiness (or answers the typed warming-up payload)
+    ;; instead of landing on a handler that is not ready. See
+    ;; hive-mcp.server.warmup.
+    (warmup/mark-warming! {:reason :boot})
     (let [config (load-system-config profile)
           sys    (timed-init config)]
       (clojure.core/reset! system sys)
@@ -304,6 +310,9 @@
           (populate!))
         (catch Exception e
           (log/warn "populate-server-context! failed (non-fatal):" (ex-message e))))
+      ;; WARM-UP GATE OPEN: every handler the system serves is initialized, so
+      ;; a call that has been waiting goes through now.
+      (warmup/mark-ready!)
       (log/info "Integrant system initialized:" (count sys) "keys")
       sys)))
 
