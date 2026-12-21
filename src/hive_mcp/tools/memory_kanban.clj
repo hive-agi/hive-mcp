@@ -19,6 +19,7 @@
             [hive-mcp.project.tree :as tree]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
+            [hive-mcp.tools.kanban.attachments :as attachments]
             [hive-mcp.tools.kanban.claim :as claim]
             [hive-mcp.tools.kanban.events :as kanban-events]
             [hive-mcp.tools.kanban.predicates :as kp]
@@ -667,7 +668,8 @@
       (kt/extract-project-id-from-tags entry)       (assoc :project (kt/extract-project-id-from-tags entry))
       (seq out)                                     (assoc :kg_outgoing out)
       (seq in)                                      (assoc :kg_incoming in)
-      (pos? revs)                                   (assoc :description_revisions revs))))
+      (pos? revs)                                   (assoc :description_revisions revs)
+      (seq (attachments/attachments-of content))    (assoc :attachments (attachments/listing (attachments/attachments-of content))))))
 
 (m/=> compact-view [:=> [:cat :any [:maybe :map] [:maybe :map]] :map])
 
@@ -701,11 +703,13 @@
           (mcp-json (compact-view target entry (kg-summary target)))
 
           entry
-          (let [revs (count (kt/description-history (kt/entry-content entry)))]
+          (let [revs (count (kt/description-history (kt/entry-content entry)))
+                atts (attachments/attachments-of (kt/entry-content entry))]
             (mcp-json (cond-> (-> (fmt/entry->json-alist entry)
                                   (assoc :store store-label
                                          :is_kanban (kp/kanban-entry? entry))
                                   (merge (kg-summary target)))
+                        (seq atts) (assoc :attachments (attachments/listing atts))
                         (pos? revs) (assoc :description_revisions revs
                                            :description_history_hint
                                            (str revs " earlier description(s) kept; kanban history task_id="
@@ -895,6 +899,59 @@
    The replaced text joins the history, so a restore can itself be undone."
   [params]
   (safe-call :kanban/restore-failed #(with-store (restore* params))))
+
+(defn- attach*
+  [params]
+  (let [{:keys [ok error]} (attachments/attach!
+                            (attachments/live-store-fn)
+                            (assoc params
+                                   :directory (ctx/resolve-caller-directory params)
+                                   :agent_id (or (:agent_id params) (swallow/attempt (ctx/current-agent-id)))))]
+    (if error (mcp-error error) (mcp-json ok))))
+
+(defn- attachments*
+  [{:keys [task_id id]}]
+  (let [task-id (or task_id id)
+        {:keys [entry error]} (fetch-kanban-entry task-id)]
+    (or error
+        (mcp-json {:task_id task-id
+                   :attachments (attachments/listing
+                                 (attachments/attachments-of (kt/entry-content entry)))}))))
+
+(defn- detach*
+  [{:keys [task_id id] :as params}]
+  (let [task-id (or task_id id)
+        {:keys [entry error]} (fetch-kanban-entry task-id)]
+    (or error
+        (let [{:keys [ok error]} (attachments/detach!
+                                  (attachments/attachments-of (kt/entry-content entry))
+                                  (assoc params :task_id task-id))]
+          (if error (mcp-error error) (mcp-json ok))))))
+
+(defn handle-mem-kanban-attach
+  "Attach an image to a task: the file at `path` is copied into the hive-owned
+   kanban-images artifact lane (sha256-named) and its record (path, caption,
+   role context|evidence, sha256) is added to the card. Bytes never enter the
+   card."
+  [params]
+  (safe-call :kanban/attach-failed #(with-store (attach* params))))
+
+(defn handle-mem-kanban-attachments
+  "List a task's attachments: path, caption, role and sha256 of each."
+  [params]
+  (safe-call :kanban/attachments-failed #(with-store (attachments* params))))
+
+(defn handle-mem-kanban-detach
+  "Drop an attachment record from a task by sha256 (or an 8+ char prefix).
+   The owned file stays for `memory artifact reap` to report."
+  [params]
+  (safe-call :kanban/detach-failed #(with-store (detach* params))))
+
+(m/=> handle-mem-kanban-attach [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-attachments [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-detach [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (defn handle-mem-kanban-quick
   [{:keys [title directory agent_id]}]

@@ -26,7 +26,7 @@
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
     hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief
-    hive-mcp.tools.kanban.owner-liveness])
+    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -57,7 +57,10 @@
     ;; apply-triple-edit, with-triple-edit, dependents, register!;
     ;; requires-check open-dependents, reopened?, after-commit!; events
     ;; after-commit, triple-off-error
-    ;; 212 = 198 + L1216-PHASE-AGENTS: 9 in phase-agents (normalize, valid?,
+    ;; 207 = 198 + KANBAN-IMAGES: attachments (attachments-of, listing,
+    ;; with-attachment, without-attachment, attachments-fx, register!,
+    ;; attach!, detach!, live-store-fn)
+    ;; 221 = 207 + L1216-PHASE-AGENTS: 9 in phase-agents (normalize, valid?,
     ;; explain, shape, profile-ref?, ref-of, declared, agent-for, phases),
     ;; card-brief phase-agents-lines, predicates coerce-flag, events
     ;; invalid-phase-agents-error, invalid-reset-context-error and
@@ -65,8 +68,8 @@
     ;; (phase-agents-param, reset-context-param) live on
     ;; hive-mcp.tools.memory-kanban, which this gate does not walk (it covers
     ;; src/hive_mcp/tools/kanban only); they carry m/=> contracts too.
-    (is (= 212 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 212 (count (:covered report))))))
+    (is (= 221 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 221 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)
