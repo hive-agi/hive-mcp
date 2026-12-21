@@ -34,7 +34,8 @@
             [clojure.string :as str]
             [hive-mcp.tools.consolidated.hot-eject-fallback :as eject-fallback]
             [hive-mcp.resilience.swallow :as swallow]
-            [hive-mcp.tools.consolidated.hot-memory-gate :as memory-gate]))
+            [hive-mcp.tools.consolidated.hot-memory-gate :as memory-gate]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -1349,6 +1350,11 @@
                 :description "[pin] Idle time in ms before a lazy addon may be evicted. Omitted: reset to the addon's declared value."}}
     :required ["command"]}
    :handler #'handle-hot})
+
+(defmethod tool-contract/tool-presentation "hot" [_]
+  ;; reload and eject replace or remove loaded code.
+  {:title "Hot reload"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (def tools [tool-def])
 

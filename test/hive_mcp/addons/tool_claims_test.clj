@@ -39,6 +39,15 @@
 ;; Rule 4: first provider wins
 ;; =============================================================================
 
+(deftest only-a-claim-is-tagged-addon-claim
+  (let [res (claims/resolve-claims
+             [{:name "core-n"}]
+             [(contribution :a ["plain" "core-n"] :excluded ["core-n"])])
+        by  (into {} (map (juxt :name identity)) (:installed res))]
+    (is (true? (:addon-claim (by "core-n"))) "a declared claim is tagged")
+    (is (not (contains? (by "plain") :addon-claim)) "a plain first-provider tool is not")
+    (is (= :a (:addon-source (by "plain"))))))
+
 (deftest first-provider-holds-a-contested-name
   (let [res (claims/resolve-claims
              []

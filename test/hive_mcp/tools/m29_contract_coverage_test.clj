@@ -62,8 +62,15 @@
     ;;           sealed-response, partition-missing). Each carries an m/=>
     ;;           contract (read-plain-file and explain were the two gaps), so
     ;;           covered == universe.
-    (is (= 212 (count (:universe report))) "every public defn of the batch")
-    (is (= 212 (count (:covered report))))))
+    ;; 222 = 212 + the editor-free swarm (card 20261215211614-40938f04):
+    ;;           core/vessel-registered?, core/dispatch-unavailable-error,
+    ;;           status/headless-broadcast, status/headless-presets,
+    ;;           status/headless-registry-rows, status/headless-status-payload,
+    ;;           collect/headless-run-result, collect/event-from-entries,
+    ;;           collect/entries-since, channel/dispatched-at. Each carries
+    ;;           an m/=> contract, so covered == universe.
+    (is (= 222 (count (:universe report))) "every public defn of the batch")
+    (is (= 222 (count (:covered report))))))
 
 (deftest every-m29-contract-generates-both-sides
   (let [nss (set (map (comp symbol namespace)

@@ -85,8 +85,10 @@
 
         ;; propolis: the single source of the agent wire contracts. The MCP
         ;; HTTP, WebSocket and stdio-bridge transports build their JSON-RPC
-        ;; envelopes through propolis.core.jsonrpc.
-        io.github.hive-agi/propolis {:mvn/version "0.1.3"}
+        ;; envelopes through propolis.core.jsonrpc; the seed pack validates
+        ;; SKILL.md through propolis.skills (0.1.5 carries the Agent Skills
+        ;; spec, frontmatter reader and conformance cases).
+        io.github.hive-agi/propolis {:mvn/version "0.1.5"}
 
         ;; Chroma is the hive-chroma IAddon (github.com/hive-agi/hive-chroma),
         ;; which carries clojure-chroma-client. Like every backend it is NOT
@@ -144,7 +146,9 @@
         ;; local.deps.edn :local/root override.
         ;; 1.0.0: the ports carry a published stability promise, which is what
         ;; lets this host make one of its own. See hive-spi's CHANGELOG.
-        io.github.hive-agi/hive-spi {:mvn/version "1.6.1"}
+        ;; 1.6.2: hive-spi.tool.contract (tool title, ToolAnnotations hints and
+        ;; result contracts as open multimethods), which the roots register on.
+        io.github.hive-agi/hive-spi {:mvn/version "1.6.2"}
 
         ;; NO CONCRETE BACKEND BELONGS HERE. hive-milvus / hive-qdrant /
         ;; clj-qdrant depend on hive-mcp for their addon surface, so declaring
@@ -470,9 +474,11 @@
    ;; argv/parity tests). They belong to `bb test:launch`, run by CI's Launcher
    ;; job; the Unit Tests job installs no bb, so selecting them here would fail
    ;; a JVM run over a missing binary.
+   ;; No -r here: the DEFAULT-TIER UNIVERSE lives in hive-mcp.test-runner, so a
+   ;; caller's -n (or -v, or -r) NARROWS the run instead of being unioned with a
+   ;; whole-suite regex. See `hive-mcp.test-runner/selection`.
    :main-opts ["-m" "hive-mcp.test-runner" "-e" ":integration" "-e" ":e2e"
-               "-e" ":bb-only"
-               "-r" "^hive-mcp\\.(?!backends\\.).*-test$"]}
+               "-e" ":bb-only"]}
 
   ;; CI-friendly: Run only unit tests (excludes tests requiring Emacs)
   ;; :extra-paths and :extra-deps MUST track :test. Anything :test can load, this
@@ -497,9 +503,10 @@
    ;; CI's Launcher job; this job installs no bb, so selecting them here would
    ;; fail a JVM run over a missing binary. The exclusion is the SAME mechanism
    ;; :integration and :e2e already use.
+   ;; No -r: the runner supplies the default-tier regex when the caller names no
+   ;; namespace selector (see :test above).
    :main-opts ["-m" "hive-mcp.test-runner" "-e" ":integration" "-e" ":e2e"
-               "-e" ":bb-only"
-               "-r" "^hive-mcp\\.(?!backends\\.).*-test$"]
+               "-e" ":bb-only"]
    :exec-fn cognitect.test-runner.api/test
    :exec-args {:excludes [:integration :e2e :bb-only]
                :patterns ["^hive-mcp\\.(?!backends\\.).*-test$"]}}
@@ -523,16 +530,16 @@
    :main-opts ["-m" "cognitect.test-runner" "-d" "test-e2e" "-i" ":e2e"
                "-r" "^hive-mcp\\..*-test$"]}
 
-  ;; Focused run: one or more namespaces, nothing else. cognitect.test-runner
-  ;; UNIONS -n with -r (a namespace runs when it is named OR matches a regex),
-  ;; so `-M:test-unit -n <ns>` still selects all of :test-unit's -r universe,
-  ;; about 5700 tests. Compose this alias LAST: its :main-opts replace the
-  ;; earlier alias's and carry no -r, so only the named namespaces run.
+  ;; Focused run: one or more namespaces, nothing else.
+  ;;   clojure -M:test-unit -n hive-mcp.foo-test      ; the plain command
   ;;   clojure -M:test-unit:test-focus -n hive-mcp.foo-test
-  ;;   clojure -M:test:test-swarm:test-focus -d test-swarm -n hive-mcp.bar-test
+  ;; The alias is no longer NEEDED for focusing — hive-mcp.test-runner applies
+  ;; the default-tier universe itself, so -n on :test or :test-unit narrows.
+  ;; It is kept so the command in older notes keeps working, and it now goes
+  ;; through hive-mcp.test-runner too (same network tripwire, empty universe).
   :test-focus
-  {:jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn"]
-   :main-opts ["-m" "cognitect.test-runner" "-e" ":integration"]}
+  {:jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
+   :main-opts ["-m" "hive-mcp.test-runner" "-e" ":integration"]}
 
   ;; Run only integration tests (requires Emacs with emacs-mcp loaded)
   :test-integration
@@ -575,7 +582,7 @@
   ;; Drivers (datalevin/datahike) + the KG-store siblings are NOT declared here
   ;; — the user's local.deps.edn brings whichever backend they run against.
   :test-backends
-  {:jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn"]
+  {:jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
    :main-opts ["-m" "cognitect.test-runner"
                "-r" "^hive-mcp\\.backends\\..*-test$"]}
 
@@ -592,7 +599,7 @@
   ;; supplies its own main and is unaffected.
   :test-swarm
   {:extra-paths ["test-swarm"]
-   :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn"]
+   :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
    :main-opts ["-m" "cognitect.test-runner"
                "-d" "test-swarm"
                "-r" "^hive-mcp\\..*-test$"]}

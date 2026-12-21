@@ -45,13 +45,24 @@
     ;; head). The var is private; its m/=> contract stays.
     ;; 50 = 49 + projectile/search-directory-refusal (project search refuses a
     ;; directory it cannot honour; carries its m/=> contract, so covered == universe).
-    (is (= 50 (count (:universe top)) (count (:covered top))) "every top-level public defn")
+    ;; 50 stays 50: editor-absent? moved out of tools.projectile into
+    ;; tools.project-local (a kernel ns both fallbacks share), where the
+    ;; m24 batch gate counts it.
+    ;; 51 = 50 + projectile/search-pattern (project search reads `pattern`,
+    ;; else `query`; carries its m/=> contract, so covered == universe).
+    (is (= 51 (count (:universe top)) (count (:covered top))) "every top-level public defn")
     ;; 49 on staging (tier-model and request-caller) + 6 card-brief fns in
     ;; tools.agent.spawn (card-links, card-refusal, default-card-brief,
     ;; card-brief, card-of-record-line, resolve-brief): 49 -> 55; + effort-refusal: 56;
-    ;; + resume-task-id (spawn, with its m/=> contract): 57;
-    ;; + shout-ring (status, the LIVE agent shout ring the digest projects): 58.
-    (is (= 58 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; + resume-task-id (spawn, with its m/=> contract): 57.
+    ;; + route-why (spawn, with its m/=> contract; the spawn reply says which
+    ;;   layer chose the model that runs, GUARD-ROUTE-PIN): 58.
+    ;; + current-run-tasks (lifecycle, with its m/=> contract; agent collect
+    ;;   answers only the tasks of the agent's current run): 59.
+    ;; + backed-status? (lifecycle, with its m/=> contract; agent cleanup keeps
+    ;;   a ling whose headless backend still holds its loop, :aborting included): 60.
+    ;; + shout-ring (status, the LIVE agent shout ring the digest projects): 61.
+    (is (= 61 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

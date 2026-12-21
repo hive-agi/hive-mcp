@@ -6,7 +6,8 @@
 
    Commands: read, write, glob, grep"
   (:require [hive-mcp.tools.composite :as composite]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-spi.tool.contract :as tool-contract]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -90,5 +91,10 @@
                                              :description "Max results (default: 100)"}}
                  :required   ["command"]}
    :handler     #'handle-fs})
+
+(defmethod tool-contract/tool-presentation "fs" [_]
+  ;; write creates and overwrites files.
+  {:title "Filesystem"
+   :annotations {:destructiveHint true :openWorldHint false}})
 
 (def tools [tool-def])
