@@ -1,0 +1,8 @@
+{:block
+ "Phase agents:\n- build: model=chat presets=fast,cheap provider=deepseek\n- plan: effort=high model=opus provider=anthropic\n- review: ref=card-reviewer",
+ :brief
+ "[L1216-PHASE-AGENTS] phase agents\n\nKanban card 20261216190312-6c4f0948 is your brief. Re-read it with `project kanban get task_id=20261216190312-6c4f0948`.\n\nCard description (the card author's text, between the fences):\n```text\nDo the work.\n```\n\nRequires: none declared\nEstablishes: none declared\n\nPhase agents:\n- build: model=chat presets=fast,cheap provider=deepseek\n- plan: effort=high model=opus provider=anthropic\n- review: ref=card-reviewer\n\nLinked memories: 20261216143613-0dd38bc2\n\nReport: write ONE hive memory, then `project kanban update task_id=20261216190312-6c4f0948 new_status=inreview append_description=\"REPORT: <memory id>\"`. No md brief, report or hand-off file.\n\nWorking memory of this card: `memory command=\"workspace activate\" workspace=20261216190312-6c4f0948`",
+ :bare
+ "[L1216-PHASE-AGENTS] phase agents\n\nKanban card 20261216190312-6c4f0948 is your brief. Re-read it with `project kanban get task_id=20261216190312-6c4f0948`.\n\nCard description (the card author's text, between the fences):\n```text\nDo the work.\n```\n\nRequires: none declared\nEstablishes: none declared\n\nLinked memories: none\n\nReport: write ONE hive memory, then `project kanban update task_id=20261216190312-6c4f0948 new_status=inreview append_description=\"REPORT: <memory id>\"`. No md brief, report or hand-off file.\n\nWorking memory of this card: `memory command=\"workspace activate\" workspace=20261216190312-6c4f0948`",
+ :agent {:provider :anthropic, :model :opus, :effort :high},
+ :ref #:profile{:ref :card-reviewer}}
