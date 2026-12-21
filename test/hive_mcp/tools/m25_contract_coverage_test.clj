@@ -61,9 +61,10 @@
     ;;   answers only the tasks of the agent's current run): 59.
     ;; + backed-status? (lifecycle, with its m/=> contract; agent cleanup keeps
     ;;   a ling whose headless backend still holds its loop, :aborting included): 60.
+    ;; + shout-ring (status, the LIVE agent shout ring the digest projects): 61.
     ;; + run-answer (lifecycle: collect's run-status fallback for a native
-    ;; subscription run, with its m/=> contract): 61.
-    (is (= 61 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; subscription run, with its m/=> contract): 62.
+    (is (= 62 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)
