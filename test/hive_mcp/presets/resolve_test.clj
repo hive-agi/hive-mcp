@@ -235,7 +235,7 @@
     (let [t (bundled "hive-lead.md")]
       (doseq [s ["kanban plan-to-kanban" ":guard/ling-no-plan-to-kanban" "lead-<something>"
                  "`turns`, `minutes`, `reason` and `progress`" "borrow_from" "PLEAS" "ss reply"
-                 "grant 40 30m" "split 3" "respawn" "Collect Before You End or Park"
+                 "grant 40 30m" "split 40" "`kill`" "respawn" "Collect Before You End or Park"
                  "6 live children" "Depth 3"]]
         (is (str/includes? t s) s))))
   (testing "each ling text names the lead way, the plea and the borrow"
