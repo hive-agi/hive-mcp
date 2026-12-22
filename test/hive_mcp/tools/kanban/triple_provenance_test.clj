@@ -1,6 +1,6 @@
 (ns hive-mcp.tools.kanban.triple-provenance-test
   (:require [clojure.data.json :as json]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is]]
             [hive-mcp.agent.identity :as identity]
             [hive-mcp.context.request :as req]
             [hive-mcp.protocols.memory :as mem]
