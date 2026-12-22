@@ -13,7 +13,8 @@
             [hive-mcp.scheduler.housekeeping :as housekeeping]
             [hive-mcp.events.handlers.lifecycle :as lifecycle]
             [hive-mcp.events.effects.lifecycle :as lifecycle-effects]
-            [hive-mcp.events.core :as ev]))
+            [hive-mcp.events.core :as ev]
+            [hive-mcp.tools.swarm.channel :as swarm-channel]))
 
 ;; =============================================================================
 ;; Fixtures
@@ -146,6 +147,14 @@
 ;; =============================================================================
 ;; Test: Housekeeping sweep is idempotent for GC
 ;; =============================================================================
+
+(deftest housekeeping-keeps-a-collectable-task-result
+  (testing "a result still inside the journal's TTL survives the periodic sweep"
+    (let [task-id (str "task-" (random-uuid))]
+      (swarm-channel/record-task-result! task-id {:status "completed" :result "report"})
+      (let [result (housekeeping/housekeeping-sweep!)]
+        (is (= 0 (get-in result [:event-journal :evicted-count])))
+        (is (= "report" (:result (swarm-channel/check-event-journal task-id))))))))
 
 (deftest housekeeping-gc-sweep-idempotent
   (testing "Running housekeeping twice doesn't double-evict GC entries"

@@ -172,15 +172,17 @@
   (rescue nil (requiring-resolve (symbol ns-str (name sym)))))
 
 (defn- task->ling-id
-  "Boundary: the ling id a task row names, or nil when the registry cannot be
-   read or holds no such task. A headless spawn registers its task under the
-   ling id it starts, so the task row is the bridge from a task id to the run
-   whose result is in the transcript store."
+  "Boundary: the ling id a task row names, else the one its dispatch recorded
+   (the row is retracted when the run ends), or nil when neither knows it. A
+   headless spawn registers its task under the ling id it starts, so this is
+   the bridge from a task id to the run whose result is in the transcript
+   store."
   [task-id]
-  (rescue nil
-          (when-let [get-task (late-var "hive-mcp.swarm.datascript.queries" :get-task)]
-            (or (:task/slave (get-task task-id))
-                (:task/slave (get-task (str task-id)))))))
+  (or (rescue nil
+              (when-let [get-task (late-var "hive-mcp.swarm.datascript.queries" :get-task)]
+                (or (:task/slave (get-task task-id))
+                    (:task/slave (get-task (str task-id))))))
+      (channel/dispatched-ling task-id)))
 
 (defn- transcript-ports
   "The transcript reading ports, resolved late: {:read (fn [agent-id] ->

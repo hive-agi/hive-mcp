@@ -798,7 +798,7 @@
         ;; calls below already do every action handle-task-dispatched would do.
         ;; :task-failed / :slave-killed below ARE needed (queue + cleanup).
         (try
-          (swarm-channel/record-dispatched-task! task-id)
+          (swarm-channel/record-dispatched-task! task-id id)
           (ds-lings/add-task! task-id id {:status :dispatched
                                           :prompt resolved-task
                                           :files files})
