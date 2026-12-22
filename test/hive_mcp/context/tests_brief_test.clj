@@ -6,7 +6,8 @@
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.agent.ling.spawn :as spawn]
             [hive-mcp.context.tests-brief :as tb]
-            [hive-test.mutation :refer [deftest-mutations]])
+            [hive-test.mutation :refer [deftest-mutations]]
+            [hive-mcp.extensions.soft :as soft])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -74,7 +75,13 @@
 (deftest the-paragraph-names-the-warm-verbs-and-leaves-the-suite-to-ci
   (doseq [s ["no cold JVM" "code carto impact" "code carto run-tests namespace=<ns> scope=<your worktree>"
              "Do not run the whole suite: CI runs it on the pull request."]]
-    (is (str/includes? tb/paragraph s) s)))
+    (is (str/includes? tb/paragraph s) s))
+  (testing "a repository without a workflow has no CI to run the suite"
+    (is (str/includes? tb/paragraph "If the repository has no CI workflow, say so in your report")))
+  (testing "an unindexed worktree answers 0 dependents, so indexing comes first"
+    (is (apply < (map #(or (str/index-of tb/paragraph %) -1)
+                      ["code carto auto directory=<your worktree>" "code carto impact"
+                       "`target-not-indexed` is not proof that there is nothing to test"])))))
 
 (deftest a-spawned-ling-without-a-preset-gets-it
   (let [render (fn [cwd] (#'spawn/enrich-task {:task "Fix the bug." :cwd cwd :presets []}))]
@@ -84,5 +91,9 @@
         (is (str/ends-with? text "Fix the bug.") "the task stays last")))
     (testing "a Go project"
       (is (not (str/includes? (render (project! ".git/" "go.mod")) "no cold JVM"))))
+    (testing "with the catchup context a running host puts before the task"
+      (with-redefs [soft/resolve-soft (fn [_] (constantly "CATCHUP"))]
+        (is (= (str "CATCHUP\n\n---\n\n" tb/paragraph "\n\n---\n\nFix the bug.")
+               (render (project! ".git/" "deps.edn"))))))
     (testing "no task, no brief"
       (is (nil? (#'spawn/enrich-task {:cwd (project! ".git/" "deps.edn")}))))))

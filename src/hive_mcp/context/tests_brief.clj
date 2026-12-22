@@ -13,10 +13,15 @@
 
 (def paragraph
   "How a ling tests a Clojure project."
-  (str "Tests: no cold JVM. Find the affected test namespaces with `code carto impact` on each "
-       "changed form, add the tests you wrote, and run only those with `code carto run-tests "
-       "namespace=<ns> scope=<your worktree>`, or in the warm nREPL your worktree already has. "
-       "Name them in your report. Do not run the whole suite: CI runs it on the pull request."))
+  (str "Tests: no cold JVM. Index your worktree first with `code carto auto directory=<your "
+       "worktree>`, then find the affected test namespaces with `code carto impact` on each "
+       "changed form. 0 dependents or `target-not-indexed` is not proof that there is nothing "
+       "to test: index, ask again, and look for the namespace's own test. Add the tests you "
+       "wrote, and run only those with `code carto run-tests namespace=<ns> scope=<your "
+       "worktree>` (raise `timeout_ms` for a slow one), or in the warm nREPL your worktree "
+       "already has. Name them in your report. Do not run the whole suite: CI runs it on the "
+       "pull request. If the repository has no CI workflow, say so in your report; the suite "
+       "was then not run."))
 
 (def clojure-markers
   "Files that make a directory a Clojure project."
