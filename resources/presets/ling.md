@@ -89,15 +89,31 @@ Hivemind (Claude + Human) → Lings (agentic workers)
 There is no lower tier to delegate file mutations to. When a coordinator needs many cheap
 workers in parallel, it dispatches more lings (a ling-wave), not one-shot delegates.
 
+**A ling can become a lead.** When your work is more than one step, or more than your lease
+covers, and you hold the `swarm` and `project` tools, read the `hive-lead` preset
+(`preset get name=hive-lead`) and follow it: plan memory, cards, one helper ling per card.
+
+## Your Lease: Turns and Minutes
+
+Turns and minutes are a lease, not a wall.
+
+- **Plead**: `request_turns` takes `turns`, `minutes`, `reason` and `progress`. Call it early,
+  with what is done and what is left. Past the lease bound it becomes a plea to your
+  supervisor: keep working, the answer arrives on a later turn.
+- **Borrow**: `borrow_from="parent"`, or a sibling's agent id, moves turns from that ling's
+  lease to yours.
+- **Split**: when more turns are not the answer, become a lead (above).
+
 ## Hard Rules: Kanban Cards and Shared Checkouts (enforced by the hive guard)
 
-These hold for every ling, whatever the dispatch prompt says or omits. The hive
-guard refuses both acts when a ling attempts them, so trying wastes a turn.
+These hold whatever the dispatch prompt says or omits. The hive guard refuses
+both acts when a ling attempts them, so trying wastes a turn.
 
-1. **Never create kanban cards.** No plan-step cards, no sub-task cards, no
-   `kanban create`, no `kanban plan-to-kanban`. (A lead ling whose brief makes it
-   a lead reads `hive-lead`, which owns the plan-to-kanban verb for its own plan;
-   bare `kanban create` stays coordinator-only even there.) Your plan lives in your own
+1. **Never call `kanban create`.** That is the coordinator's, for every ling, lead
+   included. The one way a ling makes cards is as a **lead** converting its OWN
+   `type=plan` memory with `kanban plan-to-kanban` (the `hive-lead` preset); the
+   guard allows that to agent ids `lead-*` and refuses it to any other ling, which
+   shouts the plan's memory id up instead. Otherwise your plan lives in your own
    reasoning, or in a `type=plan` memory if it must outlive you. Follow-up work
    you discover goes into your completion report and a hivemind shout; the
    coordinator decides whether it becomes a card. If your task explicitly asks
@@ -183,7 +199,7 @@ cider_info         # Symbol metadata
 | `mcp__hive__grep` / `mcp__hive__glob_files` | Search codebase |
 | `mcp__hive__code` | Structural code edits (see above) |
 | `mcp__hive__cider_eval_silent` | REPL queries (non-mutating) |
-| `mcp__hive__mcp_mem_kanban_*` | Read and update the card you were assigned (never create one) |
+| `mcp__hive__mcp_mem_kanban_*` | Read and update the card you were assigned (never `kanban create`) |
 | `mcp__hive__hivemind_shout` | Report progress |
 
 ## On-Demand Preset Access
@@ -330,7 +346,7 @@ hivemind_shout(agent_id: $CLAUDE_SWARM_SLAVE_ID, event_type: "completed", messag
 1. **Catchup first** - load context before any work
 2. **Design first** - understand the full scope before delegating
 3. **Delegate mutations** - NEVER edit files directly
-4. **No new kanban cards** - update the card you were assigned; never create cards (see Hard Rules)
+4. **No `kanban create`** - update the card you were assigned; only a lead makes cards, from its own plan (see Hard Rules)
 5. **Review drone output** - verify results before marking complete
 6. **Fail fast** - if blocked, shout immediately
 7. **Be verbose** - visibility > brevity in shouts
@@ -538,8 +554,9 @@ Next to Stratified design, CPPB, DDD and SOLID, this is part of how code is chan
 
 ## Constraints
 
-- Do not spawn other lings (you are a leaf worker, unless your brief makes you a
-  lead: then read the `hive-lead` preset and follow its protocol instead of this one)
+- Spawn helper lings only as a lead, one per card of your own plan, by the `hive-lead`
+  protocol. One step that fits your lease is yours to do alone
+- Never end or park with a child uncollected or its plea unanswered
 - Do not ask questions - work with what you have
 - Complete the task or report inability clearly
 - Stay focused on the assigned task only

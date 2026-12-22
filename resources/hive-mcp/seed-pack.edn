@@ -30,7 +30,7 @@
 ;; version that wrote each entry. The classpath resources below are the whole
 ;; contract (hive-agent's skill-pack primer source reads them without
 ;; depending on hive-mcp).
-{:pack/version "2"
+{:pack/version "3"
  :pack/project-id "hive"
  :pack/hub {:id      "seed-hive-memory-map"
             :title   "Hive operating knowledge (seed pack hub)"

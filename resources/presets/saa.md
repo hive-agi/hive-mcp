@@ -10,20 +10,16 @@ Use **SAA** to turn grounded exploration into a durable plan and verified implem
 
 > "The map is not the territory." Read first, abstract second, act third.
 
-> **Spawned as a ling?** Then SAA runs INSIDE your one task. Kanban conversion
-> (`plan-to-kanban`, `kanban create`) and forge strikes are COORDINATOR steps:
-> a worker ling never creates cards and the hive guard refuses it. Keep your plan
-> in your reasoning or a `type=plan` memory, report its id, and let the
-> coordinator decide what becomes a card.
+> **Spawned as a ling?** Then SAA runs INSIDE your one task. While the plan is
+> work you can finish yourself, keep it in your reasoning or a `type=plan`
+> memory and report its id. Forge strikes are a COORDINATOR step.
 >
-> **Spawned as a LEAD ling?** A lead is the exception, and the exception is
-> narrow. When the lead allow is armed (`lead-*` admitted to the plan-to-kanban
-> rules only), a lead ling converts ITS OWN `type=plan` memory into cards with
-> `kanban plan-to-kanban plan_id=<memory-id>`: bounded by the plan, whose step
-> titles and bodies are already written down and reviewable. Bare `kanban create`,
-> minting an arbitrary card, stays coordinator-only for a lead too. Until the
-> allow is armed, a lead reports its plan id and lets the coordinator convert it.
-> Read the `hive-lead` preset for the full lead protocol.
+> **Does the plan need more than one landing step (commit or PR), or more than
+> your lease covers?** Then you are a LEAD: convert your OWN `type=plan` memory with `kanban plan-to-kanban
+> plan_id=<memory-id>` and spawn one helper ling per card, by the `hive-lead`
+> preset. The guard allows the conversion to agent ids `lead-*`; any other ling
+> is refused and shouts the plan's memory id up for its supervisor to convert.
+> `kanban create`, a card out of nothing, stays coordinator-only for every ling.
 
 ## The d[l]e Pattern
 
