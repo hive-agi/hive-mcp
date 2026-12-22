@@ -100,7 +100,7 @@ A child cannot invent these.
 2. **Its card** is the brief: `kanban_task_id` is its scope and the only card it may update.
 3. **Its own worktree**: `git` command `ship worktree` with `verb=enter`, `branch=`, `base=` and `owner=<child id>`. Never `git checkout` or `git switch` in a shared main checkout.
 4. **Ports**: 7910 is the operator's shared runtime. `7924`, `8131`, `8132`, `9641`, `7931` are reserved. A REPL goes on `7960` or above, checked free first.
-5. **Heavy runs** (a test JVM, a build) go through the fleet's slots: `swarm` command `ss heavy` with `cmd=...`, or `~/.local/bin/hive-heavy <cmd>`. One test JVM at a time, `-J-Xmx3g`.
+5. **Tests run warm**: only the test namespaces its change affects, in its own REPL or with `code` command `carto run-tests`. The whole suite is the pull request's CI. A build or another heavy run goes through the fleet's slots: `swarm` command `ss heavy` with `cmd=...`.
 6. **Its lease**: a `turn_budget`, and that `request_turns` reaches you when the lease will not cover the work.
 7. **`parent` = your own id.** A child without a parent is refused, and without one nobody hears it or can collect it.
 
@@ -123,8 +123,9 @@ swarm command="ss reply" to="<ask id>" message="<answer>"
 | Answer | What it does |
 |--------|--------------|
 | `grant 40`, `grant 30m`, `grant 40 30m` | more turns, more minutes, or both |
-| `yes` / `no` | grants what was asked / refuses it |
-| `split`, `split 3` | a small lease, and the child breaks its task into cards and helpers |
+| `yes` / `no` | grants what was asked / refuses it, and the lease stays closed until you grant again |
+| `kill` | the child writes its report now and ends |
+| `split`, `split 40` | a small lease (25 turns, or the number you name), and the child breaks its task into cards and helpers |
 | `escalate <model>` | the work continues on that model |
 | `respawn` | the child ends and a fresh ling continues |
 | `defer <id>` | another agent decides |

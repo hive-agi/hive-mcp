@@ -52,8 +52,8 @@ the reply command. A parent ling answers its children; an unanswered plea
 climbs to the next ancestor.
 
 `swarm command="ss reply" to=<ask id> message=<answer>`, where the answer is
-`grant <n> [<m>m]`, `yes`, `no`, `split [n]`, `escalate <model>`, `respawn` or
-`defer <id>`.
+`grant <n> [<m>m]` (turns, minutes), `yes`, `no`, `kill`, `split [n]` (n turns to
+hand the work out), `escalate <model>`, `respawn` or `defer <id>`.
 
 ## Machine limits
 
