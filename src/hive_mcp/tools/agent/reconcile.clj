@@ -14,9 +14,10 @@
    can never pass for a `:working` ling.
 
    That hash also gains a row for any id Emacs hears shout. Such a row, with
-   no buffer, no cwd, no registry row and no session in any headless backend,
-   is a ghost and is hidden unless stale rows are requested. Whatever cannot
-   be read keeps the row: one ghost too many beats one hidden ling."
+   no buffer, no cwd, no registry row, no session in any headless backend and
+   no shout in the last 30 minutes, is a ghost and is hidden unless stale rows
+   are requested. Whatever cannot be read keeps the row: one ghost too many
+   beats one hidden ling."
   (:require [clojure.string :as str]
             [hive-dsl.result :refer [rescue]]
             [hive-mcp.hivemind.state :as hm-state]
@@ -48,6 +49,16 @@
      (every backend answered that it does not know the id), or :unknown when
      one could not answer or none is registered. Only :none is evidence."))
 
+(defprotocol ISilenceEvidence
+  (silent? [this agent-id]
+    "True only when the shout ring could be read and holds no shout of
+     `agent-id` younger than `silence-bound-ms`."))
+
+(def silence-bound-ms
+  "How long an id must not have been heard before it may be judged a ghost. A
+   live loop shouts on every turn; the bound leaves room for one long call."
+  (* 30 60 1000))
+
 (def dead-statuses
   "Registry statuses that mean no loop backs the agent."
   #{:zombie :terminated :dead :orphaned})
@@ -58,7 +69,7 @@
   (boolean (and row (or (false? (:slave/alive? row))
                         (contains? dead-statuses (:slave/status row))))))
 
-(defrecord KnownAgents [registered heard retired loop-fn]
+(defrecord KnownAgents [registered heard retired loop-fn shout-age-fn]
   ILivenessEvidence
   (evidence [_ agent-id]
     (cond
@@ -72,15 +83,22 @@
   (loop-evidence [_ agent-id]
     (if loop-fn
       (rescue :unknown (if (some? (loop-fn agent-id)) :held :none))
-      :unknown)))
+      :unknown))
+  ISilenceEvidence
+  (silent? [_ agent-id]
+    (boolean (when shout-age-fn
+               (rescue false
+                       (let [age (shout-age-fn agent-id)]
+                         (or (nil? age) (> age silence-bound-ms))))))))
 
 (defn ->known-agents
   "Evidence over two id sets and an optional id -> retired registry row map.
    It knows nothing of loops until `:loop-fn` (id -> session status, nil for an
-   unknown id) is set."
+   unknown id) is set, nor of silence until `:shout-age-fn` (id -> ms since its
+   last shout, nil for an id the ring does not hold) is."
   ([registered heard] (->known-agents registered heard {}))
   ([registered heard retired]
-   (->KnownAgents (set registered) (set heard) (or retired {}) nil)))
+   (->KnownAgents (set registered) (set heard) (or retired {}) nil nil)))
 
 ;; =============================================================================
 ;; Promote (pure)
@@ -172,9 +190,10 @@
 
 (defn- editor-ghost?
   "True for a row only the editor remembers. Emacs adds a row for any id it
-   hears shout and never drops it, so having been heard proves nothing. Each
-   condition must be known: an absent `:slave/buffer` (an editor that does not
-   send it) or a backend that cannot answer keeps the row. The backends are
+   hears shout and never drops it, so having been heard once proves nothing,
+   but having been heard lately does. Each condition must be known: an absent
+   `:slave/buffer` (an editor that does not send it), a shout ring that cannot
+   be read or a backend that cannot answer keeps the row. The backends are
    asked last, so only about a row that meets every other condition."
   [probe row]
   (and (not (orphan-row? row))
@@ -183,6 +202,8 @@
        (nil? (:slave/buffer row))
        (nil? (:slave/cwd row))
        (not= :registered (row-evidence probe row))
+       (satisfies? ISilenceEvidence probe)
+       (silent? probe (:slave/id row))
        (satisfies? ILoopEvidence probe)
        (= :none (loop-evidence probe (:slave/id row)))))
 
@@ -231,16 +252,29 @@
     (fn [id]
       (some #(headless/headless-status % {:id id} nil) backends))))
 
+(defn- ring-age-fn
+  "id -> ms since its last shout in the hivemind shout ring, nil when the ring
+   does not hold the id. An entry whose last message has no time throws: its
+   age is unknown, not old. nil instead of a function when there is no ring."
+  []
+  (rescue nil
+          (when-let [ring (some-> (hm-state/current-agent-registry) :atom deref)]
+            (let [now (System/currentTimeMillis)]
+              (fn [id]
+                (when-let [entry (get ring id)]
+                  (- now (:timestamp (last (get-in entry [:data :messages]))))))))))
+
 (defn live-evidence
   "Evidence read from the swarm registry (every row, stale included), its
-   retired rows, the hivemind agent registry sixth-sense listens to, and the
-   sessions the headless backends hold. With an unreadable registry the
-   backends are left out: \"no registry row\" is then unknown, and no row may be
-   judged a ghost."
+   retired rows, the hivemind agent registry sixth-sense listens to, the shout
+   ring in it, and the sessions the headless backends hold. With an unreadable
+   registry the backends are left out: \"no registry row\" is then unknown, and
+   no row may be judged a ghost."
   []
   (let [registered (registered-ids)]
     (assoc (->known-agents (disj (or registered #{}) nil) (heard-ids) (retired-rows))
-           :loop-fn (when registered (session-status-fn)))))
+           :loop-fn (when registered (session-status-fn))
+           :shout-age-fn (ring-age-fn))))
 
 ;; =============================================================================
 ;; Contracts (kept in this namespace: tools.agent is a frozen extraction prefix)
@@ -263,16 +297,16 @@
   [:maybe [:or [:set :string] [:sequential :string]]])
 
 (def KnownAgentsValue
-  "A KnownAgents record (all three evidence protocols)."
+  "A KnownAgents record (every evidence protocol)."
   [:fn {:gen/schema [:tuple [:set :string] [:set :string] [:map-of :string AgentRow]]
-        :gen/fmap (fn [[r h d]] (->KnownAgents r h d nil))}
+        :gen/fmap (fn [[r h d]] (->KnownAgents r h d nil nil))}
    #(instance? KnownAgents %)])
 
 (def LivenessProbe
-  "Anything that answers ILivenessEvidence (IRetirementEvidence and
-   ILoopEvidence optional)."
+  "Anything that answers ILivenessEvidence (the other evidence protocols are
+   optional)."
   [:fn {:gen/schema [:tuple [:set :string] [:set :string]]
-        :gen/fmap (fn [[r h]] (->KnownAgents r h {} nil))}
+        :gen/fmap (fn [[r h]] (->KnownAgents r h {} nil nil))}
    #(satisfies? ILivenessEvidence %)])
 
 (def OrphanedRow

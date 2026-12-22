@@ -6,7 +6,8 @@
             [hive-spi.editor.services :as svc]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
-            [hive-spi.addon.headless :as headless]))
+            [hive-spi.addon.headless :as headless]
+            [hive-mcp.hivemind.state :as hm-state]))
 
 (defn- recording-probe
   "Stub ILivenessEvidence answering from `answers`, recording every id asked."
@@ -142,9 +143,12 @@
    :slave/presets nil :slave/buffer nil})
 
 (defn- ghost-probe
-  "A probe that heard the ghost and looks sessions up with `loop-fn`."
+  "A probe that heard the ghost, but not lately, and looks sessions up with
+   `loop-fn`."
   [loop-fn]
-  (assoc (reconcile/->known-agents [] ["es22-mem-o-wg6"]) :loop-fn loop-fn))
+  (assoc (reconcile/->known-agents [] ["es22-mem-o-wg6"])
+         :loop-fn loop-fn
+         :shout-age-fn (constantly nil)))
 
 (deftest a-ghost-only-the-editor-remembers-is-hidden-unless-stale-requested
   (let [probe (ghost-probe (constantly nil))
@@ -213,13 +217,16 @@
     (headless-interrupt! [_ _] {:success? false :reason :not-supported})))
 
 (defn- kept-over
-  "Ids of `rows` status keeps over `live-evidence`, with an empty registry and
-   `backends` ({id backend}) as the registered headless backends."
-  [backends rows]
-  (with-redefs [queries/get-all-slaves (fn [& _] [])
-                headless-registry/registered-headless (fn [] (set (keys backends)))
-                headless-registry/get-headless-backend #(get backends %)]
-    (mapv :slave/id (reconcile/reconcile (reconcile/live-evidence) rows {}))))
+  "Ids of `rows` status keeps over `live-evidence`, with an empty registry,
+   `backends` ({id backend}) as the registered headless backends and `ring`
+   (default: empty) as the hivemind shout ring."
+  ([backends rows] (kept-over backends rows {}))
+  ([backends rows ring]
+   (with-redefs [queries/get-all-slaves (fn [& _] [])
+                 hm-state/current-agent-registry (fn [] (when ring {:atom (atom ring)}))
+                 headless-registry/registered-headless (fn [] (set (keys backends)))
+                 headless-registry/get-headless-backend #(get backends %)]
+     (mapv :slave/id (reconcile/reconcile (reconcile/live-evidence) rows {})))))
 
 (deftest only-a-no-from-every-backend-hides-a-row
   (let [unknown (stub-backend (constantly nil))
@@ -246,7 +253,33 @@
 
 (deftest an-unreadable-registry-is-not-an-empty-one
   (with-redefs [queries/get-all-slaves (fn [& _] (throw (ex-info "down" {})))
+                hm-state/current-agent-registry (constantly {:atom (atom {})})
                 headless-registry/registered-headless (constantly #{:a})
                 headless-registry/get-headless-backend (constantly (stub-backend (constantly nil)))]
     (is (= [editor-ghost]
            (reconcile/reconcile (reconcile/live-evidence) [editor-ghost] {})))))
+
+(deftest an-id-heard-within-the-bound-is-kept
+  (let [bound 1800000
+        kept? (fn [shout-age-fn]
+                (seq (reconcile/reconcile
+                      (assoc (ghost-probe (constantly nil)) :shout-age-fn shout-age-fn)
+                      [editor-ghost] {})))]
+    (is (kept? (constantly 0)))
+    (is (kept? (constantly bound)) "exactly 30 minutes ago is still within")
+    (is (not (kept? (constantly (inc bound)))))
+    (is (not (kept? (constantly nil))) "absent from a readable ring")
+    (is (kept? nil) "no ring to read")
+    (is (kept? (fn [_] (throw (ex-info "boom" {})))) "the ring cannot be read")))
+
+(deftest silence-is-read-from-the-last-message-of-the-shout-ring
+  (let [backends {:a (stub-backend (constantly nil))}
+        ago      #(- (System/currentTimeMillis) (* % 60000))
+        ring     (fn [& messages] {"es22-mem-o-wg6" {:data {:messages (vec messages)}}})
+        kept     ["es22-mem-o-wg6"]]
+    (is (= kept (kept-over backends [editor-ghost] (ring {:timestamp (ago 90)} {:timestamp (ago 5)}))))
+    (is (= [] (kept-over backends [editor-ghost] (ring {:timestamp (ago 95)} {:timestamp (ago 90)}))))
+    (is (= [] (kept-over backends [editor-ghost] {"other" {:data {:messages [{:timestamp (ago 1)}]}}})))
+    (is (= kept (kept-over backends [editor-ghost] nil)) "no shout ring in this JVM")
+    (is (= kept (kept-over backends [editor-ghost] (ring {:message "no timestamp"}))))
+    (is (= kept (kept-over backends [editor-ghost] (ring))) "an entry without messages")))
