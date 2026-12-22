@@ -1,7 +1,12 @@
 (ns hive-mcp.tools.agent.reconcile-test
   (:require [clojure.test :refer [deftest is testing]]
             [hive-mcp.tools.agent.helpers :as helpers]
-            [hive-mcp.tools.agent.reconcile :as reconcile]))
+            [hive-mcp.tools.agent.reconcile :as reconcile]
+            [hive-mcp.tools.swarm.core :as swarm-core]
+            [hive-spi.editor.services :as svc]
+            [hive-mcp.swarm.datascript.queries :as queries]
+            [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-spi.addon.headless :as headless]))
 
 (defn- recording-probe
   "Stub ILivenessEvidence answering from `answers`, recording every id asked."
@@ -125,3 +130,123 @@
     (is (= "restored from previous JVM, no live loop" (:reason ghost)))
     (is (some? (:last-event-at ghost)))
     (is (= {:working 1 :orphaned 1} (:by-status out)))))
+
+;; =============================================================================
+;; Ghosts only the editor remembers
+;; =============================================================================
+
+(def ^:private editor-ghost
+  "The row Emacs lists for an id it only ever heard shout."
+  {:slave/id "es22-mem-o-wg6" :slave/name "es22-mem-o-wg6"
+   :slave/status :working :slave/depth 1 :slave/cwd nil :slave/project-id nil
+   :slave/presets nil :slave/buffer nil})
+
+(defn- ghost-probe
+  "A probe that heard the ghost and looks sessions up with `loop-fn`."
+  [loop-fn]
+  (assoc (reconcile/->known-agents [] ["es22-mem-o-wg6"]) :loop-fn loop-fn))
+
+(deftest a-ghost-only-the-editor-remembers-is-hidden-unless-stale-requested
+  (let [probe (ghost-probe (constantly nil))
+        real  {:slave/id "vterm-ling" :slave/status :idle :slave/cwd "/w" :slave/buffer nil}
+        idle  (assoc editor-ghost :slave/status :idle)]
+    (is (= [real] (reconcile/reconcile probe [editor-ghost real] {})))
+    (is (= [] (reconcile/reconcile probe [idle] {})) "an idle ghost is a ghost too")
+    (is (= [editor-ghost real]
+           (reconcile/reconcile probe [editor-ghost real] {:include-stale? true})))
+    (testing "through the status merge"
+      (is (= ["td-precompact"]
+             (mapv :slave/id (helpers/merge-with-elisp-lings
+                              [live-ds-row]
+                              {:probe probe :elisp-lings [editor-ghost]})))))))
+
+(deftest an-editor-row-with-any-sign-of-life-or-doubt-stays
+  (let [no-loop (ghost-probe (constantly nil))]
+    (doseq [[why probe row]
+            [["a live loop"          (ghost-probe #{"es22-mem-o-wg6"}) editor-ghost]
+             ["loop port unresolved" (ghost-probe nil) editor-ghost]
+             ["loop port throws"     (ghost-probe (fn [_] (throw (ex-info "boom" {})))) editor-ghost]
+             ["buffer not reported"  no-loop (dissoc editor-ghost :slave/buffer)]
+             ["a buffer"             no-loop (assoc editor-ghost :slave/buffer "*swarm-x*")]
+             ["buffer false"         no-loop (assoc editor-ghost :slave/buffer false)]
+             ["buffer {}"            no-loop (assoc editor-ghost :slave/buffer {})]
+             ["a cwd"                no-loop (assoc editor-ghost :slave/cwd "/w")]
+             ["a registry row"       (assoc no-loop :registered #{"es22-mem-o-wg6"}) editor-ghost]]]
+      (is (= [row] (reconcile/reconcile probe [row] {})) why))))
+
+(defn- merged-from-editor
+  "Ids the status merge keeps when the editor's list-lings answers `json-text`,
+   with every op sent to the editor recorded in `ops`."
+  [ops json-text]
+  (with-redefs [swarm-core/swarm-addon-available? (constantly true)
+                svc/invoke (fn [_ _ op _]
+                             (swap! ops conj op)
+                             {:success true :result json-text})]
+    (mapv :slave/id (helpers/merge-with-elisp-lings [] {:probe (ghost-probe (constantly nil))}))))
+
+(deftest list-lings-carries-the-evidence-in-one-editor-call
+  ;; The JSON is what Emacs' json-encode writes for these rows; hive-emacs'
+  ;; own list-lings test pins the same text on its side.
+  (let [ops (atom [])
+        row #(str "[{\"slave-id\":\"es22-mem-o-wg6\",\"name\":\"es22-mem-o-wg6\",\"presets\":null,"
+                  "\"cwd\":null,\"status\":\"working\"" % "}]")]
+    (testing "present and null: dropped"
+      (is (= [] (merged-from-editor ops (row ",\"spawn-mode\":\"headless\",\"buffer\":null")))))
+    (is (= [{:op :swarm/list-lings}] @ops) "nothing else is asked of the editor")
+    (testing "present with a value: kept"
+      (is (= ["es22-mem-o-wg6"]
+             (merged-from-editor ops (row ",\"spawn-mode\":\"claude\",\"buffer\":\"*swarm-es22-mem-o-wg6*\"")))))
+    (testing "absent, as every older hive-emacs answers: kept"
+      (is (= ["es22-mem-o-wg6"] (merged-from-editor ops (row "")))))))
+
+(defn- stub-backend
+  "IHeadlessBackend answering `(status-of id)`. hive-agent's adapter answers
+   nil for an id it holds no session for, and a status map (:running, :done,
+   ...) for a session it holds, finished ones included."
+  [status-of]
+  (reify headless/IHeadlessBackend
+    (headless-id [_] :stub)
+    (headless-spawn! [_ _ _] nil)
+    (headless-dispatch! [_ _ _] true)
+    (headless-status [_ ctx _] (status-of (:id ctx)))
+    (headless-kill! [_ _] {:killed? true})
+    (headless-interrupt! [_ _] {:success? false :reason :not-supported})))
+
+(defn- kept-over
+  "Ids of `rows` status keeps over `live-evidence`, with an empty registry and
+   `backends` ({id backend}) as the registered headless backends."
+  [backends rows]
+  (with-redefs [queries/get-all-slaves (fn [& _] [])
+                headless-registry/registered-headless (fn [] (set (keys backends)))
+                headless-registry/get-headless-backend #(get backends %)]
+    (mapv :slave/id (reconcile/reconcile (reconcile/live-evidence) rows {}))))
+
+(deftest only-a-no-from-every-backend-hides-a-row
+  (let [unknown (stub-backend (constantly nil))
+        running (stub-backend (fn [id] {:slave/id id :slave/status :running}))
+        done    (stub-backend (fn [id] {:slave/id id :slave/status :done}))
+        broken  (stub-backend (fn [_] (throw (ex-info "boom" {}))))
+        kept    ["es22-mem-o-wg6"]]
+    (is (= [] (kept-over {:a unknown :b unknown} [editor-ghost])))
+    (is (= kept (kept-over {} [editor-ghost])) "no backend registered")
+    (is (= kept (kept-over {:a unknown :b running} [editor-ghost])) "a live session")
+    (is (= kept (kept-over {:a done} [editor-ghost])) "a finished session still held")
+    (is (= kept (kept-over {:a unknown :b broken} [editor-ghost])) "one could not answer")))
+
+(deftest backends-are-asked-only-about-candidate-rows
+  (let [asked (atom [])
+        spy   (stub-backend (fn [id] (swap! asked conj id) nil))]
+    (kept-over {:a spy} [(assoc editor-ghost :slave/id "has-cwd" :slave/cwd "/w")
+                         (assoc editor-ghost :slave/id "has-buffer" :slave/buffer "*swarm-x*")
+                         (dissoc (assoc editor-ghost :slave/id "old-editor") :slave/buffer)
+                         (orphan "gone")])
+    (is (= [] @asked))
+    (kept-over {:a spy} [editor-ghost])
+    (is (= ["es22-mem-o-wg6"] @asked))))
+
+(deftest an-unreadable-registry-is-not-an-empty-one
+  (with-redefs [queries/get-all-slaves (fn [& _] (throw (ex-info "down" {})))
+                headless-registry/registered-headless (constantly #{:a})
+                headless-registry/get-headless-backend (constantly (stub-backend (constantly nil)))]
+    (is (= [editor-ghost]
+           (reconcile/reconcile (reconcile/live-evidence) [editor-ghost] {})))))

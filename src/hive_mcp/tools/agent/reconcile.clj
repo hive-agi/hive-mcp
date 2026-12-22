@@ -11,12 +11,19 @@
    A row from it whose registry row was retired (boot reconciliation marks
    every rehydrated in-JVM ling `:zombie`) has no live loop in this JVM: it
    becomes `:orphaned` with a reason and the time of its last event, so it
-   can never pass for a `:working` ling."
+   can never pass for a `:working` ling.
+
+   That hash also gains a row for any id Emacs hears shout. Such a row, with
+   no buffer, no cwd, no registry row and no session in any headless backend,
+   is a ghost and is hidden unless stale rows are requested. Whatever cannot
+   be read keeps the row: one ghost too many beats one hidden ling."
   (:require [clojure.string :as str]
             [hive-dsl.result :refer [rescue]]
             [hive-mcp.hivemind.state :as hm-state]
             [hive-mcp.swarm.datascript.queries :as queries]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-spi.addon.headless :as headless]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -35,6 +42,12 @@
     "The registry row of `agent-id` when that row is retired (`:alive?`
      false or a dead status), else nil."))
 
+(defprotocol ILoopEvidence
+  (loop-evidence [this agent-id]
+    "Whether a headless backend holds a session of `agent-id`: :held, :none
+     (every backend answered that it does not know the id), or :unknown when
+     one could not answer or none is registered. Only :none is evidence."))
+
 (def dead-statuses
   "Registry statuses that mean no loop backs the agent."
   #{:zombie :terminated :dead :orphaned})
@@ -45,7 +58,7 @@
   (boolean (and row (or (false? (:slave/alive? row))
                         (contains? dead-statuses (:slave/status row))))))
 
-(defrecord KnownAgents [registered heard retired]
+(defrecord KnownAgents [registered heard retired loop-fn]
   ILivenessEvidence
   (evidence [_ agent-id]
     (cond
@@ -54,13 +67,20 @@
       :else                           :none))
   IRetirementEvidence
   (retired-row [_ agent-id]
-    (get retired agent-id)))
+    (get retired agent-id))
+  ILoopEvidence
+  (loop-evidence [_ agent-id]
+    (if loop-fn
+      (rescue :unknown (if (some? (loop-fn agent-id)) :held :none))
+      :unknown)))
 
 (defn ->known-agents
-  "Evidence over two id sets and an optional id -> retired registry row map."
+  "Evidence over two id sets and an optional id -> retired registry row map.
+   It knows nothing of loops until `:loop-fn` (id -> session status, nil for an
+   unknown id) is set."
   ([registered heard] (->known-agents registered heard {}))
   ([registered heard retired]
-   (->KnownAgents (set registered) (set heard) (or retired {}))))
+   (->KnownAgents (set registered) (set heard) (or retired {}) nil)))
 
 ;; =============================================================================
 ;; Promote (pure)
@@ -150,13 +170,31 @@
       :heard      (assoc row :slave/status :unregistered)
       row)))
 
+(defn- editor-ghost?
+  "True for a row only the editor remembers. Emacs adds a row for any id it
+   hears shout and never drops it, so having been heard proves nothing. Each
+   condition must be known: an absent `:slave/buffer` (an editor that does not
+   send it) or a backend that cannot answer keeps the row. The backends are
+   asked last, so only about a row that meets every other condition."
+  [probe row]
+  (and (not (orphan-row? row))
+       (not (orphaned-row? row))
+       (contains? row :slave/buffer)
+       (nil? (:slave/buffer row))
+       (nil? (:slave/cwd row))
+       (not= :registered (row-evidence probe row))
+       (satisfies? ILoopEvidence probe)
+       (= :none (loop-evidence probe (:slave/id row)))))
+
 (defn reconcile
-  "Reconciled elisp rows. Dead orphans are kept only when `include-stale?`;
-   `:orphaned` ghosts are always kept, so status names them as dead."
+  "Reconciled elisp rows. Dead orphans and ghosts only the editor remembers
+   are kept only when `include-stale?`; `:orphaned` ghosts are always kept, so
+   status names them as dead."
   [probe rows {:keys [include-stale?]}]
   (->> rows
        (keep #(reconcile-row probe %))
-       (filter #(or include-stale? (not (orphan-row? %))))
+       (filter #(or include-stale?
+                    (not (or (orphan-row? %) (editor-ghost? probe %)))))
        vec))
 
 ;; =============================================================================
@@ -164,8 +202,9 @@
 ;; =============================================================================
 
 (defn- registered-ids
+  "Every id and name the registry holds, or nil when it cannot be read."
   []
-  (rescue #{}
+  (rescue nil
           (into #{} (mapcat (juxt :slave/id :slave/name))
                 (queries/get-all-slaves :include-stale? true))))
 
@@ -182,39 +221,58 @@
   []
   (rescue #{} (set (keys @(:atom hm-state/agent-registry)))))
 
+(defn- session-status-fn
+  "id -> the status a registered headless backend answers for it, nil when
+   every one answers that it does not know the id. nil instead of a function
+   when no backend is registered: nothing can answer then."
+  []
+  (when-let [backends (seq (keep headless-registry/get-headless-backend
+                                 (headless-registry/registered-headless)))]
+    (fn [id]
+      (some #(headless/headless-status % {:id id} nil) backends))))
+
 (defn live-evidence
   "Evidence read from the swarm registry (every row, stale included), its
-   retired rows, and the hivemind agent registry sixth-sense listens to."
+   retired rows, the hivemind agent registry sixth-sense listens to, and the
+   sessions the headless backends hold. With an unreadable registry the
+   backends are left out: \"no registry row\" is then unknown, and no row may be
+   judged a ghost."
   []
-  (->known-agents (disj (registered-ids) nil) (heard-ids) (retired-rows)))
+  (let [registered (registered-ids)]
+    (assoc (->known-agents (disj (or registered #{}) nil) (heard-ids) (retired-rows))
+           :loop-fn (when registered (session-status-fn)))))
 
 ;; =============================================================================
 ;; Contracts (kept in this namespace: tools.agent is a frozen extraction prefix)
 ;; =============================================================================
 
 (def AgentRow
-  "A swarm row as elisp or the registry reports it. Open: rows carry more."
+  "A swarm row as elisp or the registry reports it. Open: rows carry more.
+   `:slave/buffer` is there only when the editor sent the field: nil then says
+   the ling has no buffer, while a missing key says nothing."
   [:map
    [:slave/id {:optional true} [:maybe :string]]
    [:slave/name {:optional true} [:maybe :string]]
    [:slave/status {:optional true} [:maybe :keyword]]
    [:slave/cwd {:optional true} [:maybe :string]]
-   [:slave/project-id {:optional true} [:maybe :string]]])
+   [:slave/project-id {:optional true} [:maybe :string]]
+   [:slave/buffer {:optional true} :any]])
 
 (def AgentIds
   "Agent ids as a caller hands them: any collection, nil for none."
   [:maybe [:or [:set :string] [:sequential :string]]])
 
 (def KnownAgentsValue
-  "A KnownAgents record (both evidence protocols)."
+  "A KnownAgents record (all three evidence protocols)."
   [:fn {:gen/schema [:tuple [:set :string] [:set :string] [:map-of :string AgentRow]]
-        :gen/fmap (fn [[r h d]] (->KnownAgents r h d))}
+        :gen/fmap (fn [[r h d]] (->KnownAgents r h d nil))}
    #(instance? KnownAgents %)])
 
 (def LivenessProbe
-  "Anything that answers ILivenessEvidence (IRetirementEvidence optional)."
+  "Anything that answers ILivenessEvidence (IRetirementEvidence and
+   ILoopEvidence optional)."
   [:fn {:gen/schema [:tuple [:set :string] [:set :string]]
-        :gen/fmap (fn [[r h]] (->KnownAgents r h {}))}
+        :gen/fmap (fn [[r h]] (->KnownAgents r h {} nil))}
    #(satisfies? ILivenessEvidence %)])
 
 (def OrphanedRow

@@ -71,7 +71,9 @@
    while an empty sequence means a successful, empty membership query.
    The vessel is asked only when one is registered (`swarm-core/vessel-registered?`),
    so a headless host with no editor answers nil at once instead of waiting
-   out a vessel timeout."
+   out a vessel timeout. A row carries `:slave/buffer` only when the editor
+   sent `buffer`: null means the ling has no buffer, a missing field means the
+   editor does not say."
   []
   (when (swarm-core/swarm-addon-available?)
     (let [{:keys [success result timed-out]}
@@ -82,14 +84,15 @@
             (when (sequential? parsed)
               (->> parsed
                    (map (fn [ling]
-                          {:slave/id (or (:slave-id ling) (:slave_id ling))
-                           :slave/name (:name ling)
-                           :slave/status (keyword (or (:status ling) "idle"))
-                           ;; Emacs reports no parent: an elisp-only ling is depth 1.
-                           :slave/depth 1
-                           :slave/cwd (:cwd ling)
-                           :slave/project-id (:project-id ling)
-                           :slave/presets (:presets ling)}))
+                          (cond-> {:slave/id (or (:slave-id ling) (:slave_id ling))
+                                   :slave/name (:name ling)
+                                   :slave/status (keyword (or (:status ling) "idle"))
+                                   ;; Emacs reports no parent: an elisp-only ling is depth 1.
+                                   :slave/depth 1
+                                   :slave/cwd (:cwd ling)
+                                   :slave/project-id (:project-id ling)
+                                   :slave/presets (:presets ling)}
+                            (contains? ling :buffer) (assoc :slave/buffer (:buffer ling)))))
                    (filter :slave/id))))
           (catch Exception e
             (log/debug "Failed to parse elisp lings:" (ex-message e))
