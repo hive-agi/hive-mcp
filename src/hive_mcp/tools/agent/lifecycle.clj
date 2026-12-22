@@ -9,6 +9,7 @@
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.swarm.registry :as registry]
             [hive-mcp.swarm.logic :as logic]
+            [hive-mcp.tools.swarm.channel :as swarm-channel]
             [hive-mcp.tools.swarm.collect :as swarm-collect]
             [hive-mcp.tools.swarm.status :as swarm-status]
             [taoensso.timbre :as log]
@@ -228,10 +229,19 @@
                               (and (some? ms) (>= ms spawn-ms)))))
                   tasks))))
 
+(defn known-tasks
+  "The task rows `registry-tasks` (fn [agent-id] -> rows) answers for one
+   agent, else the tasks dispatched to it (`swarm-channel/dispatched-rows`):
+   the registry drops an ended ling with its tasks, and its result is still
+   to be collected."
+  [registry-tasks agent-id]
+  (or (seq (registry-tasks agent-id))
+      (swarm-channel/dispatched-rows agent-id)))
+
 (defn- registry-tasks-for
-  "Boundary: the swarm registry's task rows for one agent."
+  "Boundary: `known-tasks` over the swarm registry."
   [agent-id]
-  (queries/get-tasks-for-slave agent-id))
+  (known-tasks queries/get-tasks-for-slave agent-id))
 
 (defn- row-spawn-time
   "Pure: the spawn time a registry ROW bounds `current-run-tasks` by, or nil
@@ -416,6 +426,7 @@
 
 (m/=> handle-claims LifecycleHandler)
 
+(m/=> known-tasks [:=> [:cat ifn? [:maybe :string]] [:maybe [:sequential TaskRow]]])
 (m/=> latest-task-id [:=> [:cat [:maybe [:sequential TaskRow]]] [:maybe :string]])
 
 (def SpawnedAt
