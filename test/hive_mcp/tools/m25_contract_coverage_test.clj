@@ -68,7 +68,7 @@
     ;; tools.agent.spawn (provider-backend, backend-provider-refusal,
     ;; credential-message, vessel-need, accepted-modes, accepted-mode?,
     ;; admission-verdict, dry-run?): 70 == covered.
-    (is (= 70 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    (is (= 71 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)
