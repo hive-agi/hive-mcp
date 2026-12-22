@@ -20,6 +20,7 @@
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
             [hive-mcp.tools.kanban.schema :as ks]
             [malli.core :as m]
+            [hive-mcp.tools.kanban.phase-agents :as pa]
             [hive-mcp.tools.kanban.triple-decl :as decl]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -52,12 +53,22 @@
        coeffect; off unless switched on): a move into doing with unmet
        requires, or into done without evidence for every check the card
        establishes, answers ONLY `:kanban/triple-refused` and nothing is
-       written. A guarded move into done pins the evidence sha as :closed-sha."
+       written. A guarded move into done pins the evidence sha as :closed-sha.
+     * `:reset-context` (kanban update reset_context) is recorded on the card
+       content by `kt/transition` — card DATA, consumed by a spawner another
+       card owns. `:clear-reset-context?` is the USER-move signal: only an
+       explicit status move with no flag clears an earlier stamp; every
+       internal move (a requires withdrawal, the port's transition!) leaves
+       it standing."
   [{:keys [:kanban/entry :kanban/project-id :kanban/claim-ctx :kanban/triple-ctx]}
-   [_ {:keys [task-id new-status owner steal-claim?]}]]
+   [_ {:keys [task-id new-status owner steal-claim? reset-context clear-reset-context?]}]]
   (when (and entry (pred/kanban-entry? entry))
-    (let [{:keys [old-status new-status new-content new-tags title]}
-          (kt/transition entry new-status project-id)
+    (let [reset-ctx (cond
+                      (some? reset-context) reset-context
+                      (true? clear-reset-context?) :clear
+                      :else nil)
+          {:keys [old-status new-status new-content new-tags title]}
+          (kt/transition entry new-status project-id reset-ctx)
           verdict   (when (claim/claims-on? new-status)
                       (claim/decide (merge claim-ctx
                                            {:claim  (claim/claim-of (:content entry))
@@ -189,8 +200,9 @@
 
 (defn edit-fx
   "Pure handler. Given coeffects (entry) and an event, return the effect map
-   describing a content edit — title, description, priority. Status, scope
-   and KG edges are untouched. Returns nil for missing/non-kanban entries.
+   describing a content edit — title, description, priority, phase-agents.
+   Status, scope and KG edges are untouched. Returns nil for missing/non-kanban
+   entries.
 
    Effect map invariants:
      * `:kanban/facade-update` is ALWAYS present (the soft commit), and
@@ -203,6 +215,8 @@
      * `:add-tags` / `:remove-tags` apply to the (priority-moved) tags in the
        SAME commit, so a verdict tag rides the update that sets it
        (RUN-LEDGER-3). Scope is untouched: a scope move stays `retag`.
+     * `:phase-agents` is carried only when it is a valid value; the boundary
+       (`dispatch-edit!` / `dispatch-update!`) refuses an invalid one.
      * with the card-triple guards on, :requires / :establishes edits and the
        writer of added evidence tags land in the same commit
        (`decl/with-triple-edit`); a triple that can never be met, or a
@@ -210,7 +224,7 @@
        only `:kanban/triple-refused` (`:kanban/declaration` coeffect)
      * No completion hooks, no movement tracking, no delete effect"
   [{:keys [:kanban/entry :kanban/declaration]} [_ {:keys [task-id title description append-description priority agent-id
-                                                         add-tags remove-tags] :as payload}]]
+                                                         add-tags remove-tags phase-agents] :as payload}]]
   (when (and entry (pred/kanban-entry? entry))
     (if declaration
       {:kanban/triple-refused declaration}
@@ -220,7 +234,8 @@
                            :description        description
                            :append-description append-description
                            :priority           priority
-                           :agent-id           agent-id}
+                           :agent-id           agent-id
+                           :phase-agents       phase-agents}
                           {:add-tags add-tags :remove-tags remove-tags})
             old-content (kt/entry-content entry)
             new-content (decl/with-triple-edit new-content payload)
@@ -258,7 +273,7 @@
       (r/err :kanban/triple-refused
              (merge {:message (:message v) :task-id task-id}
                     (select-keys v [:rule :path :unmet :missing :basis
-                                    :self-attested :problems]))))
+                                    :self-attested :unverified-writers :problems]))))
 
     (seq fx-map)
     (r/ok fx-map)
@@ -401,21 +416,37 @@
   (reset! initialized? true)
   true)
 
+(declare invalid-phase-agents-error invalid-reset-context-error reset-context-clear?)
+
 (defn dispatch-move!
   "Public boundary entry point. Synchronously dispatch a move event and
    return a Result wrapping the effect map (post-commit it can be used
    for status reporting). Side effects are executed before this returns.
 
-   `event-payload` shape: {:task-id .. :new-status .. :directory ..}"
+   `event-payload` shape: {:task-id .. :new-status .. :directory ..
+   :reset-context ..} — :reset-context is the optional boolean flag the move
+   records on the card. A PUBLIC move is a user move: with no flag it CLEARS
+   an earlier stamp (`:clear-reset-context?`, see `kt/compute-new-content`);
+   an internal transition goes through `move-fx` and leaves the stamp alone.
+   `:internal?` true marks a caller that is not a user move."
   [event-payload]
   (init!)
-  (let [normalized (update event-payload :new-status pred/normalize-status)]
+  (let [normalized (-> event-payload
+                       (update :new-status pred/normalize-status)
+                       (update :reset-context pred/coerce-flag)
+                       (update :clear-reset-context?
+                               (fn [_] (reset-context-clear? event-payload
+                                                             (:reset-context event-payload)))))
+        rc (:reset-context normalized)]
     (cond
       (not (pred/valid-status? (:new-status normalized)))
       (r/err :kanban/invalid-status
              {:message (str "Invalid status: " (:new-status normalized)
                             ". Valid: todo, doing, review, done")
               :given   (:new-status normalized)})
+
+      (some #{:invalid} [rc])
+      (invalid-reset-context-error (:reset-context event-payload))
 
       :else
       ;; Router runs the interceptor chain and `fx/do-fx` on the resulting
@@ -485,6 +516,11 @@
                       :add-tags       add-tags
                       :remove-tags    remove-tags}})
 
+    (and (triple/enabled?) (some triple/evidence-tag? (concat add-tags remove-tags)))
+    (r/err :kanban/evidence-retag-refused
+           {:message "Use kanban update to add or remove evidence tags with their writer records."
+            :task-id task-id})
+
     :else
     (dispatch-committed! [:kanban/retag event-payload] task-id)))
 
@@ -506,6 +542,35 @@
          {:message "add_tags/remove_tags take a tag string or an array of tag strings"
           :given   given}))
 
+(defn invalid-phase-agents-error
+  "The Result error refusing a `:phase-agents` value that is not a valid
+   phase-agents map (hive-mcp.tools.kanban.phase-agents/PhaseAgents), with
+   malli's explain under :explain."
+  [given]
+  (r/err :kanban/invalid-phase-agents
+        {:message (str ":phase-agents must be a map of phase keyword -> inline profile "
+                       "{:provider :model :effort :presets :role} or {:profile/ref x}; given "
+                       (pr-str given))
+         :given   given
+         :explain (pa/explain given)}))
+
+(defn reset-context-clear?
+  "True when a move must CLEAR an earlier :reset-context stamp: a USER move
+   (not `:internal?`) whose request carried no `:reset-context` flag. An
+   internal transition (a requires withdrawal, the port's transition!, a
+   workflow step) leaves the stamp standing, so the flag a user move wrote
+   is never lost to bookkeeping the user did not ask for."
+  [payload flag]
+  (boolean (and (not (:internal? payload)) (nil? flag))))
+
+(defn invalid-reset-context-error
+  "The Result error refusing a `:reset-context` value that is not a boolean
+   (or its \"true\"/\"false\" string spelling)."
+  [given]
+  (r/err :kanban/invalid-reset-context
+        {:message (str "reset_context must be true or false; given " (pr-str given))
+         :given   given}))
+
 (defn triple-off-error
   "The Result error of an edit naming :requires or :establishes while the
    card-triple guards are off (nothing is written, as before the guards), or nil."
@@ -526,6 +591,7 @@
       :description .. — optional, non-blank string to replace the description
       :append-description .. — optional, non-blank text to append to description
       :priority ..    — optional, one of high|medium|low
+      :phase-agents .. — optional, per-phase agent profiles (validated)
       :directory ..}  — optional, threaded for cofx context
 
    A field that is absent, nil, or blank leaves the current value standing;
@@ -536,6 +602,7 @@
      (r/err :kanban/invalid-task-id ...)    when task-id missing/blank
      (r/err :kanban/nothing-to-edit ...)    when no editable field was given
      (r/err :kanban/invalid-priority ...)   when priority is outside the enum
+     (r/err :kanban/invalid-phase-agents ..) when phase-agents is not a valid map
      (r/err :kanban/invalid-task ...)       when entry missing or non-kanban"
   [{:keys [task-id title description append-description priority] :as raw-payload}]
   (init!)
@@ -544,6 +611,8 @@
         event-payload (assoc raw-payload :add-tags add-tags :remove-tags remove-tags)
         reserved      (when-not (some #{:invalid} [add-tags remove-tags])
                         (pred/reserved-tags (concat add-tags remove-tags)))
+        pa-given?     (contains? raw-payload :phase-agents)
+        pa-value      (:phase-agents raw-payload)
         triple-off    (triple-off-error raw-payload)
         given?     (fn [v] (or (and (string? v) (not (clojure.string/blank? v)))
                                (and (sequential? v) (boolean (seq v)))))
@@ -564,10 +633,14 @@
       triple-off
       triple-off
 
+      (and pa-given? (some? pa-value) (not (pa/valid? pa-value)))
+      (invalid-phase-agents-error pa-value)
+
       (not (or (some given? [title description append-description priority add-tags remove-tags])
+               (some? pa-value)
                (decl/triple-edit raw-payload)))
       (r/err :kanban/nothing-to-edit
-             {:message "Edit requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags"
+             {:message "Edit requires at least one of :title, :description, :append-description, :priority, :add-tags, :remove-tags, :phase-agents"
               :task-id task-id})
 
       (and (given? priority) (not (priorities priority)))
@@ -598,6 +671,9 @@
 (m/=> dispatch-retag! [:=> [:cat ks/DispatchPayload] ks/Result])
 (m/=> reserved-tag-error [:=> [:cat [:sequential :string]] :map])
 (m/=> invalid-tags-error [:=> [:cat :any] :map])
+(m/=> invalid-phase-agents-error [:=> [:cat :any] :map])
+(m/=> invalid-reset-context-error [:=> [:cat :any] :map])
+(m/=> reset-context-clear? [:=> [:cat :any :any] :boolean])
 (m/=> triple-off-error [:=> [:cat [:maybe :map]] [:maybe :map]])
 (m/=> after-commit [:=> [:cat ks/Result :any :boolean] ks/Result])
 (m/=> dispatch-edit! [:=> [:cat ks/DispatchPayload] ks/Result])

@@ -257,6 +257,70 @@
 
 (m/=> resolve-default-backend [:=> [:cat [:maybe :keyword]] [:maybe :keyword]])
 
+(defn serves-provider?
+  "True when headless backend ID declares PROVIDER-KW in its :provides, or
+   declares no :provides at all (an unannotated backend is not judged), or
+   PROVIDER-KW is nil."
+  [id provider-kw]
+  (let [provides (:provides (headless-metadata id))]
+    (or (nil? provider-kw) (empty? provides) (contains? provides provider-kw))))
+
+(m/=> serves-provider? [:=> [:cat :any [:maybe :keyword]] :boolean])
+
+(defn provider-refusal
+  "Pure over the registry: a refusal map when headless backend ID declares
+   providers and PROVIDER-KW is not one of them, else nil. The cause names the
+   backend, the provider and what the backend does serve."
+  [id provider-kw]
+  (when-not (serves-provider? id provider-kw)
+    (let [provides (vec (sort (:provides (headless-metadata id))))
+          alt      (best-headless-for-provider provider-kw)]
+      {:error    :spawn/provider-not-served
+       :backend  id
+       :provider provider-kw
+       :serves   provides
+       :message  (str "backend " (name id) " does not serve provider " (name provider-kw)
+                      " (it declares " (pr-str provides) ")"
+                      (if (and alt (not= alt id))
+                        (str "; backend " (name alt) " declares it: retry with spawn_mode=\""
+                             (name alt) "\" or spawn_mode=\"headless\"")
+                        "; no registered backend declares it: pick another model"))})))
+
+(m/=> provider-refusal [:=> [:cat :any [:maybe :keyword]] [:maybe :map]])
+
+(defn backend-for-provider
+  "The concrete backend an ABSTRACT :headless spawn runs on when its route
+   names PROVIDER-KW, and the rule that chose it:
+   {:backend kw-or-nil :rule string}. The configured/priority default wins
+   when it serves the provider; otherwise the highest-priority backend that
+   declares it; with none, :backend nil and the rule says why. Never answers a
+   backend that declares other providers only."
+  [provider-kw]
+  (let [configured (swallow/attempt (headless-defaults/default-backend))
+        default    (resolve-default-backend nil)
+        why-default (if (and (keyword? configured) (not (headless-defaults/auto? configured))
+                             (= configured default))
+                      "config.edn [:headless :default-backend]"
+                      "highest :priority registered headless backend ([:headless :default-backend] :auto)")]
+    (cond
+      (nil? default)
+      {:backend :headless
+       :rule "no headless backend is registered; the abstract mode is left to the strategy layer"}
+
+      (serves-provider? default provider-kw)
+      {:backend default :rule why-default}
+
+      :else
+      (if-let [alt (best-headless-for-provider provider-kw)]
+        {:backend alt
+         :rule (str "default " (name default) " (" why-default ") does not declare provider "
+                    (name provider-kw) "; " (name alt) " is the highest :priority backend that does")}
+        {:backend nil
+         :rule (str "no registered headless backend declares provider " (name provider-kw))}))))
+
+(m/=> backend-for-provider
+      [:=> [:cat [:maybe :keyword]] [:map [:backend [:maybe :keyword]] [:rule :string]]])
+
 (defn backend-gap
   "Pure. {:configured k :registered #{...}} when CONFIGURED is a concrete
    backend keyword absent from REGISTERED; nil for nil, the :auto sentinel,

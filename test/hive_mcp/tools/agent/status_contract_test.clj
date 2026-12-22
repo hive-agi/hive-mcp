@@ -4,8 +4,11 @@
    kept, a throwing or unknown backend leaves the row untouched), a golden
    over backend-status-fn with a stub backend registry, and the handlers'
    error envelopes in a unit JVM without hive-datascript."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
+            [clojure.data.json :as json]
             [hive-mcp.tools.agent.status :as st]
+            [hive-mcp.hivemind.state]
+            [hive-mcp.swarm.digest]
             [hive-schemas.test :refer [deftrifecta-from-schema]]
             [hive-spi.addon.headless :as headless]
             [hive-test.golden :as golden]))
@@ -63,3 +66,52 @@
 (deftest default-backend-status-fn-is-a-port
   (is (ifn? (st/backend-status-fn)))
   (is (nil? ((st/backend-status-fn) {:slave/id "x"}))))
+
+;; =============================================================================
+;; agent digest: the LIVE shout ring, not a load-time snapshot
+;; =============================================================================
+
+(defn- ring
+  "A bounded-atom-shaped registry holding one working ling's shout ring."
+  []
+  {:atom (atom {"ling-1" {:data {:messages
+                                 [{:timestamp 1000 :event-type :progress
+                                   :message "bb-ling turn 3" :data {:turn 3}}]}}})})
+
+(deftest digest-reads-the-registry-on-every-call
+  (testing "shout-ring resolves per call: a registry written after load is seen"
+    (let [r (ring)]
+      (with-redefs [hive-mcp.hivemind.state/current-agent-registry (fn [] r)]
+        (is (= {"ling-1" {:data {:messages [{:timestamp 1000 :event-type :progress
+                                             :message "bb-ling turn 3" :data {:turn 3}}]}}}
+               (st/shout-ring)))))
+    (with-redefs [hive-mcp.hivemind.state/current-agent-registry (constantly nil)]
+      (is (nil? (st/shout-ring)) "no swarm addon: nil, never a throw"))))
+
+(deftest a-working-lings-progress-appears-in-the-digest
+  (let [r (ring)
+        seen (atom nil)
+        row  {:a "ling-1" :e "progress" :m "bb-ling turn 3" :turn 3 :idle-s 1 :shouts 1}]
+    (with-redefs [hive-mcp.hivemind.state/current-agent-registry (constantly r)
+                  ;; the projection itself lives in the addon (hive-agent.swarm.digest);
+                  ;; what this tree owns is handing it the LIVE ring
+                  hive-mcp.swarm.digest/roster
+                  (fn [_now registry _opts] (reset! seen registry) [row])]
+      (let [out (json/read-str (:text (st/handle-digest {})))]
+        (is (= [{"a" "ling-1" "e" "progress" "m" "bb-ling turn 3" "turn" 3
+                 "idle-s" 1 "shouts" 1}]
+               (get out "agents"))
+            "a working ling's row is in the digest")
+        (is (= 1 (get out "count")))
+        (is (= 1 (get out "active")) "idle 1 s counts as active")
+        (is (= {"ling-1" {:data {:messages [{:timestamp 1000 :event-type :progress
+                                             :message "bb-ling turn 3" :data {:turn 3}}]}}}
+               @seen)
+            "the LIVE ring is what the roster projected, not a load-time snapshot")))))
+
+(deftest digest-passes-only-children-of-through
+  (let [seen (atom nil)]
+    (with-redefs [hive-mcp.hivemind.state/current-agent-registry (constantly (ring))
+                  hive-mcp.swarm.digest/roster (fn [_now _registry opts] (reset! seen opts) [])]
+      (st/handle-digest {:agent_id "coordinator:7"})
+      (is (= {:only-children-of "coordinator:7"} @seen)))))

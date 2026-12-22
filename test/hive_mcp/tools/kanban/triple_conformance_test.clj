@@ -24,11 +24,17 @@
             [hive-mcp.tools.kanban.events :as events]
             [hive-mcp.tools.kanban.triple :as triple]
             [hive-mcp.tools.kanban.update :as update]
-            [hive-mcp.tools.memory-kanban :as mk]))
+            [hive-mcp.tools.memory-kanban :as mk]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (def ^:private tid "20261208000000-cccccccc")
+
+(clojure.test/use-fixtures :each
+  (fn [f]
+    (with-redefs [provenance/verified-writer (constantly {:writer "reviewer:9" :verified? true})]
+      (f))))
 
 ;; -----------------------------------------------------------------------------
 ;; Model states realized as real cards
@@ -56,7 +62,7 @@
    :tags    (into ["kanban" status "priority-medium" "scope:project:hive-mcp"] (evidence-tags evidence))
    :content (cond-> {:task-type "kanban" :title "t" :status status :priority "medium"
                      :requires ["dep"] :establishes ["a" "b"] :sha "s1"
-                     :evidence-by (zipmap (evidence-tags evidence) (repeat "reviewer:9"))}
+                     :evidence-by (zipmap (evidence-tags evidence) (repeat {:writer "reviewer:9" :verified? true}))}
               claim (assoc :claim claim))})
 
 ;; -----------------------------------------------------------------------------

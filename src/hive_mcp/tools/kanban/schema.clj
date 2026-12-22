@@ -167,14 +167,19 @@
    [:title :any]])
 
 (def Edits
-  "The editable fields of a kanban edit; non-blank strings take effect."
+  "The editable fields of a kanban edit; non-blank strings take effect.
+   :phase-agents is the per-phase agent profile map, carried only when it is
+   a valid value (see hive-mcp.tools.kanban.phase-agents), and :reset-context
+   the optional move flag recorded on the card."
   [:maybe [:map
            [:title {:optional true} :any]
            [:description {:optional true} :any]
            [:append-description {:optional true} :any]
            [:priority {:optional true} :any]
            [:at {:optional true} :any]
-           [:agent-id {:optional true} :any]]])
+           [:agent-id {:optional true} :any]
+           [:phase-agents {:optional true} :any]
+           [:reset-context {:optional true} :any]]])
 
 (def EditResult
   "`edit-transition`: the derived content edit."
@@ -287,7 +292,8 @@
     [:map [:refused [:= true]]
      [:rule [:enum :requires-met :establishes-evidence :declaration]]
      [:task-id :any] [:path :keyword] [:message :string]
-     [:problems {:optional true} [:vector :map]]]]])
+     [:problems {:optional true} [:vector :map]]
+     [:unverified-writers {:optional true} [:vector :string]]]]])
 
 (def RequiresHeld
   "Effect map of a requires check that had nothing to change."
@@ -320,6 +326,10 @@
    [:steal-claim? {:optional true} :any]
    ;; the commit a move into done is judged on (card-triple evidence basis)
    [:sha {:optional true} :any]
+   ;; per-phase agent profiles (phase-agents/PhaseAgents) and the optional
+   ;; reset-context flag a move records; both validated at their boundary.
+   [:phase-agents {:optional true} :any]
+   [:reset-context {:optional true} :any]
    [:directory {:optional true} [:maybe :string]]])
 
 (def Result

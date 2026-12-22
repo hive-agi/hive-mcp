@@ -26,7 +26,7 @@
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
     hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief
-    hive-mcp.tools.kanban.owner-liveness])
+    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -57,14 +57,22 @@
     ;; apply-triple-edit, with-triple-edit, dependents, register!;
     ;; requires-check open-dependents, reopened?, after-commit!; events
     ;; after-commit, triple-off-error
-    ;; 198 = 191 + CBC-CARD-TRIPLE-ON fix round: triple-attest slave-row,
-    ;; lineage?; triple-decl triple-audit, merge-triple-audit,
-    ;; weakens-establishes?, weaken-refusal; requires-check board-scan,
-    ;; board-limit
-    ;; 201 = 198 + CBC-CARD-TRIPLE-ATTEST-2: triple-attest caller-of,
-    ;; writer-record, live-lineage?
-    (is (= 201 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 201 (count (:covered report))))))
+    ;; 207 = 198 + KANBAN-IMAGES: attachments (attachments-of, listing,
+    ;; with-attachment, without-attachment, attachments-fx, register!,
+    ;; attach!, detach!, live-store-fn)
+    ;; 221 = 207 + L1216-PHASE-AGENTS: 9 in phase-agents (normalize, valid?,
+    ;; explain, shape, profile-ref?, ref-of, declared, agent-for, phases),
+    ;; card-brief phase-agents-lines, predicates coerce-flag, events
+    ;; invalid-phase-agents-error, invalid-reset-context-error and
+    ;; reset-context-clear?. The snake/kebab param readers
+    ;; (phase-agents-param, reset-context-param) live on
+    ;; hive-mcp.tools.memory-kanban, which this gate does not walk (it covers
+    ;; src/hive_mcp/tools/kanban only); they carry m/=> contracts too.
+    ;; 224 = 221 + ATTEST-2: triple-attest caller-of, writer-record,
+    ;; live-lineage?.
+    ;; 225 = 224 + ATTEST-3: triple-attest verified-writer?.
+    (is (= 225 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 225 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)
