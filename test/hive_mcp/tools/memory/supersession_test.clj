@@ -115,7 +115,9 @@
               {"a" #{"c" "d"}}]
              ["two ends" {"a" #{"b"} "b" #{"c" "d"}} entries {"a" #{"c" "d"}}]
              ["a cycle above" {"a" #{"b"} "b" #{"c"} "c" #{"b"}} entries {"a" #{"b" "c"}}]
-             ["out of a cycle" {"a" #{"b" "d"} "b" #{"a"}} entries {"a" #{"d"}}]]]
+             ["out of a cycle" {"a" #{"b" "d"} "b" #{"a"}} entries {"a" #{"d"}}]
+             ["above another member of its cycle" {"a" #{"b" "d"} "b" #{"a" "c"}} (dissoc entries "b")
+              {"a" #{"c" "d"}}]]]
       (testing why
         (is (= expected (newest graph entries ["a"])))))))
 

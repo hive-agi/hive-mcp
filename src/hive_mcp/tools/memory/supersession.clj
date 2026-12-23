@@ -114,8 +114,7 @@
   [{:keys [ids newer-of known fetch project-ids now]}]
   (let [graph     (newer-closure newer-of ids)
         {:keys [newer cycles]} (superseding graph ids)
-        direct    (into #{} cat (vals newer))
-        wanted    (into direct (mapcat #(above graph %)) direct)
+        wanted    (into #{} (mapcat #(above graph %)) (keys newer))
         known     (filterv #(contains? wanted (:id %)) known)
         missing   (vec (reduce disj wanted (map :id known)))
         {:keys [entries incomplete?]} (when (seq missing) (fetch missing))
