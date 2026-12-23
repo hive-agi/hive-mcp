@@ -919,21 +919,22 @@
 (defn wrap-handler-grant
   "Refuse a call the caller's effective grant does not permit.
 
-   The caller is the transport's `:_caller_id` (else the resolved agent id);
-   its effective grant is the nearest one recorded on its lineage, walked
-   through the swarm registry the same way enclaves walk it. No grant on the
-   lineage, which is every session today, means unrestricted and the call
-   proceeds untouched. The refusal names the missing capability and the
-   `hivemind ask` path. The caller id is self-asserted until spawn
-   credentials are verified, so this stops mistakes, not a hostile child.
-   The check is recorded as [:mcp/mw :grant]."
+   The caller is the verified caller id, else the transport's `:_caller_id`;
+   its effective grant is the nearest one recorded along its spawners
+   (`hive-mcp.agent.grant/authority`), never along a `parent` a spawn named. A
+   coordinator, or a chain that ends at one with no grant, is unrestricted and
+   the call proceeds untouched. A ling whose chain cannot be read is refused.
+   The refusal names the missing capability and the `hivemind ask` path. The
+   caller id is self-asserted until spawn credentials are verified, so this
+   stops mistakes, not a hostile child. The check is recorded as
+   [:mcp/mw :grant]."
   [handler tool-name]
   (fn [args]
     (let [t0 (System/nanoTime)
           caller (some-> (or (ctx/current-verified-caller-id) (:_caller_id args)) str not-empty)
-          get-slave *grant-get-slave*
-          no (when (and caller (grant/recorded-grant get-slave caller))
-               (grant/call-refusal (*grant-domain*) get-slave caller tool-name (:command args)))
+          no (when caller
+               (grant/call-refusal (*grant-domain*) *grant-get-slave* caller tool-name (:command args)
+                                   (some? (:claims (ctx/current-identity)))))
           _ (metrics/record! [:mcp/mw :grant] (- (System/nanoTime) t0) :ok)]
       (if no
         (do (log/warn "grant: refused a tool call" {:tool tool-name :command (:command args) :caller caller})

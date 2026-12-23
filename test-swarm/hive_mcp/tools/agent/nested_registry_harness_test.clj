@@ -101,6 +101,7 @@
     ;; only against an existing row. It is written directly through the store
     ;; port, as a registered ling would already be.
     (ss/add-slave! (ss/get-store) "lead-a" {:status :idle :depth 1})
+    (ss/update-slave! (ss/get-store) "lead-a" {:slave/spawned-by "coordinator:777"})
     (let [res (spawn-as! "lead-a" {:name "child-a"})
           r (row "child-a")]
       (is (= "lead-a" (:parent res)) "response reports the lead")
@@ -112,6 +113,7 @@
 (deftest batch-spawn-registers-its-trusted-parent-test
   (testing "the batch handler parents every child to the lead, not to null"
     (ss/add-slave! (ss/get-store) "lead-b" {:status :idle :depth 1})
+    (ss/update-slave! (ss/get-store) "lead-b" {:slave/spawned-by "coordinator:777"})
     (let [ctx-map (#'executor/bound-caller-context "lead-b")
           res (binding [spawn/*editor-reachable?* (constantly true)
                         preflight/*folder-trust*
