@@ -210,16 +210,19 @@
 
 (defn spawn-refusal
   "Why a caller with this `authority` answer may not spawn at all, or nil. A
-   child's grant is derived from its spawner's, so a ling whose own authority
-   is unreadable, legacy or unregistered has none to hand on. With
-   CALLER-KNOWN? false (no request caller; the authority is that of the named
-   parent) only an unreadable one refuses."
-  [{:keys [unreadable legacy? unregistered?]} caller-known?]
-  (when-let [why (cond
-                   unreadable unreadable
-                   (not caller-known?) nil
-                   legacy? "its registry row, or that of an agent above it, records no spawner"
-                   unregistered? "it is not a coordinator session and has no registry row")]
+   child's grant is derived from its spawner's, so a caller whose own authority
+   is unreadable, or that is no coordinator and has no row, has none to hand on.
+   With CALLER-KNOWN? false (no request caller; the authority is that of the
+   named parent) only an unreadable one refuses.
+
+   A caller whose row records no spawner (:legacy?, e.g. restored from a
+   snapshot that did not keep it) may spawn: its child gets what the caller's
+   own row reads as, the same answer its tool calls get, whatever `parent` the
+   spawn names."
+  [{:keys [unreadable unregistered?]} caller-known?]
+  (when-let [why (or unreadable
+                     (when (and caller-known? unregistered?)
+                       "it is not a coordinator session and has no registry row"))]
     (str "SPAWN DENIED: the grant of the calling agent cannot be read: " why
          ". Nothing was spawned. Naming another `parent` does not change this; ask a "
          "coordinator with `hivemind ask` to spawn it for you.")))
@@ -322,6 +325,42 @@
             {:refused (str "SPAWN DENIED: " (:message res))
              :data    (dissoc res :message)}
             {:grant (->wire (:ok res))}))))))
+
+(defn name-refusal
+  "Why a ling may not be called NAME, or nil. A ling calls as
+   `<name>:<instance>` and `slave-ids` finds its row by what precedes the first
+   colon, never for a coordinator lane; under any other name its row, and the
+   grant on it, would not be found. Blank is no name (one is generated)."
+  [name]
+  (let [n (str name)]
+    (when (or (str/includes? n ":") (coordinator-id? n))
+      (str "SPAWN DENIED: the name " (pr-str n) " cannot be used: a ling's name may not "
+           "contain `:` or start with `coordinator`, because its grant is found by its "
+           "name. Nothing was spawned."))))
+
+(defn spawn-decision
+  "The grant decision for a spawn ASKED-BY its spawner that names PARENT and
+   asks for REQUESTED (the raw `grant` param, nil = share): {:grant wire-or-nil
+   :depth n} or {:refused msg}. Shared by the `agent spawn` handler and every
+   other spawn path (hive-mcp.agent.ling.spawn).
+
+   The grant and the depth come from the lineage of ASKED-BY, never from
+   PARENT, an argument the agent wrote. Only when no caller is known (ASKED-BY
+   blank) does the lineage of PARENT decide. DOMAIN-FN is `domain`, called only
+   when a grant is involved."
+  [get-slave domain-fn asked-by parent requested]
+  (let [{requested :ok shape-refusal :refused} (requested-grant requested)
+        known?  (not (str/blank? (str asked-by)))
+        from    (if known? asked-by parent)
+        held    (if (str/blank? (str from)) {:grant nil} (authority get-slave from))
+        refusal (or shape-refusal (spawn-refusal held known?))]
+    (if refusal
+      {:refused refusal}
+      (let [held-wire   (:grant held)
+            child-depth (inc (long (depth-of get-slave from)))]
+        (assoc (child-grant (when (or held-wire requested) (domain-fn))
+                            held-wire requested child-depth)
+               :depth child-depth)))))
 
 ;; =============================================================================
 ;; Tool dispatch
@@ -429,6 +468,10 @@
 (m/=> authority [:=> [:cat GetSlave :any] Authority])
 
 (m/=> spawn-refusal [:=> [:cat Authority :boolean] [:maybe :string]])
+
+(m/=> name-refusal [:=> [:cat :any] [:maybe :string]])
+
+(m/=> spawn-decision [:=> [:cat GetSlave ifn? [:maybe :string] [:maybe :string] :any] ChildGrantDecision])
 
 (m/=> domain [:=> [:cat] Domain])
 

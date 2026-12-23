@@ -158,12 +158,33 @@
        [:=> [:cat :any] :int]
        [:=> [:cat ifn? :any] :int]])
 
+(defn- grant-plan
+  "{:grant :unrestricted? :depth} for a spawn of LING-ID with OPTS asked by
+   SPAWNED-BY. The tool handler decides before it gets here and passes :grant or
+   :unrestricted?; every other path (dag-waves, the deprecated swarm spawn, any
+   direct create-ling!) is decided here by the same `grant/spawn-decision`.
+   Throws when the spawn is refused. An unknown spawner (nil, already logged)
+   decides nothing: the row says so by recording neither."
+  [ling-id opts spawned-by]
+  (let [{:keys [parent depth]} opts]
+    (if (or (:grant opts) (:unrestricted? opts) (nil? spawned-by))
+      {:grant (:grant opts)
+       :unrestricted? (:unrestricted? opts)
+       ;; counted from who asked, not from the parent the spawn names
+       :depth (or depth (lineage-depth (if (str/blank? spawned-by) parent spawned-by)))}
+      (let [decision (grant/spawn-decision grant/registry-get-slave grant/domain spawned-by parent nil)]
+        (when-let [refusal (or (:refused decision) (grant/name-refusal ling-id))]
+          (throw (ex-info refusal {:grant/refused true :ling-id ling-id})))
+        {:grant (:grant decision)
+         :unrestricted? (nil? (:grant decision))
+         :depth (or depth (:depth decision))}))))
+
 (defn- compute-spawn-plan
   "Derive all spawn decisions from ling state and opts.
    Returns a plan map with resolved mode, model, strategy, and context.
-   :grant is the effective grant (wire form) decided at the tool boundary,
-   or nil for an unrestricted child. :spawned-by is the request caller that
-   asked for the spawn (\"\" for root-level), resolved by
+   :grant is the effective grant (wire form) and :unrestricted? the decision
+   that there is none (`grant-plan`, which throws when the spawn is refused).
+   :spawned-by is the request caller that asked for the spawn (\"\" for root-level), resolved by
    `resolve-spawned-by` for every spawn path, or nil (logged) when unknown.
    Throws :spawn/backend-unavailable when an abstract :headless spawn would
    resolve past a configured backend that is not registered."
@@ -178,9 +199,7 @@
                :spawn-mode requested})
         {:keys [parent kanban-task-id]} opts
         spawned-by (resolve-spawned-by (:id ling) opts)
-        ;; counted from who asked, not from the parent the spawn names
-        depth (or (:depth opts)
-                  (lineage-depth (if (str/blank? spawned-by) parent spawned-by)))]
+        {:keys [grant unrestricted? depth]} (grant-plan (:id ling) opts spawned-by)]
     {:effective-model effective-model
      :mode mode
      :strat (lifecycle/resolve-strategy mode)
@@ -199,8 +218,8 @@
      :time-budget-ms (:time-budget-ms ling)
      :effort (:effort ling)
      :max-budget-usd (or (:max-budget-usd opts) (:max-budget-usd ling))
-     :grant (:grant opts)
-     :unrestricted? (:unrestricted? opts)
+     :grant grant
+     :unrestricted? unrestricted?
      :task (:task opts)}))
 
 (def ^:dynamic *preset-report*

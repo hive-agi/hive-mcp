@@ -388,11 +388,18 @@
     (testing "a reader that only takes a grant gets the narrowest one"
       (is (= grant/no-authority (grant/recorded-grant (registry unreadable-rows) "orphan:bb")))))
   (testing "spawn: refused with a reason, and naming a coordinator does not help"
-    (doseq [ling ["orphan:bb" "loop-a:bb" "legacy:bb" "legacy-limited:bb" "nobody:bb"]
+    (doseq [ling ["orphan:bb" "loop-a:bb" "nobody:bb"]
             parent [nil "coordinator:s2"]]
       (let [{:keys [res opts]} (spawn-with unreadable-rows {:_caller_id ling :parent parent})]
         (is (nil? opts) (str ling " naming " parent " spawns nothing"))
         (is (str/includes? (str (:text res)) "cannot be read") ling))))
+  (testing "spawn: a caller whose row records no spawner hands on what its own row reads as"
+    (doseq [parent [nil "coordinator:s2"]]
+      (is (nil? (:grant (:opts (spawn-with unreadable-rows {:_caller_id "legacy:bb" :parent parent})))))
+      (is (= ["agent" "memory:search"]
+             (get-in (:opts (spawn-with unreadable-rows {:_caller_id "legacy-limited:bb" :parent parent}))
+                     [:grant :tools]))
+          (str "naming " parent " does not free it"))))
   (testing "spawn: a readable chain with no grant spawns an unrestricted child"
     (doseq [ling ["lead:bb" "rooted:bb" "decided:bb"]]
       (let [{:keys [res opts]} (spawn-with unreadable-rows {:_caller_id ling})]
@@ -423,6 +430,19 @@
   (testing "with no known caller the named parent still decides"
     (is (= ["agent" "memory:search"]
            (get-in (:opts (spawn-with spawner-rows {:parent "limited"})) [:grant :tools])))))
+
+(deftest a-child-name-must-lead-back-to-its-row
+  (testing "a name the gate cannot map from the child's session id to its row is refused"
+    (doseq [child ["a:b" "lead:x" "coordinator-x" "coordinator"]
+            caller ["limited:bb" "coordinator:s1"]]
+      (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id caller :name child})]
+        (is (nil? opts) (str caller " naming a child " child " spawns nothing"))
+        (is (str/includes? (str (:text res)) "name") child))))
+  (testing "ordinary names spawn"
+    (doseq [child ["worker" "ag1222-grant-rv-2" "my-coordinator"]]
+      (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "limited:bb" :name child})]
+        (body res)
+        (is (some? opts) child)))))
 
 (deftest both-gates-follow-the-spawner
   (let [rows (assoc unreadable-rows

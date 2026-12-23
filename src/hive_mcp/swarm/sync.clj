@@ -157,6 +157,21 @@
 ;; Bootstrap Write-Through (defined here so handlers below can call them)
 ;; =============================================================================
 
+(defn snapshot-fields
+  "Pure: SLAVE-DATA as handed to the bootstrap source, with what only the
+   registry row REG-SLAVE knows: how the ling runs, and its authority (who
+   spawned it, its grant, or the decision that it has none). Without the
+   authority a ling that outlives a restart could not be judged by it."
+  [slave-data reg-slave]
+  (cond-> slave-data
+    (:ling/spawn-mode reg-slave)               (assoc :spawn-mode (:ling/spawn-mode reg-slave))
+    (:slave/process-pid reg-slave)             (assoc :process-pid (:slave/process-pid reg-slave))
+    (string? (:slave/spawned-by reg-slave))    (assoc :spawned-by (:slave/spawned-by reg-slave))
+    (grant/slave-attr reg-slave)               (assoc :grant (grant/slave-attr reg-slave))
+    (true? (grant/unrestricted-attr reg-slave)) (assoc :unrestricted? true)))
+
+(m/=> snapshot-fields [:=> [:cat :map [:maybe :map]] :map])
+
 (defn- snapshot-slave-write-through!
   "Mirror an in-memory slave write to the durable bootstrap projection.
    Failures never propagate — bootstrap is observability-grade, not
@@ -164,9 +179,7 @@
   [slave-id slave-data]
   (try
     (let [reg-slave (some-> (get-swarm-registry) (proto/get-slave slave-id))
-          enriched  (cond-> slave-data
-                      (:ling/spawn-mode reg-slave)   (assoc :spawn-mode (:ling/spawn-mode reg-slave))
-                      (:slave/process-pid reg-slave) (assoc :process-pid (:slave/process-pid reg-slave)))]
+          enriched  (snapshot-fields slave-data reg-slave)]
       (bootstrap/snapshot-slave! (get-swarm-bootstrap) slave-id enriched))
     (catch Exception e
       (log/warn "Sync: bootstrap snapshot threw for" slave-id ":" (.getMessage e)))))
@@ -562,7 +575,9 @@
    `parent-row?` says the parent already has a registry row; :slave/parent-id
    carries the parent either way. :slave/last-event-at is the row's last
    recorded event (its last snapshot when the source keeps no event time),
-   never the restore time."
+   never the restore time. The spawner, the grant and the decision that there
+   is none come back when the snapshot kept them; a row without them is read as
+   one that records no spawner (hive-mcp.agent.grant/authority)."
   [slave parent-row?]
   (let [parent (:parent-id slave)
         last-event (or (:last-event-at slave) (:snapshot-at slave) (:created-at slave))]
@@ -576,7 +591,10 @@
       (:restored-status slave) (assoc :slave/restored-status (keyword (:restored-status slave)))
       last-event (assoc :slave/last-event-at last-event)
       parent (assoc :slave/parent-id parent)
-      (and parent parent-row?) (assoc :slave/parent parent))))
+      (and parent parent-row?) (assoc :slave/parent parent)
+      (string? (:spawned-by slave)) (assoc :slave/spawned-by (:spawned-by slave))
+      (:grant slave) (assoc grant/slave-attr (:grant slave))
+      (true? (:unrestricted? slave)) (assoc grant/unrestricted-attr true))))
 
 (m/=> restore-updates [:=> [:cat bp/SlaveRow :boolean] :map])
 

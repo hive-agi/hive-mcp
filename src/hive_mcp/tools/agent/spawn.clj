@@ -639,41 +639,18 @@
 
 (defn spawn-grant
   "The grant decision for a spawn ASKED-BY its `spawner` that names `parent`
-   and asks for `requested` (the raw `grant` param, nil = share).
-   {:grant wire-or-nil} or {:refused msg}. See hive-mcp.agent.grant/child-grant.
+   and asks for `requested` (the raw `grant` param, nil = share), over this
+   namespace's ports: see `hive-mcp.agent.grant/spawn-decision`.
+   {:grant wire-or-nil :depth n} or {:refused msg}.
 
-   The grant and the depth come from the lineage of ASKED-BY, never from
-   `parent`, which is an argument the agent wrote: a restricted ling naming a
-   coordinator used to get an unrestricted child. A ling whose own authority
-   cannot be read is refused (`grant/spawn-refusal`). Only when no caller is
-   known (ASKED-BY blank: an internal spawn, or a coordinator lane with no
-   session) does the lineage of `parent` decide, as before; the 2-arity is that
-   case.
-
-   With no grant on that lineage and none requested, nothing changes:
-   {:grant nil}. A decision also carries :depth, the lineage depth the child
-   sits at (one below the agent decided from; a coordinator is 0), which the
-   registry row records.
-
-   `requested` is first read by `grant/requested-grant`: a JSON-object
-   string is parsed (a client whose cached schema predates the parameter
-   sends it as text), any other non-map is refused by message. It used to
-   reach `attenuate` as is and die on a ClassCastException."
+   A restricted ling naming a coordinator as `parent` used to get an
+   unrestricted child; `parent` now decides only when no caller is known (an
+   internal spawn, or a coordinator lane with no session). The 2-arity is that
+   case. With no grant on the lineage and none requested, nothing changes:
+   {:grant nil}."
   ([parent requested] (spawn-grant nil parent requested))
   ([asked-by parent requested]
-   (let [{requested :ok shape-refusal :refused} (grant/requested-grant requested)
-         get-slave *get-slave*
-         known? (not (str/blank? (str asked-by)))
-         from   (if known? asked-by parent)
-         held   (if (str/blank? (str from)) {:grant nil} (grant/authority get-slave from))
-         refusal (or shape-refusal (grant/spawn-refusal held known?))]
-     (if refusal
-       {:refused refusal}
-       (let [held-wire   (:grant held)
-             child-depth (inc (long (grant/depth-of get-slave from)))]
-         (assoc (grant/child-grant (when (or held-wire requested) (*grant-domain*))
-                                   held-wire requested child-depth)
-                :depth child-depth))))))
+   (grant/spawn-decision *get-slave* *grant-domain* asked-by parent requested)))
 
 (defn kanban-claim-refusal
   "Claim card `kanban-task-id` for the spawner before the ling starts, and
@@ -762,8 +739,8 @@
         parent (effective-parent params)
         {child-grant :grant grant-refusal :refused child-depth :depth}
         (spawn-grant (spawner params) parent (:grant params))]
-    (when grant-refusal
-      (throw (ex-info grant-refusal {:grant/refused true})))
+    (when-let [refusal (or grant-refusal (grant/name-refusal name))]
+      (throw (ex-info refusal {:grant/refused true})))
     (let [worker-tier (normalize-tier tier)
           token-budget (normalize-token-budget token_budget)
           loop-params (loop-opts params)
