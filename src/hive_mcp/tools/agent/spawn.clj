@@ -144,8 +144,8 @@
    with no parent at all.
 
    This is routing (whose window the spawn's shouts reach), not trust: an
-   explicit `parent` may name any agent, so nothing that grants membership
-   reads it. See `spawner`."
+   explicit `parent` may name any agent, so nothing that grants membership or
+   capabilities reads it while the caller is known. See `spawner`."
   [{:keys [parent] :as params}]
   (let [explicit (when-not (str/blank? (str parent)) parent)]
     (or explicit (caller-parent (request-caller params)))))
@@ -156,8 +156,8 @@
    The empty string when the caller is unknown or root-level.
 
    It is recorded as :slave/spawned-by, and enclave membership (hive-cloak's
-   lineage) follows it instead of :slave/parent, so naming a member session as
-   `parent` inherits nothing."
+   lineage) and the child's grant (`spawn-grant`) follow it instead of
+   :slave/parent, so naming another session as `parent` inherits nothing."
   [params]
   (or (caller-parent (request-caller params)) ""))
 
@@ -638,27 +638,42 @@
   (fn [id] (queries/get-slave id)))
 
 (defn spawn-grant
-  "The grant decision for a spawn by `parent` asking for `requested` (the
-   raw `grant` param, nil = share). {:grant wire-or-nil} or {:refused msg}.
-   See hive-mcp.agent.grant/child-grant. With no grant recorded on the
-   parent's lineage and none requested, nothing changes: {:grant nil}.
-   Either answer also carries :depth, the lineage depth the child sits at
-   (parent depth + 1; a coordinator is 0), which the registry row records.
+  "The grant decision for a spawn ASKED-BY its `spawner` that names `parent`
+   and asks for `requested` (the raw `grant` param, nil = share).
+   {:grant wire-or-nil} or {:refused msg}. See hive-mcp.agent.grant/child-grant.
+
+   The grant and the depth come from the lineage of ASKED-BY, never from
+   `parent`, which is an argument the agent wrote: a restricted ling naming a
+   coordinator used to get an unrestricted child. A ling whose own authority
+   cannot be read is refused (`grant/spawn-refusal`). Only when no caller is
+   known (ASKED-BY blank: an internal spawn, or a coordinator lane with no
+   session) does the lineage of `parent` decide, as before; the 2-arity is that
+   case.
+
+   With no grant on that lineage and none requested, nothing changes:
+   {:grant nil}. A decision also carries :depth, the lineage depth the child
+   sits at (one below the agent decided from; a coordinator is 0), which the
+   registry row records.
 
    `requested` is first read by `grant/requested-grant`: a JSON-object
    string is parsed (a client whose cached schema predates the parameter
    sends it as text), any other non-map is refused by message. It used to
    reach `attenuate` as is and die on a ClassCastException."
-  [parent requested]
-  (let [{requested :ok shape-refusal :refused} (grant/requested-grant requested)]
-    (if shape-refusal
-      {:refused shape-refusal}
-      (let [get-slave *get-slave*
-            parent-wire (grant/recorded-grant get-slave parent)
-            child-depth (inc (long (grant/depth-of get-slave parent)))]
-        (assoc (grant/child-grant (when (or parent-wire requested) (*grant-domain*))
-                                  parent-wire requested child-depth)
-               :depth child-depth)))))
+  ([parent requested] (spawn-grant nil parent requested))
+  ([asked-by parent requested]
+   (let [{requested :ok shape-refusal :refused} (grant/requested-grant requested)
+         get-slave *get-slave*
+         known? (not (str/blank? (str asked-by)))
+         from   (if known? asked-by parent)
+         held   (if (str/blank? (str from)) {:grant nil} (grant/authority get-slave from))
+         refusal (or shape-refusal (grant/spawn-refusal held known?))]
+     (if refusal
+       {:refused refusal}
+       (let [held-wire   (:grant held)
+             child-depth (inc (long (grant/depth-of get-slave from)))]
+         (assoc (grant/child-grant (when (or held-wire requested) (*grant-domain*))
+                                   held-wire requested child-depth)
+                :depth child-depth))))))
 
 (defn kanban-claim-refusal
   "Claim card `kanban-task-id` for the spawner before the ling starts, and
@@ -746,7 +761,7 @@
   (let [agent-type (keyword type)
         parent (effective-parent params)
         {child-grant :grant grant-refusal :refused child-depth :depth}
-        (spawn-grant parent (:grant params))]
+        (spawn-grant (spawner params) parent (:grant params))]
     (when grant-refusal
       (throw (ex-info grant-refusal {:grant/refused true})))
     (let [worker-tier (normalize-tier tier)
@@ -958,7 +973,9 @@
       (seq available-models) (assoc :available-models available-models)
       max_budget_usd (assoc :max-budget-usd max_budget_usd)
       task-id (assoc :task-id task-id)
-      child-grant (assoc :grant child-grant))))
+      child-grant (assoc :grant child-grant)
+      ;; decided here, so the row can say so when its spawner's row is gone
+      (nil? child-grant) (assoc :unrestricted? true))))
 
 (defn- route-spawn!
   "Route exactly once, then preflight the provider that will actually run."
@@ -1303,6 +1320,9 @@
 
 (m/=> spawn-brief [:=> [:cat SpawnParams] [:maybe :string]])
 
-(m/=> spawn-grant [:=> [:cat [:maybe :string] :any] GrantDecision])
+(m/=> spawn-grant
+      [:function
+       [:=> [:cat [:maybe :string] :any] GrantDecision]
+       [:=> [:cat [:maybe :string] [:maybe :string] :any] GrantDecision]])
 
 (m/=> handle-spawn [:=> [:cat SpawnParams] rb/McpResponse])

@@ -10,6 +10,10 @@
      - a session whose lineage carries no grant is unrestricted, as before,
      - a session whose lineage DOES carry a grant fails closed.
 
+   Lineage here is who ASKED for each spawn (:slave/spawned-by), never the
+   `parent` argument (:slave/parent), which only routes shouts. A ling whose
+   chain of spawners cannot be read fails closed too (`authority`).
+
    The registry is a parameter (`get-slave`), so the lineage walk is pure.
 
    IDENTITY CAVEAT: the caller id is self-asserted by the transport until
@@ -19,8 +23,7 @@
             [clojure.data.json :as json]
             [malli.core :as m]
             [taoensso.timbre :as log]
-            [hive-mcp.extensions.soft :as ext-soft]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.extensions.soft :as ext-soft]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -29,6 +32,19 @@
 (def slave-attr
   "Registry attribute holding a session's recorded grant (wire form)."
   :slave/grant)
+
+(def unrestricted-attr
+  "Registry attribute, true on a row whose spawn DECIDED that the session holds
+   no grant. It lets the row answer for itself once its spawner's row is gone;
+   without it an absent grant only means `ask the spawner`."
+  :slave/unrestricted?)
+
+(def no-authority
+  "The narrowest grant (wire form): what a session is held to when its
+   authority cannot be read. Readers that only take a grant (the memory seal)
+   fail closed on it."
+  {:tools [] :memory-read [] :memory-write [] :seal-kids [] :enclaves []
+   :may-spawn? false :max-depth 0 :budget-usd 0})
 
 (def max-lineage-depth
   "Bound on the ancestor walk, the same bound enclaves use."
@@ -52,12 +68,17 @@
 
 (defn registry-get-slave
   "The live registry port: the swarm row for `id`, or nil. Resolved late (the
-   swarm registry is wired after this namespace loads); a missing registry
-   reads as no row, so nothing is gated. The only effectful fn here; every
-   check below takes the port as a parameter."
+   swarm registry is wired after this namespace loads); a host with no swarm
+   registry reads as no row, so nothing is gated. A registry that is there and
+   fails to answer throws: `authority` reads that as unreadable, never as `no
+   grant`. The only effectful fn here; every check below takes the port as a
+   parameter."
   [id]
   (when-let [f (soft 'hive-mcp.swarm.datascript.queries/get-slave)]
-    (swallow/attempt (f id))))
+    (try (f id)
+         (catch clojure.lang.ExceptionInfo e
+           (when-not (:swarm/addon-missing (ex-data e))
+             (throw e))))))
 
 ;; =============================================================================
 ;; Lineage (pure over get-slave)
@@ -77,24 +98,30 @@
         p (if (map? p) (:slave/id p) p)]
     (when-not (str/blank? (some-> p str)) (str p))))
 
+(defn- up-of
+  "The id one step above registry row SLAVE, or nil at the top. Authority
+   follows whoever asked for the spawn (:slave/spawned-by, recorded by the
+   host from the request; the empty string is a root-level caller), never the
+   `parent` a spawn named. Only a row that records no spawner at all is walked
+   through :slave/parent."
+  [slave]
+  (let [spawner (:slave/spawned-by slave)]
+    (if (string? spawner)
+      (when-not (str/blank? spawner) spawner)
+      (parent-of slave))))
+
 (defn lineage
-  "Registry rows from the caller up to its root, nearest first, the caller's
-   own row (when it has one) first. Cycle-safe, bounded."
+  "Registry rows from the caller up to its root through the recorded spawners
+   (`up-of`), nearest first, the caller's own row (when it has one) first.
+   Cycle-safe, bounded."
   [get-slave caller-id]
   (loop [id caller-id seen #{caller-id} acc []]
     (let [slave (some get-slave (slave-ids id))
           acc   (cond-> acc slave (conj slave))
-          up    (some-> slave parent-of)]
+          up    (some-> slave up-of)]
       (if (or (nil? up) (contains? seen up) (>= (count acc) max-lineage-depth))
         acc
         (recur up (conj seen up) acc)))))
-
-(defn recorded-grant
-  "The nearest grant recorded on the caller's lineage (wire form), or nil:
-   no grant anywhere means unrestricted."
-  [get-slave caller-id]
-  (when-not (str/blank? (some-> caller-id str))
-    (some slave-attr (lineage get-slave (str caller-id)))))
 
 (defn ling-depth?
   "True when DEPTH is the lineage depth of a ling at any level: 1 or deeper.
@@ -112,20 +139,105 @@
 (defn- coordinator-id? [id]
   (str/starts-with? (first (str/split (str id) #":" 2)) "coordinator"))
 
+(defn- decided?
+  "Does the row itself say what its session holds: a grant, or none?"
+  [row]
+  (or (some? (slave-attr row)) (true? (unrestricted-attr row))))
+
+(defn- legacy-row?
+  "A ling's row with no recorded spawner: written before :slave/spawned-by
+   existed, restored from the boot snapshot (which keeps neither the spawner
+   nor the grant), or made from an Emacs event. A coordinator session's row and
+   a parentless row at depth 0 are roots, not lings."
+  [row]
+  (not (or (string? (:slave/spawned-by row))
+           (and (coordinator-id? (:slave/id row)) (not (ling-row? row)))
+           (and (= 0 (:slave/depth row)) (nil? (parent-of row))))))
+
+(defn authority
+  "What the registry says CALLER-ID may do, read along its recorded spawners:
+
+     {:grant <wire>}        the nearest grant on the chain
+     {:grant nil}           no grant: a coordinator, a root-level spawn, or a
+                            chain that ends at one
+     {:unreadable <why>}    a ling whose chain breaks (its spawner has no row,
+                            the spawners loop, the registry failed) before
+                            any row says what it holds
+
+   Two flags may accompany :grant. :legacy? - a row on the way records no
+   spawner and was walked through :slave/parent. :unregistered? - a caller
+   that is no coordinator lane and has no row. Pure over `get-slave`."
+  [get-slave caller-id]
+  (let [caller (str caller-id)]
+    (try
+      (let [rows             (lineage get-slave caller)
+            [before [found]] (split-with (complement decided?) rows)
+            legacy?          (boolean (some legacy-row? before))
+            up               (some-> (peek rows) up-of)]
+        (cond
+          found                (cond-> {:grant (slave-attr found)} legacy? (assoc :legacy? true))
+          (empty? rows)        (cond-> {:grant nil}
+                                 (not (coordinator-id? caller)) (assoc :unregistered? true))
+          legacy?              {:grant nil :legacy? true}
+          (or (nil? up)
+              (coordinator-id? up)) {:grant nil}
+          :else                {:unreadable (str "no grant is recorded for it, and its chain of spawners breaks at "
+                                                 (pr-str up) ", which has no readable registry row")}))
+      (catch Exception e
+        (if (coordinator-id? caller)
+          {:grant nil}
+          {:unreadable (str "the swarm registry could not be read (" (ex-message e) ")")})))))
+
+(defonce ^:private legacy-warned (atom #{}))
+
+(defn- warn-legacy!
+  "Say once per caller that its grant was looked up through :slave/parent."
+  [caller-id]
+  (let [[old new] (swap-vals! legacy-warned conj caller-id)]
+    (when-not (= old new)
+      (log/warn "[grant] a row on this caller's lineage records no spawner; its grant was read through :slave/parent"
+                {:caller-id caller-id}))))
+
+(defn recorded-grant
+  "The grant CALLER-ID is held to (wire form), or nil: unrestricted. The
+   nearest one along its recorded spawners (`authority`); `no-authority` when
+   that cannot be read, so a caller of this fn fails closed."
+  [get-slave caller-id]
+  (when-not (str/blank? (some-> caller-id str))
+    (let [{:keys [grant unreadable legacy?]} (authority get-slave caller-id)]
+      (when legacy? (warn-legacy! (str caller-id)))
+      (if unreadable no-authority grant))))
+
+(defn spawn-refusal
+  "Why a caller with this `authority` answer may not spawn at all, or nil. A
+   child's grant is derived from its spawner's, so a ling whose own authority
+   is unreadable, legacy or unregistered has none to hand on. With
+   CALLER-KNOWN? false (no request caller; the authority is that of the named
+   parent) only an unreadable one refuses."
+  [{:keys [unreadable legacy? unregistered?]} caller-known?]
+  (when-let [why (cond
+                   unreadable unreadable
+                   (not caller-known?) nil
+                   legacy? "its registry row, or that of an agent above it, records no spawner"
+                   unregistered? "it is not a coordinator session and has no registry row")]
+    (str "SPAWN DENIED: the grant of the calling agent cannot be read: " why
+         ". Nothing was spawned. Naming another `parent` does not change this; ask a "
+         "coordinator with `hivemind ask` to spawn it for you.")))
+
 (defn depth-of-known
   "Lineage depth of a caller read from its registry rows, or nil when it
    cannot be told. A caller with no registry row is root-level: 0. Otherwise
-   the nearest row up the parent chain that records :slave/depth answers,
-   plus the hops from the caller to it, so a rehydrated row without
-   :slave/depth is derived from its parent chain; a coordinator lane counts
-   as depth 0 with or without a row. nil: the chain ends (no parent, a cycle,
-   an unregistered non-coordinator ancestor) before a depth is found."
+   the nearest row up the chain of spawners (`up-of`) that records
+   :slave/depth answers, plus the hops from the caller to it, so a rehydrated
+   row without :slave/depth is derived from its chain; a coordinator lane
+   counts as depth 0 with or without a row. nil: the chain ends (nobody above,
+   a cycle, an unregistered non-coordinator ancestor) before a depth is found."
   [get-slave caller-id]
   (when-not (str/blank? (some-> caller-id str))
     (loop [id (str caller-id) hops 0 seen #{}]
       (let [row (some get-slave (slave-ids id))
             d   (:slave/depth row)
-            up  (some-> row parent-of)]
+            up  (some-> row up-of)]
         (cond
           (integer? d)          (+ (long d) hops)
           (coordinator-id? id)  hops
@@ -237,23 +349,44 @@
               command       remedy-commands]
           (str tool ":" prefix command))))
 
+(defn- unreadable-text
+  "The refusal of ENTRY for a ling whose authority cannot be read, WHY."
+  [entry why]
+  (str "REFUSED by grant - " entry "\n\nWhat this session may do cannot be read: " why
+       ". The call fails closed.\nTell your coordinator with `hivemind ask`; a fresh "
+       "spawn records the grant again. Do not retry another way."))
+
 (defn call-refusal
   "nil when a call by `caller-id` to `tool`/`command` is permitted, else the
-   refusal text. Pure over `get-slave` and `dom`."
-  [dom get-slave caller-id tool command]
-  (when-let [wire (recorded-grant get-slave caller-id)]
-    (let [entry (if (str/blank? (some-> command name)) (str tool) (str tool ":" (name command)))]
-      (when-not (contains? always-permitted entry)
-        (if (nil? dom)
-          (str "REFUSED by grant - " entry ": this session holds a grant but the "
-               "hive-agent addon that evaluates grants is not loaded, so the call "
-               "fails closed.")
-          (let [{:keys [refusal from-wire]} dom]
-            (when-let [no (refusal (from-wire wire) {:capability :tool :tool tool :command command})]
-              (str "REFUSED by grant - " entry "\n\n" (:message no)
-                   "\n\nMissing capability: " (pr-str (:grant/missing no))
-                   "\nRequest it from your parent with `hivemind ask`, naming the "
-                   "capability and why you need it. Do not retry another way."))))))))
+   refusal text. Decided by `authority` over `get-slave`, and `dom`. The
+   6-arity takes LING?, true when the request proved that its caller was
+   spawned (a verified spawn credential): such a caller with no registry row is
+   refused, where an unproven one may be any outside client and passes, as
+   before."
+  ([dom get-slave caller-id tool command]
+   (call-refusal dom get-slave caller-id tool command false))
+  ([dom get-slave caller-id tool command ling?]
+   (when-not (str/blank? (some-> caller-id str))
+     (let [{wire :grant :keys [unreadable unregistered? legacy?]} (authority get-slave caller-id)
+           why (or unreadable
+                   (when (and ling? unregistered?) "it was spawned by the hive but has no registry row"))]
+       (when legacy? (warn-legacy! (str caller-id)))
+       (when (or why wire)
+         (let [entry (if (str/blank? (some-> command name)) (str tool) (str tool ":" (name command)))]
+           (when-not (contains? always-permitted entry)
+             (cond
+               why (unreadable-text entry why)
+               (nil? dom)
+               (str "REFUSED by grant - " entry ": this session holds a grant but the "
+                    "hive-agent addon that evaluates grants is not loaded, so the call "
+                    "fails closed.")
+               :else
+               (let [{:keys [refusal from-wire]} dom]
+                 (when-let [no (refusal (from-wire wire) {:capability :tool :tool tool :command command})]
+                   (str "REFUSED by grant - " entry "\n\n" (:message no)
+                        "\n\nMissing capability: " (pr-str (:grant/missing no))
+                        "\nRequest it from your parent with `hivemind ask`, naming the "
+                        "capability and why you need it. Do not retry another way.")))))))))))
 
 ;; =============================================================================
 ;; Contracts
@@ -285,6 +418,18 @@
    [:map [:grant :any]]
    [:map [:refused :string] [:data {:optional true} :map]]])
 
+(def Authority
+  "What `grant/authority` answers."
+  [:or
+   [:map [:grant [:maybe :map]]
+    [:legacy? {:optional true} :boolean]
+    [:unregistered? {:optional true} :boolean]]
+   [:map [:unreadable :string]]])
+
+(m/=> authority [:=> [:cat GetSlave :any] Authority])
+
+(m/=> spawn-refusal [:=> [:cat Authority :boolean] [:maybe :string]])
+
 (m/=> domain [:=> [:cat] Domain])
 
 (m/=> registry-get-slave [:=> [:cat :any] [:maybe :map]])
@@ -310,4 +455,7 @@
 
 (m/=> child-grant [:=> [:cat [:maybe :map] :any :any :any] ChildGrantDecision])
 
-(m/=> call-refusal [:=> [:cat [:maybe :map] GetSlave :any :any :any] [:maybe :string]])
+(m/=> call-refusal
+      [:function
+       [:=> [:cat [:maybe :map] GetSlave :any :any :any] [:maybe :string]]
+       [:=> [:cat [:maybe :map] GetSlave :any :any :any :any] [:maybe :string]]])

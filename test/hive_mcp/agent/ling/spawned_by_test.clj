@@ -108,6 +108,20 @@
             "no request in flight: nothing recorded, never a silent \"\"")
         (is (some #(re-find #"no spawner known" %) @warned))))))
 
+(deftest the-grant-decision-is-recorded-on-the-row
+  (with-claude-terminal
+    (fn []
+      (testing "a spawn that decided on no grant says so on the row"
+        (spawn! "sb-free" {:spawned-by "x" :unrestricted? true})
+        (is (true? (get-in @*rows* ["sb-free" :slave/unrestricted?]))))
+      (testing "a grant wins over the marker"
+        (spawn! "sb-held" {:spawned-by "x" :unrestricted? true :grant {:tools ["memory"]}})
+        (is (= {:tools ["memory"]} (get-in @*rows* ["sb-held" :slave/grant])))
+        (is (nil? (get-in @*rows* ["sb-held" :slave/unrestricted?]))))
+      (testing "a path that decided nothing records nothing"
+        (spawn! "sb-undecided" {:spawned-by "x"})
+        (is (not (contains? (get @*rows* "sb-undecided") :slave/unrestricted?)))))))
+
 (deftest resolve-spawned-by-decides-in-one-place
   (is (= "x" (spawn/resolve-spawned-by "l" {:spawned-by "x"} (constantly "y"))))
   (is (= "" (spawn/resolve-spawned-by "l" {:spawned-by ""} (constantly "y"))))
