@@ -96,6 +96,8 @@
 ;; =============================================================================
 ;; :hive/events — hive-events system (re-frame inspired event dispatch)
 ;; =============================================================================
+;; Starts before :hive/extensions (system.edn): registering an event replaces
+;; its chain, so a step an addon appended earlier would be lost.
 
 (defmethod ig/init-key :hive/events
   [_ _config]
