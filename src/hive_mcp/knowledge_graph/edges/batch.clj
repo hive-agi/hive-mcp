@@ -64,22 +64,34 @@
        (group-by :kg-edge/to all-edges)))))
 
 (defn batch-get-sources
-  "The nodes with an edge of RELATION to each of `node-ids`, in one query:
-   {to-id #{from-id ..}}. A node without such an edge is absent. Reads the two
-   endpoints only and pulls no edge."
+  "The nodes with an edge of RELATION to each of `node-ids`:
+   {to-id #{from-id ..}}. A node without such an edge is absent.
+
+   Where :kg-edge/relation and :kg-edge/to have a value index, the edges of
+   RELATION and the edges into each node are read from those indexes, all from
+   one snapshot, so the cost follows the size of RELATION and the in-degree of
+   the nodes, not the graph. It suits a relation with few edges. Elsewhere it
+   is one Datalog query."
   [relation node-ids]
   (if (empty? node-ids)
     {}
-    (reduce (fn [acc [to from]] (update acc to (fnil conj #{}) from))
-            {}
-            (conn/query '[:find ?to ?from
-                          :in $ ?relation [?to ...]
-                          :where
-                          [?e :kg-edge/to ?to]
-                          [?e :kg-edge/relation ?relation]
-                          [?e :kg-edge/from ?from]]
-                        relation
-                        (vec (distinct (seq node-ids)))))))
+    (let [ids (distinct (seq node-ids))]
+      (reduce (fn [acc [to from]] (update acc to (fnil conj #{}) from))
+              {}
+              (if-let [{:keys [eids value]} (conn/index-reader [:kg-edge/relation :kg-edge/to])]
+                (let [related (into #{} (eids :kg-edge/relation relation))]
+                  (for [id ids
+                        e  (eids :kg-edge/to id)
+                        :when (contains? related e)]
+                    [id (value e :kg-edge/from)]))
+                (conn/query '[:find ?to ?from
+                              :in $ ?relation [?to ...]
+                              :where
+                              [?e :kg-edge/to ?to]
+                              [?e :kg-edge/relation ?relation]
+                              [?e :kg-edge/from ?from]]
+                            relation
+                            (vec ids)))))))
 
 (defn batch-get-edges-from-with-db
   "Like `batch-get-edges-from`, but queries against an EXPLICIT db value
