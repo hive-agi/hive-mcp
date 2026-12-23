@@ -47,7 +47,9 @@
             [malli.core :as m]
             [hive-mcp.tools.memory.schema :as ms]
             [hive-mcp.tools.memory.read-outcome :as read-outcome]
-            [hive-mcp.protocols.memory-read :as mread]))
+            [hive-mcp.protocols.memory-read :as mread]
+            [hive-mcp.tools.memory.superseded-filter :as superseded-filter]
+            [hive-mcp.tools.memory.supersession :as supersession]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -66,6 +68,8 @@
      :vectordb    one vectordb query (store or ingest side); the two sides
                   run concurrently, so the wall clock is one budget, not two
      :post-filter merge/rerank/format
+     :superseded  one check of the supersedes edges; past it the answer is
+                  given unfiltered
 
    Dynamic so a caller — a test, or an operator with a tighter SLA — can bind
    smaller budgets. The defaults accommodate a COLD embedder: first-call
@@ -74,7 +78,8 @@
   {:total       90000
    :embed       10000
    :vectordb    60000
-   :post-filter 5000})
+   :post-filter 5000
+   :superseded  3000})
 
 (defn- budget
   "Milliseconds allowed for STAGE, per the current `*timeout-budgets*`."
@@ -316,8 +321,10 @@
    reducer (e.g. million-row dedupe) cannot wedge the handler.
 
    REQUIRED-TAGS (may be empty) drops every hit, store or ingest, that does
-   not carry all of them, before the merge cuts to LIMIT-VAL.
-   Hits without IDs are dropped before merging and counted separately."
+   not carry all of them, before the merge.
+   Hits without IDs are dropped before merging and counted separately.
+   Answers the first LIMIT-VAL hits formatted, as :results, and every merged
+   hit in rank order, as :ranked."
   [store-results ingest-results limit-val required-tags]
   (safe/safe-future-call
    {:timeout-ms (budget :post-filter) :name "memory-search/post"}
@@ -332,8 +339,10 @@
            ingest-kept (filter-required-tags
                          {:entries (filterv (comp some? :id) ingest-hits)
                           :tags required-tags})
-           merged (ingest-search/merge-and-rerank normalized-store ingest-kept limit-val)]
-       {:results (mapv format-search-result merged)
+           ranked (ingest-search/merge-and-rerank normalized-store ingest-kept
+                                                  (+ (count normalized-store) (count ingest-kept)))]
+       {:results (into [] (comp (take limit-val) (map format-search-result)) ranked)
+        :ranked  ranked
         :dropped-null-hits dropped-null-hits}))))
 
 (def ^:private default-exclude-tags
@@ -377,8 +386,10 @@
    (kanban 20260728020157-1407f421).
    :dropped-null-hits counts store and ingest hits missing an ID before ranking.
    An empty result with dropped hits carries :warning
-   (`empty-not-absence-warning`)."
-  [{:keys [results query scope exclude-tags default-excludes dropped-null-hits]}]
+   (`empty-not-absence-warning`).
+   :superseded, when given, says what happened to superseded entries
+   (`supersession/Report`)."
+  [{:keys [results query scope exclude-tags default-excludes dropped-null-hits superseded]}]
   (let [excluded (vec exclude-tags)
         dropped  (or dropped-null-hits 0)]
     (cond-> {:results         results
@@ -391,12 +402,46 @@
                                 (empty? excluded)                    :none
                                 (= (set excluded) (set default-excludes)) :default
                                 :else                                :caller)}
+      superseded
+      (assoc :superseded superseded)
+
       (and (empty? results) (pos? dropped))
       (assoc :warning empty-not-absence-warning))))
 
 ;; =============================================================================
 ;; Composite search-store* (fork-join across store + ingest)
 ;; =============================================================================
+
+(defn- without-superseded
+  "RANKED without the entries a newer one supersedes, as {:results [formatted
+   hit ..] :report ..} (`superseded-filter/leave-out`). ASK is fn of a limit ->
+   Result, the store query of this search; it is asked for more hits only while
+   LEFT-MS (fn -> ms left of the search's :total budget) allows."
+  [{:keys [ask left-ms ranked store-results ingest-results fetch-limit limit-val
+           required-tags project-ids]}]
+  (let [check-ms (max 1 (min (or (budget :superseded) 3000) (- (left-ms) 500)))
+        wider    (fn [window]
+                   (let [ms (- (left-ms) check-ms (budget :post-filter))]
+                     (when (pos? ms)
+                       (let [side (binding [*timeout-budgets*
+                                            (update *timeout-budgets* :vectordb min ms)]
+                                    (unwrap-safe-future :vectordb (ask (quot window 2))))
+                             post (when (and (not (contains? side :err))
+                                             (= :complete (:status (read-outcome/classify (:value side)))))
+                                    (run-post-filter (:value side) ingest-results limit-val required-tags))]
+                         (when (and post (result/ok? post))
+                           {:window  window
+                            :entries (:value side)
+                            :ranked  (:ranked (:ok post))})))))
+        {:keys [hits report]} (superseded-filter/leave-out
+                               {:page        {:window  (* 2 fetch-limit)
+                                              :entries store-results
+                                              :ranked  ranked}
+                                :wider       wider
+                                :limit       limit-val
+                                :project-ids project-ids
+                                :timeout-ms  check-ms})]
+    {:results (mapv format-search-result hits) :report report}))
 
 (defn- search-store*
   "Search the configured memory store + ingest collections concurrently
@@ -426,18 +471,20 @@
    REQUIRED-TAGS: when non-empty, both sides over-fetch by `tag-overfetch`
    and the post stage keeps only hits carrying every tag.
 
-   QUERY-TEMPLATE (nil = the query as given) goes to the store side only."
-  [query limit-val type project-id visible-project-ids exclude-tags required-tags query-template]
-  (let [effective-excludes (vec exclude-tags)
+   :query-template (nil = the query as given) goes to the store side only.
+   :superseded is :hide to leave out the entries a newer one supersedes,
+   :include when the caller asked to see them, nil when nobody asked."
+  [query limit-val type project-id visible-project-ids exclude-tags required-tags
+   {:keys [query-template superseded]}]
+  (let [started (System/nanoTime)
+        left-ms #(- (budget :total) (quot (- (System/nanoTime) started) 1000000))
+        effective-excludes (vec exclude-tags)
         fetch-limit (if (seq required-tags) (* limit-val tag-overfetch) limit-val)
+        ask #(run-store-query query % type visible-project-ids effective-excludes query-template)
         fj (parallel/fork-join
             {:budget-ms (budget :total)}
             [:store
-             #(unwrap-safe-future :vectordb
-                                  (run-store-query query fetch-limit type
-                                                   visible-project-ids
-                                                   effective-excludes
-                                                   query-template))
+             #(unwrap-safe-future :vectordb (ask fetch-limit))
              {:stage :vectordb :err "fork-join store timeout"}]
             [:ingest
              #(unwrap-safe-future :vectordb
@@ -473,7 +520,20 @@
             post (run-post-filter store-results ingest-results limit-val required-tags)]
         (cond
           (result/ok? post)
-          (let [{:keys [results dropped-null-hits]} (:ok post)]
+          (let [{:keys [ranked dropped-null-hits]} (:ok post)
+                {:keys [results report]}
+                (case superseded
+                  :hide    (without-superseded {:ask            ask
+                                                :left-ms        left-ms
+                                                :ranked         ranked
+                                                :store-results  store-results
+                                                :ingest-results ingest-results
+                                                :fetch-limit    fetch-limit
+                                                :limit-val      limit-val
+                                                :required-tags  required-tags
+                                                :project-ids    visible-project-ids})
+                  :include (assoc (:ok post) :report {:status :included})
+                  (:ok post))]
             (record-co-access! results project-id "system:semantic-search")
             ;; Shadow seam: raw pre-merge candidates go to an optional
             ;; :memory/retrieval retriever, asynchronously and for comparison
@@ -488,7 +548,8 @@
                                         :query            query
                                         :scope            project-id
                                         :exclude-tags     effective-excludes
-                                        :default-excludes default-exclude-tags})))
+                                        :default-excludes default-exclude-tags
+                                        :superseded       report})))
 
           :else
           (let [msg (or (:message post) (:name post) "post-filter failed")]
@@ -515,10 +576,13 @@
    ancestors or global. nil auto-derives from directory and keeps the
    hierarchy; \"all\" lifts the filter.
    include_descendants defaults to true — pass false to restrict to current project.
-   ::query-template: set by the `memory search` command only, the template the
-   store shapes the query with before it embeds it."
-  [{:keys [query limit type directory include_descendants scope exclude_tags tags]
-    ::keys [query-template]}]
+   ::query-template and ::hide-superseded? are set by the `memory search`
+   command only: the template the store shapes the query with before it embeds
+   it, and whether entries a newer one supersedes are left out. The caller's
+   include_superseded=true keeps them."
+  [{:keys [query limit type directory include_descendants scope exclude_tags tags
+           include_superseded]
+    ::keys [query-template hide-superseded?]}]
   (let [directory (or directory (ctx/current-directory))
         include-descendants? (if (some? include_descendants)
                                (boolean include_descendants)
@@ -548,7 +612,11 @@
                                               :default-excludes default-exclude-tags
                                               :required-tags    required-tags})
                        required-tags
-                       query-template)))))
+                       {:query-template query-template
+                        :superseded     (when hide-superseded?
+                                          (if (contains? #{true "true"} include_superseded)
+                                            :include
+                                            :hide))})))))
 
 (defn handle-search-semantic
   "Search project memory using semantic similarity (vector search).
@@ -608,7 +676,8 @@
                   [:scope {:optional true} [:maybe :string]]
                   [:exclude-tags {:optional true} [:maybe [:sequential ms/Tag]]]
                   [:default-excludes {:optional true} [:maybe [:sequential ms/Tag]]]
-                  [:dropped-null-hits {:optional true} [:maybe nat-int?]]]]
+                  [:dropped-null-hits {:optional true} [:maybe nat-int?]]
+                  [:superseded {:optional true} [:maybe supersession/Report]]]]
        ms/SearchPayload])
 
 (m/=> handle-search-semantic [:=> [:cat ms/McpParams] tcore/McpResponse])

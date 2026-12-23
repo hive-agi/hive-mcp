@@ -66,11 +66,14 @@
 (def MemorySearchConfig
   "Schema for the :memory-search section of config.edn.
    :query-template is the template the query of the `memory search` command is
-   shaped with before it is embedded; absent or nil is :raw. Closed, so a
-   misspelled key is refused instead of ignored."
+   shaped with before it is embedded; absent or nil is :raw.
+   :hide-superseded true makes that command leave out entries a newer entry
+   supersedes; absent, nil or false shows them. Closed, so a misspelled key is
+   refused instead of ignored."
   [:map {:closed true}
    [:query-template {:optional true}
-    [:maybe (into [:enum {:error/message "unknown query template"}] memory-search-templates)]]])
+    [:maybe (into [:enum {:error/message "unknown query template"}] memory-search-templates)]]
+   [:hide-superseded {:optional true} [:maybe :boolean]]])
 
 ;; =============================================================================
 ;; Top-level Config Schema (extensible — validates known sections)
@@ -168,7 +171,7 @@
       (str "config memory-search " (pr-str section) " refused: "
            (pr-str (me/humanize (m/explain MemorySearchConfig section)))
            ". Accepted: {:query-template <one of "
-           (pr-str memory-search-templates) ">}"))))
+           (pr-str memory-search-templates) "> :hide-superseded <true or false>}"))))
 
 (m/=> memory-search-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
 
