@@ -88,6 +88,25 @@
                           [attr value]))
       :else ())))
 
+(defn index-reader
+  "Direct index reads from ONE snapshot of `store`, as
+     {:eids  fn of attr, value -> eids holding it, ascending
+      :value fn of eid, attr   -> the value, nil when absent}
+   or nil when the engine is neither datascript nor datahike, or one of `attrs`
+   has no value index there. A walk of an unindexed attribute answers empty, so
+   a caller that gets nil must query instead."
+  [store attrs]
+  (let [db     (spi/db-snapshot store)
+        engine (engine-of db)]
+    (when (and (contains? #{"datascript.db" "datahike.db"} engine)
+               (every? #(value-indexed? engine db %) attrs))
+      (let [datoms (requiring-resolve (first (get engine-index engine)))]
+        {:eids  (fn [attr value] (map :e (datoms db :avet attr value)))
+         :value (fn [eid attr] (:v (first (datoms db :eavt eid attr))))}))))
+
+(m/=> index-reader [:=> [:cat :any [:sequential :keyword]]
+                    [:maybe [:map [:eids ifn?] [:value ifn?]]]])
+
 (m/=> eids-with-value [:=> [:cat :any :keyword :any] [:sequential :int]])
 
 (extend-protocol IAttrValueIndex

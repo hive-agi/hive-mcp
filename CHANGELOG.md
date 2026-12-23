@@ -43,6 +43,14 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   retrieval instruction in front of it when the collection's model is a Qwen3
   embedding model. Stored documents and every other search are untouched. An
   unknown name is refused by `config set`, and logged and ignored on load.
+- `memory-search.hide-superseded` in config.edn, off by default. When true, the
+  `memory search` command leaves out an entry that a newer entry supersedes
+  (edge `:supersedes`), as long as the newer one is live and in the caller's
+  scope, and fills up to the limit. The answer's `superseded` says how many were
+  left out, or that the graph did not answer and nothing was, and names under
+  `newer-not-shown` each newest entry that is not among the results;
+  `include_superseded=true` shows them. `memory get` and `memory query` do not
+  change.
 
 ### Changed
 

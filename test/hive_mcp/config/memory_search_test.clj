@@ -95,3 +95,26 @@
 
 (deftest a-reload-re-wires-nothing-for-the-switch
   (is (= [] (config-reload/plan {} {:memory-search {:query-template :qwen3-retrieval-v1}}))))
+
+(deftest hide-superseded-is-on-only-when-it-is-true
+  (letfn [(hide? [cfg] (binding [config/*config-source* (source/static-source cfg)]
+                         (config/hide-superseded?)))]
+    (doseq [cfg [{} merge/default-config {:memory-search nil} {:memory-search {}}
+                 {:memory-search {:hide-superseded nil}} {:memory-search {:hide-superseded false}}
+                 {:memory-search {:hide-superseded "true"}}
+                 {:memory-search {:hide-superseded true :query-templat :raw}}]]
+      (is (false? (hide? cfg)) (pr-str (:memory-search cfg))))
+    (is (true? (hide? {:memory-search {:hide-superseded true}})))
+    (is (true? (hide? {:memory-search {:hide-superseded true :query-template :qwen3-retrieval-v1}})))))
+
+(deftest hide-superseded-is-set-by-the-config-command
+  (binding [config/*config-source* (source/atom-source (atom {}) {})]
+    (let [put!  (fn [v] (config-tool/handle-set {:key "memory-search.hide-superseded" :value v}))
+          resp  (put! "yes")]
+      (is (:isError resp))
+      (is (str/includes? (:text resp) "hide-superseded"))
+      (is (false? (config/hide-superseded?)))
+      (is (not (:isError (put! "true"))))
+      (is (true? (config/hide-superseded?)))
+      (is (not (:isError (put! "false"))))
+      (is (false? (config/hide-superseded?))))))
