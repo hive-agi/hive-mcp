@@ -5,7 +5,8 @@
             [hive-mcp.swarm.sync :as sync]
             [hive-spi.swarm.bootstrap :as bootstrap]
             [hive-mcp.swarm.lifecycle.boot-reconcile :as boot-reconcile]
-            [malli.instrument :as mi]))
+            [malli.instrument :as mi]
+            [hive-mcp.agent.grant :as grant]))
 
 ;; COV-FACETS-FINDINGS-W1: classify-row's input contract (sync/Evidence) is
 ;; what probe-evidence always answers: all four keys. These tests used to
@@ -128,3 +129,23 @@
                   :terminal-modes #{:vterm} :live-ids #{} :live-pids #{}}]
     (is (= :zombie (:status (sync/classify-row row evidence))))
     (is (false? (:alive? (sync/classify-row row evidence))))))
+
+(deftest authority-survives-snapshot-and-restore
+  (let [round-trip (fn [row]
+                     (merge {:slave/id "t" :slave/depth 1}
+                            (sync/restore-updates (assoc (sync/snapshot-fields {:parent-id "coordinator:s2"} row)
+                                                         :slave-id "t")
+                                                  false)))
+        held   (round-trip {:slave/spawned-by "limited" :slave/grant {:tools ["memory"]}})
+        free   (round-trip {:slave/spawned-by "lead" :slave/unrestricted? true})
+        root   (round-trip {:slave/spawned-by ""})
+        old    (round-trip {})
+        reads  (fn [row] (grant/authority {"t" row} "t:bb"))]
+    (is (= {:grant {:tools ["memory"]}} (reads held)) "a restricted ling stays restricted")
+    (is (= {:grant nil} (reads free)) "an unrestricted lead stays readable, so it may spawn")
+    (is (nil? (grant/spawn-refusal (reads free) true)))
+    (is (= {:grant nil} (reads root)) "a root-level spawner is not lost to a blank")
+    (is (= {:grant nil :legacy? true} (reads old))
+        "a snapshot without the fields is a row that records no spawner")
+    (is (nil? (grant/spawn-refusal (reads old) true))
+        "and its ling may still spawn, as before the fields existed")))

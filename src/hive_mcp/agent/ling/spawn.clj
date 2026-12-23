@@ -158,12 +158,33 @@
        [:=> [:cat :any] :int]
        [:=> [:cat ifn? :any] :int]])
 
+(defn- grant-plan
+  "{:grant :unrestricted? :depth} for a spawn of LING-ID with OPTS asked by
+   SPAWNED-BY. The tool handler decides before it gets here and passes :grant or
+   :unrestricted?; every other path (dag-waves, the deprecated swarm spawn, any
+   direct create-ling!) is decided here by the same `grant/spawn-decision`.
+   Throws when the spawn is refused. An unknown spawner (nil, already logged)
+   decides nothing: the row says so by recording neither."
+  [ling-id opts spawned-by]
+  (let [{:keys [parent depth]} opts]
+    (if (or (:grant opts) (:unrestricted? opts) (nil? spawned-by))
+      {:grant (:grant opts)
+       :unrestricted? (:unrestricted? opts)
+       ;; counted from who asked, not from the parent the spawn names
+       :depth (or depth (lineage-depth (if (str/blank? spawned-by) parent spawned-by)))}
+      (let [decision (grant/spawn-decision grant/registry-get-slave grant/domain spawned-by parent nil)]
+        (when-let [refusal (or (:refused decision) (grant/name-refusal ling-id))]
+          (throw (ex-info refusal {:grant/refused true :ling-id ling-id})))
+        {:grant (:grant decision)
+         :unrestricted? (nil? (:grant decision))
+         :depth (or depth (:depth decision))}))))
+
 (defn- compute-spawn-plan
   "Derive all spawn decisions from ling state and opts.
    Returns a plan map with resolved mode, model, strategy, and context.
-   :grant is the effective grant (wire form) decided at the tool boundary,
-   or nil for an unrestricted child. :spawned-by is the request caller that
-   asked for the spawn (\"\" for root-level), resolved by
+   :grant is the effective grant (wire form) and :unrestricted? the decision
+   that there is none (`grant-plan`, which throws when the spawn is refused).
+   :spawned-by is the request caller that asked for the spawn (\"\" for root-level), resolved by
    `resolve-spawned-by` for every spawn path, or nil (logged) when unknown.
    Throws :spawn/backend-unavailable when an abstract :headless spawn would
    resolve past a configured backend that is not registered."
@@ -177,7 +198,8 @@
               {:model effective-model
                :spawn-mode requested})
         {:keys [parent kanban-task-id]} opts
-        depth (or (:depth opts) (lineage-depth parent))]
+        spawned-by (resolve-spawned-by (:id ling) opts)
+        {:keys [grant unrestricted? depth]} (grant-plan (:id ling) opts spawned-by)]
     {:effective-model effective-model
      :mode mode
      :strat (lifecycle/resolve-strategy mode)
@@ -185,7 +207,7 @@
             (:provider opts) (assoc :provider (:provider opts)))
      :depth depth
      :parent parent
-     :spawned-by (resolve-spawned-by (:id ling) opts)
+     :spawned-by spawned-by
      :kanban-task-id kanban-task-id
      :presets (or (:presets opts) (:presets ling))
      :cwd (:cwd ling)
@@ -196,7 +218,8 @@
      :time-budget-ms (:time-budget-ms ling)
      :effort (:effort ling)
      :max-budget-usd (or (:max-budget-usd opts) (:max-budget-usd ling))
-     :grant (:grant opts)
+     :grant grant
+     :unrestricted? unrestricted?
      :task (:task opts)}))
 
 (def ^:dynamic *preset-report*
@@ -316,7 +339,7 @@
      (assoc :credential credential))))
 
 (defn- initial-slave-attrs
-  [{:keys [depth parent presets cwd project-id kanban-task-id grant spawned-by]} enriched-task]
+  [{:keys [depth parent presets cwd project-id kanban-task-id grant unrestricted? spawned-by]} enriched-task]
   (cond-> {:status (if enriched-task :working :idle)
            :depth depth
            :parent parent
@@ -325,6 +348,7 @@
            :project-id project-id
            :kanban-task-id kanban-task-id}
     (some? grant) (assoc :grant grant)
+    (and unrestricted? (nil? grant)) (assoc :unrestricted? true)
     (some? spawned-by) (assoc :spawned-by spawned-by)))
 
 (def spawned-by-attr
@@ -369,9 +393,10 @@
    can be referenced: a coordinator session named as parent gets its own row
    on demand. A recorded grant is written beside :slave/parent in the same
    registration, before the backend starts the ling, so its first tool call
-   is already gated. So is :slave/spawned-by, the request caller that asked
-   for the spawn: enclave membership follows it, never :slave/parent, which
-   an explicit `parent` param sets to any agent.
+   is already gated; a spawn that decided on no grant records that too
+   (grant/unrestricted-attr). So is :slave/spawned-by, the request caller that
+   asked for the spawn: enclave membership and grants follow it, never
+   :slave/parent, which an explicit `parent` param sets to any agent.
 
    The row attrs pass hive-agent's row filters first (`row-attrs`), so an
    addon such as hive-darkmatter can replace identifying attrs before they
@@ -383,7 +408,7 @@
    when the cardinality-many preset attribute reads back as a set."
   [store slave-id attrs]
   (spawn-store/ensure-coordinator-session! store (:parent attrs))
-  (let [filtered (row-attrs (row-filter) slave-id (dissoc attrs :grant :spawned-by))
+  (let [filtered (row-attrs (row-filter) slave-id (dissoc attrs :grant :unrestricted? :spawned-by))
         presets (:presets filtered)
         res (spawn-store/add-slave! store slave-id filtered)]
     (when (seq presets)
@@ -391,6 +416,8 @@
                                  {:slave/preset-order (pr-str (vec presets))}))
     (when-let [g (:grant attrs)]
       (spawn-store/update-slave! store slave-id {grant/slave-attr g}))
+    (when (:unrestricted? attrs)
+      (spawn-store/update-slave! store slave-id {grant/unrestricted-attr true}))
     (when (string? (:spawned-by attrs))
       (spawn-store/update-slave! store slave-id {spawned-by-attr (:spawned-by attrs)}))
     res))

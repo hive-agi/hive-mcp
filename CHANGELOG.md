@@ -66,6 +66,20 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- A ling with a limited grant could spawn an unrestricted child by naming
+  another agent as `parent`. The child's grant, `max_depth` and `may_spawn`
+  now follow the agent that asked for the spawn (`:slave/spawned-by`), at spawn
+  and at every tool call; `parent` only routes shouts. A ling whose grant or
+  spawner cannot be read is refused with the reason and can still use
+  `hivemind ask`. Coordinators are unaffected. Spawns that do not go through
+  `agent spawn` (`agent dag start`, `swarm spawn`) take the same decision. A
+  ling's name may no longer contain `:` or start with `coordinator`. A client
+  that sets its own agent id (`BB_MCP_AGENT_ID`, `BB_MCP_CLIENT_ID`) and has no
+  registry row can still call tools but can no longer spawn. Keeping the grant
+  of a ling across a host restart needs hive-agent 1.0.67 or later (its boot
+  snapshot stores the new fields) and a restart, not a hot reload; with an older
+  one a restored ling is read as before.
+  (kanban 20261222210523-7aaf290e)
 - `git stage`/`commit`/`batch-commit` when the Emacs bridge is down or racing.
   A fast "bridge entrypoints failed to load" (a load race) is retried once on
   the editor before the op fails over to the git CLI; a slow one, an open
