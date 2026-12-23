@@ -82,11 +82,14 @@
        "may be among the results."))
 
 (defn- filtered
-  "PAGE without the entries VERDICT hides, cut to LIMIT."
-  [page limit {:keys [hidden cycles unconfirmed?]}]
-  (let [{:keys [kept left-out]} (supersession/fill (:ranked page) hidden limit)]
+  "PAGE without the entries VERDICT hides, cut to LIMIT. The report names the
+   newer entries the caller does not see among the hits."
+  [page limit {:keys [hidden newest cycles unconfirmed?]}]
+  (let [{:keys [kept left-out]} (supersession/fill (:ranked page) hidden limit)
+        not-shown (supersession/not-shown newest left-out (into #{} (map :id) kept) limit)]
     {:hits   kept
-     :report (cond-> {:status :filtered :left-out left-out}
+     :report (cond-> {:status :filtered :left-out (count left-out)}
+               (seq not-shown) (assoc :newer-not-shown not-shown)
                (seq cycles) (assoc :cycles cycles)
                unconfirmed? (assoc :warnings [unconfirmed]))}))
 

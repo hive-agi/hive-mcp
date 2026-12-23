@@ -110,11 +110,18 @@
                                  :params {:include_superseded false}})))))
 
 (deftest only-a-live-and-visible-newer-entry-hides
-  (testing "outside the hits: read once, for all of them"
-    (let [{:keys [ids gets]} (ask {:rows (conj (rows "o1" "o2" "x" "y") (row 8 "n1" :unranked true) (row 9 "n2" :unranked true))
+  (testing "outside the hits: read once, for all of them, and named in the answer"
+    (let [{:keys [ids gets answer]} (ask {:rows (conj (rows "o1" "o2" "x" "y") (row 8 "n1" :unranked true) (row 9 "n2" :unranked true))
                                    :edges [["n1" "o1"] ["n2" "o2"]]})]
       (is (= ["x" "y"] ids))
-      (is (= [#{"n1" "n2"}] (mapv set gets)))))
+      (is (= [#{"n1" "n2"}] (mapv set gets)))
+      (is (= {:status "filtered" :left-out 2
+              :newer-not-shown [{:id "n1" :replaces "o1"} {:id "n2" :replaces "o2"}]}
+             (:superseded answer)))))
+  (testing "ranked, but below the limit"
+    (is (= [{:id "new" :replaces "old"}]
+           (get-in (ask {:rows (rows "old" "x" "y" "new") :edges [["new" "old"]]})
+                   [:answer :superseded :newer-not-shown]))))
   (testing "deleted, expired, out of scope"
     (is (= ["old" "x"] (:ids (ask {:rows (rows "old" "x" "y") :edges [["gone" "old"]]}))))
     (is (= ["old" "x"] (:ids (ask {:rows (conj (rows "old" "x")
@@ -143,6 +150,8 @@
         (is (= [] ids))
         (is (= [4 16 64] (mapv :limit searches)))
         (is (= 64 (get-in answer [:superseded :left-out])))
+        (is (= [{:id "new" :replaces "m0"}] (get-in answer [:superseded :newer-not-shown]))
+            "once, however many it replaces")
         (is (re-find #"fewer than 2 results" (first (get-in answer [:superseded :warnings]))))))))
 
 (deftest a-graph-that-does-not-answer-does-not-fail-the-search

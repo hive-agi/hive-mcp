@@ -16,14 +16,22 @@
   "{old-id #{new-id ..}}: the entries that directly supersede each old one."
   [:map-of :string [:set :string]])
 
+(def NotShown
+  "A live entry the search did not answer, and the best ranked of the left-out
+   entries it replaces."
+  [:map {:closed true} [:id :string] [:replaces :string]])
+
 (def Report
   "What a search answers about superseded entries.
      :filtered     they were left out, :left-out of them while filling the limit
      :included     the caller asked for them
-     :unavailable  the graph or the store did not answer; nothing was left out"
+     :unavailable  the graph or the store did not answer; nothing was left out
+   :newer-not-shown names the newest entries that stand in for left-out ones
+   and are not among the results (`not-shown`)."
   [:map {:closed true}
    [:status [:enum :filtered :included :unavailable]]
    [:left-out {:optional true} nat-int?]
+   [:newer-not-shown {:optional true} [:vector NotShown]]
    [:cycles {:optional true} [:vector [:vector :string]]]
    [:warnings {:optional true} [:vector :string]]])
 
@@ -68,6 +76,17 @@
           {:newer {} :cycles (sorted-set)}
           (filter #(contains? graph %) (distinct ids))))
 
+(defn newest
+  "Where the chain above ID ends: the LIVE entries above it that no live entry
+   supersedes in turn. Members of one cycle are not newer than each other, nor
+   than ID when it is one of them."
+  [graph live id]
+  (let [up     (above graph id)
+        ups    (into {id up} (map (juxt identity #(above graph %))) up)
+        newer? (fn [a b] (and (contains? (ups b) a) (not (contains? (ups a) b))))
+        live   (into #{} (filter #(and (contains? live %) (newer? % id))) up)]
+    (into #{} (remove (fn [n] (some #(newer? % n) live))) live)))
+
 (defn expired?
   "True when ENTRY has an :expires that is not after NOW. A value that cannot
    be read counts as expired: it does not confirm a live entry."
@@ -79,8 +98,9 @@
            (not (and at (.isAfter at ^java.time.Instant now)))))))
 
 (defn judge
-  "Which of :ids are superseded, as {:hidden #{id} :cycles [[id ..]]
-   :unconfirmed? bool}.
+  "Which of :ids are superseded, as {:hidden #{id} :newest NewerIds
+   :cycles [[id ..]] :unconfirmed? bool}. :newest gives for each hidden id the
+   live entries its chain ends in (`newest`).
 
      :newer-of     fn of a set of ids -> NewerIds, one graph read
      :known        entries the store already answered for this caller
@@ -92,8 +112,10 @@
    A newer entry that is absent, expired or outside :project-ids hides nothing.
    :unconfirmed? says the store could not answer for all of them."
   [{:keys [ids newer-of known fetch project-ids now]}]
-  (let [{:keys [newer cycles]} (superseding (newer-closure newer-of ids) ids)
-        wanted    (into #{} cat (vals newer))
+  (let [graph     (newer-closure newer-of ids)
+        {:keys [newer cycles]} (superseding graph ids)
+        direct    (into #{} cat (vals newer))
+        wanted    (into direct (mapcat #(above graph %)) direct)
         known     (filterv #(contains? wanted (:id %)) known)
         missing   (vec (reduce disj wanted (map :id known)))
         {:keys [entries incomplete?]} (when (seq missing) (fetch missing))
@@ -102,22 +124,39 @@
                     (comp (set project-ids) :project-id))
         live      (into #{}
                         (comp (remove #(expired? % now)) (map :id))
-                        (concat known (filter visible? entries)))]
-    {:hidden       (into #{} (keep (fn [[old news]] (when (some live news) old))) newer)
+                        (concat known (filter visible? entries)))
+        hidden    (into #{} (keep (fn [[old news]] (when (some live news) old))) newer)]
+    {:hidden       hidden
+     :newest       (into {} (map (juxt identity #(newest graph live %))) hidden)
      :cycles       (vec cycles)
      :unconfirmed? (boolean incomplete?)}))
 
 (defn fill
   "The first LIMIT hits of RANKED whose id is not in HIDDEN, as {:kept [hit ..]
-   :left-out n}, n counting the hidden ones passed over on the way."
+   :left-out [id ..]}, the hidden ones passed over on the way in rank order."
   [ranked hidden limit]
   (reduce (fn [acc hit]
             (cond
               (>= (count (:kept acc)) limit) (reduced acc)
-              (contains? hidden (:id hit))   (update acc :left-out inc)
+              (contains? hidden (:id hit))   (update acc :left-out conj (:id hit))
               :else                          (update acc :kept conj hit)))
-          {:kept [] :left-out 0}
+          {:kept [] :left-out []}
           ranked))
+
+(defn not-shown
+  "The entries of NEWEST that replace the LEFT-OUT ids and are not in SHOWN, as
+   [NotShown ..]: each entry once, with the first id it replaces, in the order
+   of LEFT-OUT, at most LIMIT."
+  [newest left-out shown limit]
+  (->> (for [old left-out, new (sort (get newest old)) :when (not (contains? shown new))]
+         {:id new :replaces old})
+       (reduce (fn [acc {:keys [id] :as row}]
+                 (cond-> acc
+                   (not (contains? (:seen acc) id))
+                   (-> (update :seen conj id) (update :rows conj row))))
+               {:seen #{} :rows []})
+       :rows
+       (into [] (take limit))))
 
 (def ^:private Now
   [:fn {:gen/elements [(java.time.Instant/parse "2026-12-23T00:00:00Z")]}
@@ -132,6 +171,9 @@
 (m/=> newer-closure [:=> [:cat NewerOf [:or [:sequential :string] [:set :string]]] NewerIds])
 (m/=> superseding [:=> [:cat NewerIds [:sequential :string]]
                    [:map [:newer NewerIds] [:cycles [:set [:vector :string]]]]])
+(m/=> newest [:=> [:cat NewerIds [:set :string] :string] [:set :string]])
+(m/=> not-shown [:=> [:cat NewerIds [:sequential :string] [:set :string] nat-int?]
+                 [:vector NotShown]])
 (m/=> expired? [:=> [:cat [:map [:expires {:optional true} [:maybe :string]]] Now] :boolean])
 (m/=> judge [:=> [:cat [:map
                         [:ids [:sequential :string]]
@@ -142,7 +184,8 @@
                         [:now Now]]]
              [:map
               [:hidden [:set :string]]
+              [:newest NewerIds]
               [:cycles [:vector [:vector :string]]]
               [:unconfirmed? :boolean]]])
 (m/=> fill [:=> [:cat [:sequential Hit] [:set :string] nat-int?]
-            [:map [:kept [:vector Hit]] [:left-out nat-int?]]])
+            [:map [:kept [:vector Hit]] [:left-out [:vector :string]]]])

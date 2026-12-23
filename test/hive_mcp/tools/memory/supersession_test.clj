@@ -38,7 +38,7 @@
 (deftest a-live-newer-entry-hides-the-old-one
   (let [[verdict reads fetches] (judged {"old" #{"new"}} {"new" (entry "new")}
                                         {:ids ["x" "old" "y"]})]
-    (is (= {:hidden #{"old"} :cycles [] :unconfirmed? false} verdict))
+    (is (= {:hidden #{"old"} :newest {"old" #{"new"}} :cycles [] :unconfirmed? false} verdict))
     (is (= [#{"x" "old" "y"} #{"new"}] reads) "all candidates in one read, then one level up")
     (is (= [#{"new"}] fetches))))
 
@@ -73,7 +73,7 @@
                                             {:ids ["old"]})))))))
 
 (deftest a-store-that-cannot-answer-is-reported
-  (is (= {:hidden #{} :cycles [] :unconfirmed? true}
+  (is (= {:hidden #{} :newest {} :cycles [] :unconfirmed? true}
          (s/judge {:ids ["old"] :newer-of #(select-keys {"old" #{"new"}} %) :now now
                    :fetch (constantly {:entries [] :incomplete? true})}))))
 
@@ -103,15 +103,37 @@
              ["two cycles" {"a" #{"b"} "b" #{"a"} "c" #{"d"} "d" #{"c"}} ["a" "d"] #{} [["a" "b"] ["c" "d"]]]]]
       (testing why
         (is (= {:hidden hidden :cycles cycles :unconfirmed? false}
-               (first (judged graph entries {:ids ids}))))))))
+               (dissoc (first (judged graph entries {:ids ids})) :newest)))))))
+
+(deftest the-end-of-the-chain-is-named
+  (let [entries (into {} (map (juxt identity entry)) ["a" "b" "c" "d"])
+        newest  (fn [graph entries ids] (:newest (first (judged graph entries {:ids ids}))))]
+    (doseq [[why graph entries expected]
+            [["not the middle one" {"a" #{"b"} "b" #{"c"}} entries {"a" #{"c"}}]
+             ["the last live one" {"a" #{"b"} "b" #{"c"}} (dissoc entries "c") {"a" #{"b"}}]
+             ["past a deleted one, when another live entry hides" {"a" #{"b" "d"} "b" #{"c"}} (dissoc entries "b")
+              {"a" #{"c" "d"}}]
+             ["two ends" {"a" #{"b"} "b" #{"c" "d"}} entries {"a" #{"c" "d"}}]
+             ["a cycle above" {"a" #{"b"} "b" #{"c"} "c" #{"b"}} entries {"a" #{"b" "c"}}]
+             ["out of a cycle" {"a" #{"b" "d"} "b" #{"a"}} entries {"a" #{"d"}}]]]
+      (testing why
+        (is (= expected (newest graph entries ["a"])))))))
+
+(deftest what-the-caller-does-not-see-is-named-once
+  (let [newest {"o1" #{"n1"} "o2" #{"n1" "n2"} "o3" #{"n3"}}]
+    (is (= [{:id "n1" :replaces "o1"} {:id "n2" :replaces "o2"}]
+           (s/not-shown newest ["o1" "o2" "o3"] #{"n3"} 10)))
+    (is (= [{:id "n1" :replaces "o1"}] (s/not-shown newest ["o1" "o2" "o3"] #{} 1)) "at most the limit")
+    (is (= [{:id "n3" :replaces "o3"}] (s/not-shown newest ["o3"] #{} 10)) "only for what was left out")
+    (is (= [] (s/not-shown newest [] #{} 10)))))
 
 (deftest fill-stops-at-the-limit
   (let [hits (mapv #(hash-map :id %) ["a" "b" "c" "d" "e"])]
-    (is (= {:kept [{:id "b"} {:id "d"}] :left-out 2} (s/fill hits #{"a" "c" "e"} 2))
-        "e is below the limit and is not counted")
-    (is (= {:kept hits :left-out 0} (s/fill hits #{} 10)))
-    (is (= {:kept [] :left-out 0} (s/fill hits #{"a"} 0)))
-    (is (= {:kept [] :left-out 5} (s/fill hits #{"a" "b" "c" "d" "e"} 3)))))
+    (is (= {:kept [{:id "b"} {:id "d"}] :left-out ["a" "c"]} (s/fill hits #{"a" "c" "e"} 2))
+        "e is below the limit and is not among them")
+    (is (= {:kept hits :left-out []} (s/fill hits #{} 10)))
+    (is (= {:kept [] :left-out []} (s/fill hits #{"a"} 0)))
+    (is (= {:kept [] :left-out ["a" "b" "c" "d" "e"]} (s/fill hits #{"a" "b" "c" "d" "e"} 3)))))
 
 (def ^:private gen-graph
   (let [node (gen/elements ["a" "b" "c" "d" "e"])]
@@ -128,10 +150,17 @@
   (prop/for-all [graph gen-graph
                  live  (gen/set (gen/elements ["a" "b" "c" "d" "e"]))
                  ids   (gen/fmap vec (gen/set (gen/elements ["a" "b" "c" "d" "e"])))]
-    (let [[{:keys [hidden cycles]} reads] (judged graph (into {} (map (juxt identity entry)) live) {:ids ids})]
+    (let [[{:keys [hidden newest cycles]} reads] (judged graph (into {} (map (juxt identity entry)) live) {:ids ids})
+          newer? (fn [a b] (and (reaches? graph b a) (not (reaches? graph a b))))]
       (and (= hidden (set (for [old ids
                                 :when (some #(and (live %) (not (reaches? graph % old))) (graph old))]
                             old)))
+           (= hidden (set (keys newest)))
+           (every? (fn [[old ends]]
+                     (let [above (filter #(newer? % old) live)]
+                       (and (seq ends)
+                            (= ends (set (remove (fn [n] (some #(newer? % n) above)) above))))))
+                   newest)
            (= (set (filter #(reaches? graph % %) ids))
               (set/intersection (set ids) (set (mapcat identity cycles))))
            (<= (count reads) 6)
