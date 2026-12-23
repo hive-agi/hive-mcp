@@ -63,6 +63,24 @@
                        (conn/query base-q ids-vec))]
        (group-by :kg-edge/to all-edges)))))
 
+(defn batch-get-sources
+  "The nodes with an edge of RELATION to each of `node-ids`, in one query:
+   {to-id #{from-id ..}}. A node without such an edge is absent. Reads the two
+   endpoints only and pulls no edge."
+  [relation node-ids]
+  (if (empty? node-ids)
+    {}
+    (reduce (fn [acc [to from]] (update acc to (fnil conj #{}) from))
+            {}
+            (conn/query '[:find ?to ?from
+                          :in $ ?relation [?to ...]
+                          :where
+                          [?e :kg-edge/to ?to]
+                          [?e :kg-edge/relation ?relation]
+                          [?e :kg-edge/from ?from]]
+                        relation
+                        (vec (distinct (seq node-ids)))))))
+
 (defn batch-get-edges-from-with-db
   "Like `batch-get-edges-from`, but queries against an EXPLICIT db value
    (snapshot). Used by carto verify-isomorphism's branch-compare path
@@ -155,6 +173,8 @@
                            $ incoming))]
       ;; Sort each entry's neighbors by confidence descending
       (into {} (map (fn [[k v]] [k (vec (sort-by :confidence > v))]) result)))))
+
+(m/=> batch-get-sources [:=> [:cat :keyword es/NodeIds] [:map-of :string [:set :string]]])
 
 (m/=> batch-get-edges-from [:function
                             [:=> [:cat es/NodeIds] es/EdgesByNode]

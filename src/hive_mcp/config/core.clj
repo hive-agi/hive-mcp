@@ -131,7 +131,7 @@
                         ":routes {type-kw :store-kw-or-{:primary :kw :projection :kw}}"
                         ":stores {store-kw {:addon :kw ...}}}"))
          _ (when-let [refusal (schema/memory-search-refusal merged)]
-             (log/error refusal "Memory search keeps the :raw query."))
+             (log/error refusal "The section is ignored: raw query, superseded entries shown."))
          ;; Resolve secrets: config → env → pass(1) → nil
          {:keys [secrets sources]} (secrets/resolve-all-secrets (:secrets merged))
          merged (assoc merged :secrets secrets)]
@@ -240,6 +240,17 @@
     (or (when-not (schema/memory-search-refusal cfg)
           (get-in cfg [:memory-search :query-template]))
         :raw)))
+
+(defn hide-superseded?
+  "True when the `memory search` command leaves out entries a newer entry
+   supersedes: memory-search.hide-superseded is true and the section is not
+   refused (`schema/memory-search-refusal`)."
+  []
+  (let [cfg (get-global-config)]
+    (and (true? (get-in cfg [:memory-search :hide-superseded]))
+         (nil? (schema/memory-search-refusal cfg)))))
+
+(m/=> hide-superseded? [:=> [:cat] :boolean])
 
 (m/=> get-memory-search-template
       [:=> [:cat] (into [:enum] schema/memory-search-templates)])
