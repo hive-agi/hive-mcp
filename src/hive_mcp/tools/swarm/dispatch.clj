@@ -219,7 +219,7 @@
   "Handle queued dispatch due to file conflicts.
    Records the queue task id as dispatched so collect keeps polling for it."
   [preflight slave_id]
-  (channel/record-dispatched-task! (:task-id preflight))
+  (channel/record-dispatched-task! (:task-id preflight) slave_id)
   (core/mcp-success
    {:status "queued"
     :task_id (:task-id preflight)

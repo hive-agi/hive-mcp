@@ -18,7 +18,8 @@ Presets are markdown files that configure slave Claude instances with specialize
 | `fixer` | Bug fixing specialist | Debugging |
 | `minimal` | No special constraints | General tasks |
 | `task-coordinator` | Breaks complex tasks into parallel subtasks | Orchestrating parallel work |
-| `ling` | Focused worker agent for single tasks | Leaf node execution |
+| `ling` | Focused worker agent for single tasks | One card; becomes a lead when the work outgrows it |
+| `hive-lead` | A ling that plans, converts its plan into cards and spawns one helper ling per card | Work of more than one step, or more than one lease covers |
 
 ## Predefined Roles
 
