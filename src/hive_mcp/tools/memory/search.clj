@@ -252,6 +252,12 @@
   (or (when (sequential? answer) (mread/incomplete answer))
       answer))
 
+(defn- with-query-template
+  "Store search OPTS asking for the query template TEMPLATE; OPTS as given when
+   TEMPLATE is nil. Pure."
+  [opts template]
+  (cond-> opts template (assoc :query-template template)))
+
 (defn- run-store-query
   "Vectordb stage A: the primary store search + one fallback retry
    without exclude-tags (for false-negative recovery).
@@ -261,7 +267,7 @@
 
    Wrapped in `safe-future-call` with the :vectordb budget. A dropped
    HTTP transport kicks the Milvus heal loop via with-resilience."
-  [query limit-val type visible-project-ids effective-excludes]
+  [query limit-val type visible-project-ids effective-excludes query-template]
   (safe/safe-future-call
    {:timeout-ms (budget :vectordb) :name "memory-search/store"}
    (fn []
@@ -269,19 +275,23 @@
                        (with-resilience
                          (mem-proto/search-similar
                           (mem-proto/get-store) query
-                          {:limit        (* limit-val 2)
-                           :type         type
-                           :project-ids  visible-project-ids
-                           :exclude-tags effective-excludes})))]
+                          (with-query-template
+                            {:limit        (* limit-val 2)
+                             :type         type
+                             :project-ids  visible-project-ids
+                             :exclude-tags effective-excludes}
+                            query-template))))]
        (if (and (sequential? first-pass) (empty? first-pass) (seq effective-excludes))
          (do (log/warn "search fallback: retrying without exclude-tags for query:" query)
              (store-answer
               (with-resilience
                 (mem-proto/search-similar
                  (mem-proto/get-store) query
-                 {:limit       (* limit-val 2)
-                  :type        type
-                  :project-ids visible-project-ids}))))
+                 (with-query-template
+                   {:limit       (* limit-val 2)
+                    :type        type
+                    :project-ids visible-project-ids}
+                   query-template)))))
          first-pass)))))
 
 (defn- run-ingest-query
@@ -414,8 +424,10 @@
    `domain/scope->search-project-ids` computes it from the caller's scope.
 
    REQUIRED-TAGS: when non-empty, both sides over-fetch by `tag-overfetch`
-   and the post stage keeps only hits carrying every tag."
-  [query limit-val type project-id visible-project-ids exclude-tags required-tags]
+   and the post stage keeps only hits carrying every tag.
+
+   QUERY-TEMPLATE (nil = the query as given) goes to the store side only."
+  [query limit-val type project-id visible-project-ids exclude-tags required-tags query-template]
   (let [effective-excludes (vec exclude-tags)
         fetch-limit (if (seq required-tags) (* limit-val tag-overfetch) limit-val)
         fj (parallel/fork-join
@@ -424,7 +436,8 @@
              #(unwrap-safe-future :vectordb
                                   (run-store-query query fetch-limit type
                                                    visible-project-ids
-                                                   effective-excludes))
+                                                   effective-excludes
+                                                   query-template))
              {:stage :vectordb :err "fork-join store timeout"}]
             [:ingest
              #(unwrap-safe-future :vectordb
@@ -501,8 +514,11 @@
    strict filter — only that project (+ its descendants) is returned, not its
    ancestors or global. nil auto-derives from directory and keeps the
    hierarchy; \"all\" lifts the filter.
-   include_descendants defaults to true — pass false to restrict to current project."
-  [{:keys [query limit type directory include_descendants scope exclude_tags tags]}]
+   include_descendants defaults to true — pass false to restrict to current project.
+   ::query-template: set by the `memory search` command only, the template the
+   store shapes the query with before it embeds it."
+  [{:keys [query limit type directory include_descendants scope exclude_tags tags]
+    ::keys [query-template]}]
   (let [directory (or directory (ctx/current-directory))
         include-descendants? (if (some? include_descendants)
                                (boolean include_descendants)
@@ -531,7 +547,8 @@
                        (resolve-exclude-tags {:exclude-tags     exclude_tags
                                               :default-excludes default-exclude-tags
                                               :required-tags    required-tags})
-                       required-tags)))))
+                       required-tags
+                       query-template)))))
 
 (defn handle-search-semantic
   "Search project memory using semantic similarity (vector search).

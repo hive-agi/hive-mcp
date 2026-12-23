@@ -1,8 +1,11 @@
 (ns hive-mcp.embeddings.role
   "Pure, revisioned text shaping for retrieval queries and stored documents.
    Shaping happens before the provider port; no embedding provider needs to
-   know about query/document roles. A template revision must be included in
-   the embedding-space identity before a non-raw template is enabled."
+   know about query/document roles. A DOCUMENT template revision must be
+   included in the embedding-space identity before a non-raw template is
+   enabled. The query template of memory search (`memory-search.query-template`)
+   changes no stored vector, so it is not part of that identity; it applies
+   only to the models it was made for (`template-for-model`)."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [malli.core :as m]))
@@ -30,6 +33,33 @@
       (str "Instruct: " qwen-retrieval-instruction "\nQuery: " text)
       (throw (ex-info "Unknown query template revision"
                       {:template revision :role :query})))))
+
+(def query-templates
+  "Query template revision -> predicate over the embedding model names it was
+   made for."
+  {:raw                any?
+   :qwen3-retrieval-v1 (fn [model]
+                         (let [m (str/lower-case (str model))]
+                           (and (str/includes? m "qwen3")
+                                (str/includes? m "embed"))))})
+
+(def QueryTemplate
+  "A query template revision `shape-query` knows."
+  (into [:enum] (sort (keys query-templates))))
+
+(defn template-for-model
+  "TEMPLATE (nil is :raw) when it was made for the embedding model named
+   MODEL, else :raw. A nil MODEL, one nobody can name, takes only :raw. An
+   unknown TEMPLATE fails closed."
+  [template model]
+  (let [t    (or template :raw)
+        for? (or (get query-templates t)
+                 (throw (ex-info "Unknown query template revision"
+                                 {:template t :role :query
+                                  :known (vec (sort (keys query-templates)))})))]
+    (if (for? model) t :raw)))
+
+(m/=> template-for-model [:=> [:cat [:maybe :keyword] [:maybe :string]] QueryTemplate])
 
 (def default-intent
   "Retrieval intent used when a search names none."
