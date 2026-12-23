@@ -40,8 +40,13 @@
                         :extensions #ig/ref :hive/extensions}
  :hive/forge-belt      {}
  :hive/config          {}
+ ;; :events edge: ordering only (value unused). Registering an event replaces
+ ;; its interceptor chain, so the core must register its events BEFORE an addon
+ ;; appends a step to one. The other way round every step is lost, silently.
+ ;; Kanban 20261222234102-56873ab9.
  :hive/extensions      {:config    #ig/ref :hive/config
-                        :embedding #ig/ref :hive/embedding}
+                        :embedding #ig/ref :hive/embedding
+                        :events    #ig/ref :hive/events}
 
  ;; ── Layer 4: Channels + Sync ─────────────────────────────────────────
  :hive/ws-channel      {:port 9999}
