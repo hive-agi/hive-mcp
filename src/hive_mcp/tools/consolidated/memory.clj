@@ -13,7 +13,9 @@
             [hive-mcp.tools.memory.batch :as memory-batch]
             [hive-mcp.batch.cli-adapter :as bca]
             [malli.core :as m]
-            [hive-spi.tool.contract :as tool-contract]))
+            [hive-spi.tool.contract :as tool-contract]
+            [hive-mcp.config.core :as config]
+            [hive-mcp.tools.memory.search :as mem-search]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -62,9 +64,13 @@
   (dispatch-memory-read :memory/get params))
 
 (defn- read-search
-  "`search`: the semantic retrieval path."
+  "`search`: the semantic retrieval path. The one caller that asks for the
+   configured query template; every other search embeds its query as given."
   [params]
-  (dispatch-memory-read :memory/search params))
+  (let [template (config/get-memory-search-template)]
+    (dispatch-memory-read :memory/search
+                          (cond-> params
+                            (not= :raw template) (assoc ::mem-search/query-template template)))))
 
 (def handlers
   "The `memory` verbs, stored as VARS so a reload of `hive-mcp.tools.memory`
