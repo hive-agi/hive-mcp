@@ -15,7 +15,8 @@
             [malli.core :as m]
             [hive-spi.tool.contract :as tool-contract]
             [hive-mcp.config.core :as config]
-            [hive-mcp.tools.memory.search :as mem-search]))
+            [hive-mcp.tools.memory.search :as mem-search]
+            [hive-mcp.embeddings.query :as query]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -65,12 +66,17 @@
 
 (defn- read-search
   "`search`: the semantic retrieval path. The one caller that asks for the
-   configured query template; every other search embeds its query as given."
+   configured query template; every other search embeds its query as given. A
+   template the store never asked for is logged (`query/note-unasked!`)."
   [params]
   (let [template (config/get-memory-search-template)]
-    (dispatch-memory-read :memory/search
-                          (cond-> params
-                            (not= :raw template) (assoc ::mem-search/query-template template)))))
+    (if (= :raw template)
+      (dispatch-memory-read :memory/search params)
+      (let [response (dispatch-memory-read :memory/search
+                                           (assoc params ::mem-search/query-template template))]
+        (when (and (map? response) (not (:isError response)))
+          (query/note-unasked! template))
+        response))))
 
 (def handlers
   "The `memory` verbs, stored as VARS so a reload of `hive-mcp.tools.memory`

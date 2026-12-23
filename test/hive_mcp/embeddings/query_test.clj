@@ -15,7 +15,9 @@
             [hive-mcp.embeddings.role :as role]
             [hive-mcp.embeddings.service :as service]
             [hive-mcp.embeddings.space :as space]
-            [hive-mcp.config.schema :as schema]))
+            [hive-mcp.config.schema :as schema]
+            [taoensso.timbre :as log]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -147,6 +149,65 @@
     (is (= raw (ask :raw)))
     (is (= on (ask :on)))
     (is (= 2 (count @sent)) "and each template hits its own vector")))
+
+(defn- logged
+  "[level line] of every log line of the query namespace while F runs, with
+   nothing noted before it."
+  [f]
+  (let [lines (atom [])
+        noted @#'query/noted
+        saved @noted]
+    (reset! noted #{})
+    (try
+      (log/with-merged-config
+        {:min-level :info
+         :appenders {:println {:enabled? false}
+                     :spit    {:enabled? false}
+                     ::seen   {:enabled? true
+                               :fn (fn [{:keys [level msg_ ?ns-str]}]
+                                     (when (= "hive-mcp.embeddings.query" ?ns-str)
+                                       (swap! lines conj [level (force msg_)])))}}}
+        (f))
+      @lines
+      (finally (reset! noted saved)))))
+
+(deftest the-template-used-is-logged-once-per-collection
+  (let [ask   (fn [state coll] (with-switch state
+                                 #(query/embed-query-for-collection
+                                   coll (config/get-memory-search-template) "q")))
+        says? (fn [line & parts] (every? #(str/includes? line %) parts))]
+    (testing "applied: info, naming the template, the collection and the model"
+      (let [[[level line] & more] (logged #(dotimes [_ 3] (ask :on qwen-coll)))]
+        (is (= :info level))
+        (is (says? line ":qwen3-retrieval-v1" qwen-coll "qwen3-embedding:4b"))
+        (is (empty? more))))
+    (testing "another model: warn"
+      (let [[[level line] & more] (logged #(dotimes [_ 3] (ask :on nomic-coll)))]
+        (is (= :warn level))
+        (is (says? line "NOT applied" ":raw" nomic-coll "nomic-embed-text"))
+        (is (empty? more))))
+    (testing "a model nobody can name: warn"
+      (active/set-embedding-provider! (->RecordingProvider "unnamed" 4))
+      (let [[[level line]] (logged #(ask :on "elsewhere"))]
+        (is (= :warn level))
+        (is (says? line "NOT applied" "elsewhere" "unknown"))))
+    (testing "each collection has its own line"
+      (is (= [:info :warn] (mapv first (logged #(do (ask :on qwen-coll) (ask :on nomic-coll)))))))
+    (testing "the switch off logs nothing"
+      (is (= [] (logged #(do (ask :absent qwen-coll) (ask :raw nomic-coll))))))))
+
+(deftest a-store-that-never-asks-for-the-template-is-logged-once
+  (let [[[level line] & more] (logged #(dotimes [_ 3] (query/note-unasked! :qwen3-retrieval-v1)))]
+    (is (= :warn level))
+    (is (str/includes? line "NOT applied"))
+    (is (str/includes? line ":query-template"))
+    (is (empty? more)))
+  (testing "silent when a collection was resolved, applied or not"
+    (doseq [coll [qwen-coll nomic-coll]]
+      (is (= 1 (count (logged (fn []
+                                (with-switch :on
+                                  #(query/embed-query-for-collection coll :qwen3-retrieval-v1 "q"))
+                                (query/note-unasked! :qwen3-retrieval-v1)))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; The space of the stored vectors

@@ -13,7 +13,10 @@
             [hive-mcp.test-support.registry-isolation :as isolation]
             [hive-mcp.tools.consolidated.memory :as memory-tool]
             [hive-mcp.tools.memory.search :as search]
-            [hive-mcp.vectordb.facade :as facade]))
+            [hive-mcp.vectordb.facade :as facade]
+            [hive-mcp.embeddings.query :as query]
+            [taoensso.timbre :as log]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -88,6 +91,28 @@
   (let [text (atom nil)]
     (asked :on #(reset! text (:text (memory-search))))
     (is (= "milvus timeout" (:query (json/read-str @text :key-fn keyword))))))
+
+(deftest a-store-that-ignores-the-template-is-logged-and-the-answer-is-unchanged
+  (let [noted  @#'query/noted
+        saved  @noted
+        lines  (atom [])
+        answer (fn [state] (let [r (atom nil)] (asked state #(reset! r (memory-search))) @r))]
+    (try
+      (reset! noted #{})
+      (log/with-merged-config
+        {:min-level :warn
+         :appenders {:println {:enabled? false}
+                     :spit    {:enabled? false}
+                     ::seen   {:enabled? true
+                               :fn (fn [{:keys [level msg_ ?ns-str]}]
+                                     (when (= "hive-mcp.embeddings.query" ?ns-str)
+                                       (swap! lines conj [level (force msg_)])))}}}
+        (is (= (answer :absent) (answer :raw)))
+        (is (= [] @lines) "off: nothing to say")
+        (is (= (answer :absent) (answer :on) (answer :on)) "no new field in the answer"))
+      (is (= [:warn] (mapv first @lines)))
+      (is (str/includes? (second (first @lines)) "ignores :query-template"))
+      (finally (reset! noted saved)))))
 
 (deftest every-other-search-stays-raw-with-the-switch-on
   (doseq [[caller f] {"the handler kanban get and hive-knowledge call" #(search/handle-search-semantic params)
