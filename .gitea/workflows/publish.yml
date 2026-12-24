@@ -1,8 +1,9 @@
 name: publish
 
 # Build the hive-mcp server image in-cluster, push it to Gitea's own registry,
-# then pin it into k8s-agi so ArgoCD deploys the cluster core
-# (contexts/home-lab/hive-mcp-core).
+# then pin it into k8s-agi as the base of the cluster core
+# (contexts/home-lab/hive-mcp-core). That repository adds the private addons on
+# top and deploys the result.
 #
 # Same shape as hive-mcp-ad's and hive-mcp-www's publish workflows on purpose.
 # The long reasons live there; the short version:
@@ -128,9 +129,9 @@ jobs:
           docker push "${{ steps.tags.outputs.image }}:${GITHUB_SHA}"
           docker push "${{ steps.tags.outputs.image }}:latest"
 
-      # The tag in k8s-agi is the only thing deciding which image runs. ArgoCD
-      # syncs contexts/home-lab/hive-mcp-core from main once the ApplicationSet
-      # lists it, so this commit IS the deploy; no step here touches the
+      # This commit moves the base of the core image. It starts the hive-mcp-core
+      # workflow in k8s-agi, which builds the private layer, pins the tag the
+      # Deployment runs, and lets ArgoCD sync it. No step here touches the
       # cluster.
       - name: Pin the new image in k8s-agi
         run: |
@@ -139,8 +140,8 @@ jobs:
             "http://${{ secrets.CI_USERNAME }}:${{ secrets.CI_TOKEN }}@gitea.gitea.svc.cluster.local:3000/hive-agi/k8s-agi.git" \
             /tmp/k8s-agi
           cd /tmp/k8s-agi
-          f=contexts/home-lab/hive-mcp-core/kustomization.yaml
-          sed -i "s|^    newTag: .*|    newTag: ${GITHUB_SHA}|" "$f"
+          f=contexts/home-lab/hive-mcp-core/image/Dockerfile
+          sed -i "s|^ARG BASE=.*|ARG BASE=gitea.hive-mcp.com/${GITHUB_REPOSITORY}:${GITHUB_SHA}|" "$f"
           if git diff --quiet; then
             echo "already pinned to ${GITHUB_SHA}"
             exit 0
@@ -149,6 +150,6 @@ jobs:
           # followed by an unindented one ENDS a YAML block scalar.
           git -c user.name="hive-mcp publish" \
               -c user.email="ci@hive-mcp.com" \
-              commit -am "build: pin hive-mcp-core to ${GITHUB_SHA}" \
-              -m "Updates gitea.hive-mcp.com/${GITHUB_REPOSITORY} to the image built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}. Written by that repository's publish workflow; ArgoCD syncs contexts/home-lab/hive-mcp-core from main."
+              commit -am "build: pin the hive-mcp-core base to ${GITHUB_SHA}" \
+              -m "Updates gitea.hive-mcp.com/${GITHUB_REPOSITORY} (the base of the core image) to the one built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}. Written by that repository's publish workflow; the hive-mcp-core workflow here builds from it."
           git push origin HEAD:main
