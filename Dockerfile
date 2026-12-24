@@ -16,6 +16,16 @@
 #   docker run -p 7910:7910 -p 9999:9999 -p 7911:7911 -p 7912:7912 hive-mcp
 #   docker run -e HIVE_PROFILE=k8s-minimal -e HIVE_HEAP=4g hive-mcp
 #
+# Private addons:
+#   This image names public coordinates only. To add others, build a second
+#   image FROM this one that copies its own overlay to /app, sets
+#   HIVE_DEPS_OVERLAY to it, prepares it (`-P -M:mcp`, with the m2settings
+#   secret below) and runs `clojure -Sdeps ... -X:mcp:aot-boot`. The last step
+#   matters for addons published as AOT jars: their classes name protocol
+#   interfaces of libraries that ship source only, and those interfaces exist
+#   as class files only after the boot closure is compiled. The entrypoint
+#   picks the compiled classes up by their stamp.
+#
 # Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 # SPDX-License-Identifier: AGPL-3.0-or-later
 

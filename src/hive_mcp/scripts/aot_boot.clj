@@ -24,12 +24,32 @@
   "Compiled BEFORE the addons, never merely required. Addons `reify` these
    protocols, so an AOT'd addon class names the protocol's interface; `compile`
    skips an already-loaded namespace, so requiring one here would leave its
-   interface runtime-generated and every addon class referencing it unloadable."
-  '[malli.core
+   interface runtime-generated and every addon class referencing it unloadable.
+
+   `malli.registry` precedes `malli.core` for that reason: this namespace
+   requires malli.core, so its registry is loaded before anything compiles.
+
+   propolis, hive-weave and nrepl are here for addons that arrive as AOT jars.
+   Their classes name these interfaces, the libraries ship source only, and some
+   of those classes load lazily, so the closure below does not reach them.
+   `jdeps --missing-deps` over the jars and target/boot-classes lists what is
+   absent. An entry that is not on the classpath is skipped: nrepl comes with
+   the :mcp alias."
+  '[malli.registry
+    malli.core
     hive-addon.protocol
+    propolis.acp.v1.ports
+    hive-weave.broker
+    hive-weave.heap
+    nrepl.transport
     hive-mcp.addons.protocol
     hive-mcp.addons.terminal
     hive-mcp.protocols.vessel])
+
+(defn- on-classpath?
+  [ns-sym]
+  (let [base (-> (name ns-sym) (str/replace "." "/") (str/replace "-" "_"))]
+    (some? (some #(io/resource (str base %)) [".clj" ".cljc"]))))
 
 (defn ctor-namespaces
   "Addon constructor namespaces discovered from the classpath manifests."
@@ -80,14 +100,22 @@
 (defn compile-boot-closure!
   "AOT every addon constructor namespace and its transitive closure.
 
+   `*compile-files*` is on for the whole pass and not only inside `compile`:
+   discovering the constructors loads libraries of its own, and a library
+   loaded outside compile mode leaves no class file for the addon classes that
+   name its interfaces.
+
    The stamp is written only when every namespace compiled, and the exit code
    says the same. `bin/hive-mcp` trusts the stamp, and a partial image is one
    whose protocol interfaces are half runtime-generated — the single state in
    which an AOT'd addon class cannot find the interface it names."
   [_]
   (.mkdirs (io/file out-dir))
-  (let [results (binding [*compile-path* out-dir]
-                  (let [protocols (mapv compile-one protocol-namespaces)]
+  (let [results (binding [*compile-path*  out-dir
+                          *compile-files* true]
+                  (let [protocols (into [] (comp (filter on-classpath?)
+                                                 (map compile-one))
+                                        protocol-namespaces)]
                     (into protocols (map compile-one) (ctor-namespaces))))
         clean?  (every? :ok? results)]
     (report! results)
