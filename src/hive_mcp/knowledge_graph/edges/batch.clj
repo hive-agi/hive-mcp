@@ -63,6 +63,36 @@
                        (conn/query base-q ids-vec))]
        (group-by :kg-edge/to all-edges)))))
 
+(defn batch-get-sources
+  "The nodes with an edge of RELATION to each of `node-ids`:
+   {to-id #{from-id ..}}. A node without such an edge is absent.
+
+   Where :kg-edge/relation and :kg-edge/to have a value index, the edges of
+   RELATION and the edges into each node are read from those indexes, all from
+   one snapshot, so the cost follows the size of RELATION and the in-degree of
+   the nodes, not the graph. It suits a relation with few edges. Elsewhere it
+   is one Datalog query."
+  [relation node-ids]
+  (if (empty? node-ids)
+    {}
+    (let [ids (distinct (seq node-ids))]
+      (reduce (fn [acc [to from]] (update acc to (fnil conj #{}) from))
+              {}
+              (if-let [{:keys [eids value]} (conn/index-reader [:kg-edge/relation :kg-edge/to])]
+                (let [related (into #{} (eids :kg-edge/relation relation))]
+                  (for [id ids
+                        e  (eids :kg-edge/to id)
+                        :when (contains? related e)]
+                    [id (value e :kg-edge/from)]))
+                (conn/query '[:find ?to ?from
+                              :in $ ?relation [?to ...]
+                              :where
+                              [?e :kg-edge/to ?to]
+                              [?e :kg-edge/relation ?relation]
+                              [?e :kg-edge/from ?from]]
+                            relation
+                            (vec ids)))))))
+
 (defn batch-get-edges-from-with-db
   "Like `batch-get-edges-from`, but queries against an EXPLICIT db value
    (snapshot). Used by carto verify-isomorphism's branch-compare path
@@ -155,6 +185,8 @@
                            $ incoming))]
       ;; Sort each entry's neighbors by confidence descending
       (into {} (map (fn [[k v]] [k (vec (sort-by :confidence > v))]) result)))))
+
+(m/=> batch-get-sources [:=> [:cat :keyword es/NodeIds] [:map-of :string [:set :string]]])
 
 (m/=> batch-get-edges-from [:function
                             [:=> [:cat es/NodeIds] es/EdgesByNode]

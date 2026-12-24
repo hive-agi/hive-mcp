@@ -781,14 +781,11 @@
               (when (string? d) (swap! digest-cache assoc k d))
               d)))))
 
-(defn- query-template-rev
-  "Revision of the configured query template (role/shape-query input)."
-  []
-  (let [t (get-in (global-config/get-global-config) [:embeddings :query-template])]
-    (cond (nil? t)     "raw"
-          (keyword? t) (name t)
-          (string? t)  t
-          :else        (pr-str t))))
+(def ^:private query-template-rev
+  "The :query-template-rev of every space named here. A query template shapes
+   the text of a query and no stored vector, so the configured one is not part
+   of the space; the constant keeps the ids of the collections already stamped."
+  "raw")
 
 (defn- spec->space
   "The space of provider `spec` at `dimension`, or nil when the spec does not
@@ -799,7 +796,7 @@
                            :model              (str (:model spec))
                            :digest             (resolve-digest spec)
                            :dimension          dimension
-                           :query-template-rev (query-template-rev)
+                           :query-template-rev query-template-rev
                            :doc-serializer-rev doc-serializer-rev}
                           (select-keys spec [:metric :normalized?])
                           extra))))

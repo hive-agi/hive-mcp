@@ -35,7 +35,27 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ## [Unreleased]
 
+### Added
+
+- `memory-search.query-template` in config.edn: the template the query of the
+  `memory search` command is shaped with before it is embedded. Absent or
+  `:raw` sends the query as given, as before; `:qwen3-retrieval-v1` puts the
+  retrieval instruction in front of it when the collection's model is a Qwen3
+  embedding model. Stored documents and every other search are untouched. An
+  unknown name is refused by `config set`, and logged and ignored on load.
+- `memory-search.hide-superseded` in config.edn, off by default. When true, the
+  `memory search` command leaves out an entry that a newer entry supersedes
+  (edge `:supersedes`), as long as the newer one is live and in the caller's
+  scope, and fills up to the limit. The answer's `superseded` says how many were
+  left out, or that the graph did not answer and nothing was, and names under
+  `newer-not-shown` each newest entry that is not among the results;
+  `include_superseded=true` shows them. `memory get` and `memory query` do not
+  change.
+
 ### Changed
+
+- The embedding-space id no longer depends on `embeddings.query-template`: a
+  query template changes no stored vector. Ids of stamped collections stay.
 
 - Release 1.20.5: VERSION bump so the release-inputs version gate passes for
   the staging to main promotion that carries main's sync merge.

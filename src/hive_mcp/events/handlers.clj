@@ -154,6 +154,12 @@
 
    Returns true.
 
+   NOTE: registering an event REPLACES its interceptor chain, so calling this
+   after the addons mounted would drop the steps they appended. Nothing does:
+   its one caller outside tests is the :hive/events init-key, which starts
+   before :hive/extensions, and a hot reload swaps the handler inside the entry
+   (hive-mcp.hot.registrations). A new caller must remount the addons.
+
    NOTE: this is the ROOT of a two-level fan-out. Several of the delegates carry
    their own `defonce` gate, and a gate at either level is enough to keep the
    old closures. Fixing this one alone changes nothing."
