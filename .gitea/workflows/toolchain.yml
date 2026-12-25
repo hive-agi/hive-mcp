@@ -1,0 +1,76 @@
+name: toolchain
+
+# Build the toolchain image (Dockerfile target `toolchain`), push it to Gitea's
+# registry and pin its digest in k8s-agi. The cluster server and its worker
+# pods both run it; hive source comes from a volume, so this runs only when a
+# tool changes, not on every commit.
+#
+# Same shape as publish.yml, which holds the long reasons (in-cluster registry
+# address, org-wide secrets, why the pin is the deploy). One difference: the
+# pin is a DIGEST line. publish.yml rewrites every newTag line of the same
+# file, so the two must not share a key.
+
+on:
+  push:
+    branches: [main, staging]
+    paths:
+      - 'Dockerfile'
+      - '.gitea/workflows/toolchain.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: toolchain
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: gitea.gitea.svc.cluster.local:3000
+      IMAGE: gitea.gitea.svc.cluster.local:3000/hive-agi/hive-toolchain
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to the in-cluster registry
+        run: |
+          echo "${{ secrets.MAVEN_TOKEN }}" | docker login "$REGISTRY" \
+            --username "${{ secrets.MAVEN_USERNAME }}" --password-stdin
+
+      # The target's last step runs every tool, so a build that succeeds is an
+      # image whose tools start.
+      - name: Build
+        run: |
+          DOCKER_BUILDKIT=1 docker build --target toolchain \
+            --tag "${IMAGE}:${GITHUB_SHA}" .
+
+      - name: Push
+        id: push
+        run: |
+          set -euo pipefail
+          docker push "${IMAGE}:${GITHUB_SHA}"
+          digest="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE}:${GITHUB_SHA}" \
+            | sed -n "s|^${IMAGE}@||p" | head -n1)"
+          case "$digest" in
+            sha256:*) echo "digest=${digest}" >> "$GITHUB_OUTPUT" ;;
+            *) echo "no digest after push" >&2; exit 1 ;;
+          esac
+
+      - name: Pin the digest in k8s-agi
+        run: |
+          set -euo pipefail
+          git clone --depth 1 \
+            "http://${{ secrets.CI_USERNAME }}:${{ secrets.CI_TOKEN }}@${REGISTRY}/hive-agi/k8s-agi.git" \
+            /tmp/k8s-agi
+          cd /tmp/k8s-agi
+          f=contexts/home-lab/hive-mcp-core/kustomization.yaml
+          grep -q '^    digest: ' "$f" || { echo "no digest line in $f" >&2; exit 1; }
+          sed -i "s|^    digest: .*|    digest: ${{ steps.push.outputs.digest }}|" "$f"
+          if git diff --quiet; then
+            echo "already pinned"
+            exit 0
+          fi
+          git -c user.name="hive-mcp toolchain" \
+              -c user.email="ci@hive-mcp.com" \
+              commit -am "build: pin hive-toolchain to ${GITHUB_SHA}" \
+              -m "Image built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}, target toolchain. Written by that repository's toolchain workflow; ArgoCD restarts the cluster hive-mcp on it."
+          git push origin HEAD:main

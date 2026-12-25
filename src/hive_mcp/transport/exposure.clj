@@ -7,6 +7,9 @@
    must carry `Authorization: Bearer <secret>`, compared in constant time so
    a caller cannot learn the secret by timing.
 
+   A listener with another way to know its callers puts its own IGate in front
+   (hive-mcp.transport.oauth) and keeps the same rule: no gate, loopback.
+
    Pure: no I/O, no state."
   (:require [clojure.string :as str]
             [malli.core :as m])
@@ -28,14 +31,22 @@
    defaults."
   [:string {:min 1}])
 
+(defn listen-host
+  "The interface to listen on. Loopback unless callers are AUTHENTICATED?,
+   whatever was REQUESTED. Otherwise REQUESTED, default all interfaces."
+  [authenticated? requested]
+  (cond
+    (not authenticated?)   loopback
+    (str/blank? requested) all-interfaces
+    :else                  requested))
+
+(m/=> listen-host [:=> [:cat :boolean [:maybe :string]] Host])
+
 (defn bind-host
   "The interface to listen on. Loopback when SECRET is blank, whatever was
    REQUESTED. Otherwise REQUESTED, default all interfaces."
   [secret requested]
-  (cond
-    (str/blank? secret)    loopback
-    (str/blank? requested) all-interfaces
-    :else                  requested))
+  (listen-host (not (str/blank? secret)) requested))
 
 ;; A blank (but non-empty) requested host passes through only with a secret,
 ;; and only when not blank, so the answer is never blank.
@@ -53,3 +64,33 @@
 ;; The header is read with `str`, so a missing header (nil) is a refusal, not
 ;; a throw.
 (m/=> bearer-ok? [:=> [:cat Secret [:maybe :string]] :boolean])
+
+(defprotocol IGate
+  "What stands in front of an HTTP endpoint and decides who gets through. A
+   reply is {:status :headers :body}, the body as data; REQ is a ring request."
+  (public-reply [this req]
+    "The gate's own answer to a request anybody may make, or nil.")
+  (refuse [this req]
+    "The reply that refuses REQ, or nil to let it through."))
+
+(defrecord SecretGate [secret]
+  IGate
+  (public-reply [_ _] nil)
+  (refuse [_ req]
+    (when-not (bearer-ok? secret (get-in req [:headers "authorization"]))
+      {:status  401
+       :headers {"WWW-Authenticate" "Bearer"}
+       :body    {:error "Invalid or missing bearer token"}})))
+
+(def Gate
+  "An IGate."
+  [:fn {:gen/schema :nil :gen/fmap (fn [_] (->SecretGate nil))}
+   #(satisfies? IGate %)])
+
+(defn secret-gate
+  "The gate of one shared SECRET. Blank lets everybody through, which is safe
+   only on the loopback listener `bind-host` then insists on."
+  [secret]
+  (->SecretGate secret))
+
+(m/=> secret-gate [:=> [:cat Secret] Gate])
