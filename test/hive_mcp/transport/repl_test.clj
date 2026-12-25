@@ -6,6 +6,8 @@
             [hive-dsl.result :as r]
             [hive-mcp.transport.repl :as rc]
             [hive-mcp.transport.registry :as reg]
+            [hive-spi.cider.ports :as cider]
+            [hive-spi.cider.registry :as cider-registry]
             [hive-spi.editor.services :as svc]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -58,3 +60,52 @@
           "both failures are named: the headless one is never hidden")
       (is (str/includes? (get-in out [:skipped 0 :error :message] "") "nonexistent-dir-xyz")
           "the headless failure says why"))))
+
+(defn- fake-pool
+  "A pool with one warm JVM in /w. CALLS records [verb params]; REFUSAL, when
+   given, answers every spawn."
+  [calls refusal]
+  (let [said (fn [text error?] {:content [{:type "text" :text text}] :isError error?})
+        note (fn [verb params answer] (swap! calls conj [verb params]) answer)]
+    (reify cider/ICiderPort
+      (cider-eval [_ _] (said "" false))
+      (cider-doc [_ _] (said "" false))
+      (cider-info [_ _] (said "" false))
+      (cider-complete [_ _] (said "" false))
+      (cider-apropos [_ _] (said "" false))
+      (cider-status [_ _] (said "" false))
+      (spawn-session [_ p] (note :spawn p (said (or refusal "session") (some? refusal))))
+      (connect-session [_ _] (said "" false))
+      (list-sessions [_ _]
+        (said "[{\"name\":\"p1\",\"port\":40555,\"pid\":77,\"project-dir\":\"/w\"}]" false))
+      (kill-session [_ p] (note :kill p (said "closed" false)))
+      (kill-all-sessions [_ _] (said "" false))
+      (ensure-connected [_ _] (said "" false)))))
+
+(defn- with-pool [port f]
+  (cider-registry/register-port! :hive-repl port)
+  (try (f) (finally (cider-registry/unregister-port! :hive-repl))))
+
+(deftest a-mounted-pool-serves-the-headless-adapter
+  (reg/rebind! {:repl {:chain [:headless-nrepl :emacs-cider]}})
+  (let [calls (atom [])]
+    (with-pool (fake-pool calls nil)
+      (fn []
+        (let [out (rc/spawn-repl! {:name "p1" :dir "/w" :aliases ["dev"]})]
+          (is (= {:name "p1" :port 40555 :pid 77 :dir "/w" :via :hive-repl}
+                 (dissoc (get-in out [:ok :value]) :started-at)))
+          (is (= [:spawn {:name "p1" :agent_id "p1" :project_dir "/w" :aliases ["dev"]}]
+                 (first @calls)))
+          (is (= {:stopped? true} (rc/stop! "p1")))
+          (is (= [:kill {:session_name "p1" :agent_id "p1"}] (last @calls))
+              "the session closes; no process is signalled here")
+          (is (nil? (rc/session "p1"))))))))
+
+(deftest a-refusal-of-the-pool-ends-the-chain
+  (reg/rebind! {:repl {:chain [:headless-nrepl :emacs-cider]}})
+  (with-pool (fake-pool (atom []) "refused: 4 REPL JVMs run")
+    (fn []
+      (let [out (rc/spawn-repl! {:name "p2" :dir "/w"})]
+        (is (str/includes? (pr-str out) "4 REPL JVMs run"))
+        (is (not= :transport/chain-exhausted (:error out)) "no adapter is tried after it")
+        (is (nil? (rc/session "p2")))))))

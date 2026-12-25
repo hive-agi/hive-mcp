@@ -5,7 +5,9 @@
    [:headless-nrepl :emacs-cider]):
      :headless-nrepl  starts an nREPL JVM in the project dir as a child
                       process, reads the port it announces and records the
-                      session in a JVM-side registry (no Emacs)
+                      session in a JVM-side registry (no Emacs); with the
+                      hive-repl addon mounted, the session opens on its warm
+                      JVM of that dir instead
      :emacs-cider     the Emacs jack-in, through the :vessel dispatch seam
 
    Pure half:
@@ -18,9 +20,12 @@
 
    The default alias is dev-repl, which binds port 0: an alias that binds a
    fixed port could land inside a serving image."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [hive-dsl.result :as r]
             [hive-mcp.transport.registry :as reg]
+            [hive-spi.cider.ports :as cider]
+            [hive-spi.cider.registry :as cider-registry]
             [malli.core :as m]
             [taoensso.timbre :as log])
   (:import (java.io BufferedReader InputStreamReader File)))
@@ -131,13 +136,48 @@
 
 (m/=> start! [:=> [:cat [:map [:name :string] [:dir :string]]] :map])
 
+(defn- pool
+  "The hive-repl addon's port when it is mounted, else nil."
+  []
+  (get (cider-registry/registered-ports) :hive-repl))
+
+(defn- answer-text [answer]
+  (get-in answer [:content 0 :text] ""))
+
+(defn- pooled-row
+  "The pool's row for the session `name`, or nil."
+  [port name]
+  (some #(when (= name (:name %)) %)
+        (json/read-str (answer-text (cider/list-sessions port {})) :key-fn keyword)))
+
+(defn- start-pooled!
+  "A session `name` on the pool's warm JVM of `dir`, registered here. A refusal
+   of the pool ends the chain: :error/kind :addressing never falls back."
+  [port {:keys [name dir aliases]}]
+  (let [answer (cider/spawn-session port (cond-> {:name name :agent_id name :project_dir dir}
+                                           (seq aliases) (assoc :aliases aliases)))
+        row    (when-not (:isError answer) (pooled-row port name))]
+    (if row
+      (let [s {:name name :port (int (:port row)) :dir (:project-dir row)
+               :pid (some-> (:pid row) int)
+               :started-at (int (quot (System/currentTimeMillis) 1000))
+               :via :hive-repl}]
+        (swap! registry assoc name s)
+        (r/ok s))
+      (r/err :repl/pool-refused {:error/kind :addressing :message (answer-text answer)}))))
+
 (defn stop!
-  "Kill the session `name`'s process and forget it. Answers {:stopped? bool}."
+  "End the session `name` and forget it. Its process is killed when this
+   namespace started it; a pooled JVM stays with its pool. Answers
+   {:stopped? bool}."
   [name]
-  (let [s (session name)]
-    (when-let [pid (:pid s)]
-      (when-let [h (.orElse (java.lang.ProcessHandle/of (long pid)) nil)]
-        (.destroy ^java.lang.ProcessHandle h)))
+  (let [{:keys [pid via] :as s} (session name)]
+    (if (= :hive-repl via)
+      (when-let [port (pool)]
+        (cider/kill-session port {:session_name name :agent_id name}))
+      (when pid
+        (when-let [h (.orElse (java.lang.ProcessHandle/of (long pid)) nil)]
+          (.destroy ^java.lang.ProcessHandle h))))
     (forget! name)
     {:stopped? (some? s)}))
 
@@ -145,7 +185,9 @@
 
 (defn- headless-nrepl-call
   [req]
-  (start! req))
+  (if-let [port (pool)]
+    (start-pooled! port req)
+    (start! req)))
 
 (defn- headless-nrepl-probe
   "The adapter needs a `clojure` launcher on PATH."
