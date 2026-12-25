@@ -1,0 +1,285 @@
+// OOM-RECOVER: the one proto the recover feature is derived from.
+//
+// Plan 20261203225745-328a06a7 (rev 4), amended by 20261203235842-44552649.
+// Correctness by construction: the ADTs, the two machines (Supervisor, Reap),
+// their guards, laws and the decision bodies live here and nowhere else.
+// Generated: lib/clojure/src-generated (clojure -M:generate domain-gen.edn).
+//
+// Rule for every enum: the zero value is the SAFE one. An unknown or missing
+// value means no proof, protected, report-only, not restartable.
+syntax = "proto3";
+
+package hive.recover.v1;
+
+import "hive/domain/v1/options.proto";
+
+// How the supervised JVM's direct child ended, as the bash loop sees it
+// (the code passes through rlwrap: assumption A8).
+enum ExitClass {
+  EXIT_CLASS_OTHER = 0;     // any code but 3 and 137: never restarted
+  EXIT_CLASS_EXIT_3 = 1;    // -XX:+ExitOnOutOfMemoryError
+  EXIT_CLASS_EXIT_137 = 2;  // SIGKILL: kernel OOM killer, systemd-oomd, kill -9
+}
+
+enum DeathCause {
+  DEATH_CAUSE_OTHER = 0;
+  DEATH_CAUSE_HEAP_OOM = 1;
+  DEATH_CAUSE_KERNEL_OOM = 2;
+  DEATH_CAUSE_SYSTEMD_OOMD = 3;
+  DEATH_CAUSE_SIGKILL_UNATTRIBUTED = 4;
+}
+
+// Tier is a function of (ProofKind, Protection): operation tier-of.
+enum Tier {
+  TIER_KEEP = 0;  // never touched
+  TIER_ZERO = 1;  // stop the launch scope unit of the dead JVM
+  TIER_ONE = 2;   // TERM, wait, re-check, KILL one pinned ledger process
+  TIER_TWO = 3;   // report only, by construction
+}
+
+// One constructor per kind of evidence (AMENDMENTS item 1).
+enum ProofKind {
+  PROOF_KIND_NONE = 0;
+  PROOF_KIND_SCOPE_UNIT = 1;         // member of the dead JVM's launch scope
+  PROOF_KIND_LING_SHELL_SCOPE = 2;   // hive-ling-sh-<uuid>.scope: no link to
+                                     // this instance yet, so report-only
+  PROOF_KIND_LEDGER_PINNED = 3;      // marker = row id, row pinned, (pid, start) equal
+  PROOF_KIND_MARKED_UNLEDGERED = 4;  // marker, no row
+  PROOF_KIND_LEDGER_UNPINNED = 5;    // row, no pin
+}
+
+// Checked before proof (AMENDMENTS item 2).
+enum Protection {
+  PROTECTION_UNKNOWN = 0;           // treated as protected
+  PROTECTION_OPERATOR_RUNTIME = 1;  // the 7910 JVM and its listener (AGENTS.md)
+  PROTECTION_LOGIN_SESSION = 2;     // cgroup session-<n>.scope (emacs, login)
+  PROTECTION_OPERATOR_PROCESS = 3;  // anything the operator started
+  PROTECTION_OTHER_INSTANCE = 4;    // another hive-mcp instance
+  PROTECTION_BACKING_STORE = 5;     // databases, vector stores
+  PROTECTION_NONE = 6;              // hive-owned and unprotected
+}
+
+enum SupervisorPhase {
+  SUPERVISOR_PHASE_STOPPED = 0;     // final: non-restartable exit or operator stop
+  SUPERVISOR_PHASE_RUNNING = 1;
+  SUPERVISOR_PHASE_DEAD = 2;        // restartable death seen, recover step pending
+  SUPERVISOR_PHASE_GATING = 3;      // recover step done (or failed), headroom gate
+  SUPERVISOR_PHASE_WAITING = 4;     // gate saw too little headroom, backing off
+  SUPERVISOR_PHASE_RELAUNCHING = 5;
+  SUPERVISOR_PHASE_GAVE_UP = 6;     // final: budget or waits exhausted
+}
+
+// What the recover step left for this death (REQ-RECORD, REQ-DEGRADE).
+enum Record {
+  RECORD_NONE = 0;
+  RECORD_MANIFEST = 1;
+  RECORD_RECOVER_FAILED = 2;
+}
+
+enum RecoverOutcome {
+  RECOVER_OUTCOME_FAILED = 0;
+  RECOVER_OUTCOME_OK = 1;
+  RECOVER_OUTCOME_TIMED_OUT = 2;
+}
+
+enum ReapPhase {
+  REAP_PHASE_REFUSED = 0;     // final: nothing done
+  REAP_PHASE_LISTED = 1;      // candidate taken from the process table
+  REAP_PHASE_OBSERVED = 2;    // launch JVM liveness and the act switch read
+  REAP_PHASE_CLASSIFIED = 3;  // proof kind and protection read
+  REAP_PHASE_CHECKED = 4;     // identity re-checked, current
+  REAP_PHASE_TERMED = 5;      // SIGTERM sent
+  REAP_PHASE_WAITED = 6;      // grace period over, process still there
+  REAP_PHASE_STOPPED = 7;     // final: launch scope unit stopped
+  REAP_PHASE_KILLED = 8;      // final: SIGKILL sent
+  REAP_PHASE_GONE = 9;        // final: exited after TERM, or pid now names another
+  REAP_PHASE_REPORTED = 10;   // final: report only
+}
+
+// ---------------------------------------------------------------------------
+// Facts the runtime collects (the collect layer fills these; never decides).
+
+// One row of the process table, read from /proc without a subprocess.
+message ProcessFact {
+  int64 pid = 1 [(hive.domain.v1.domain_schema) = "[:int {:min 1}]"];
+  int64 start_ticks = 2 [(hive.domain.v1.domain_schema) = "[:int {:min 0}]"];  // /proc/<pid>/stat field 22
+  string boot_id = 3;   // /proc/sys/kernel/random/boot_id
+  int64 ppid = 4 [(hive.domain.v1.domain_schema) = "[:int {:min 0}]"];
+  string cgroup = 5;    // the `0::<path>` line of /proc/<pid>/cgroup
+  string marker = 6;    // value of -Dhive.owned-session=<uuid>, empty when absent
+  int64 rss_kb = 7 [(hive.domain.v1.domain_schema) = "[:int {:min 0}]"];
+  string unit = 8;      // systemd unit the cgroup names, empty when none
+}
+
+// One row of the owned-sessions ledger (hive-agent owned_sessions.clj).
+message LedgerRow {
+  string id = 1;
+  string session = 2;
+  string kind = 3;
+  bool marked = 4;
+  int64 port = 5 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 65535}]"];
+  string project_dir = 6;
+  int64 started_ms = 7 [(hive.domain.v1.domain_schema) = "[:int {:min 0}]"];
+  string status = 8;
+  optional int64 pid = 9 [(hive.domain.v1.domain_schema) = "[:int {:min 1}]"];   // absent: unpinned
+  optional string proc_start = 10;                                                // ISO instant of the pin
+}
+
+// The decision about one candidate, with the guard trail that produced it.
+message Verdict {
+  ProcessFact process = 1;
+  ProofKind proof_kind = 2;
+  Protection protection = 3;
+  Tier tier = 4;
+  ReapPhase outcome = 5;
+  repeated string trace = 6;   // Reap transition ids taken, in order
+  string reason = 7;
+}
+
+// What one recovery wrote: ~/.local/state/hive-mcp/recovery/<ts>.edn.
+message Manifest {
+  string spec_hash = 1;          // hash of the DomainSpec the decisions came from
+  string evidence_currency = 2;  // current | stale | missing
+  ExitClass exit_class = 3;
+  DeathCause death_cause = 4;
+  int64 dead_pid = 5 [(hive.domain.v1.domain_schema) = "[:int {:min 0}]"];
+  string unit = 6;               // launch scope unit of the dead JVM
+  RecoverOutcome outcome = 7;
+  repeated Verdict verdicts = 8;
+  repeated string trace = 9;     // Supervisor transition ids taken
+  int64 created_ms = 10 [(hive.domain.v1.domain_schema) = "[:int {:min 0}]"];
+}
+
+// ---------------------------------------------------------------------------
+// Machine states. Every field is bounded so the state type is finite:
+// flags are 0..1 integers, counters are bounded integers.
+
+message SupervisorState {
+  SupervisorPhase phase = 1;
+  int64 restarts = 2 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 6}]"];  // deaths in the window
+  Record record = 3;
+  int64 gate_ok = 4 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];   // headroom gate passed
+  int64 waits = 5 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 2}]"];     // backoff waits taken
+}
+
+message ReapState {
+  ReapPhase phase = 1;
+  Tier tier = 2;
+  int64 launch_alive = 3 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];
+  int64 act = 4 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];
+  int64 signals = 5 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 2}]"];
+  // Ghost: 1 while the candidate's pid still names the observed process.
+  // Only the adversary step PidReused lowers it; no guard can read it.
+  int64 identity = 6 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];
+}
+
+// ---------------------------------------------------------------------------
+// Transition inputs (finite, so every input domain is derived from its type).
+
+message NoInput {
+}
+
+message Death {
+  ExitClass exit_class = 1;
+}
+
+message RecoverResult {
+  RecoverOutcome outcome = 1;
+}
+
+message Headroom {
+  int64 ok = 1 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];
+}
+
+message Observation {
+  int64 launch_alive = 1 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];
+  int64 act = 2 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];
+}
+
+message Classification {
+  ProofKind proof_kind = 1;
+  Protection protection = 2;
+}
+
+message IdentityCheck {
+  int64 current = 1 [(hive.domain.v1.domain_schema) = "[:int {:min 0 :max 1}]"];
+}
+
+// ---------------------------------------------------------------------------
+// Machine Supervisor: the bash loop oom_supervise (bin/oom-policy.sh) that is
+// the parent of the JVM. One death, one recover step, one gate, one relaunch.
+// Supervisor steps (RecoverDone, Gate, WaitTick, Relaunch) are weakly fair.
+// Environment steps (Die: the exit class is the world's choice; WindowSlide:
+// an old death leaves the 600 s window) and the operator (OperatorStop) carry
+// no fairness. The window is abstracted: `restarts` counts deaths inside it,
+// WindowSlide forgets one. A failed or timed-out recover step still reaches
+// the gate (REQ-DEGRADE): RecoverDone has no guard on the outcome.
+service Supervisor {
+  option (hive.domain.v1.machine_state) = "hive.recover.v1.SupervisorState";
+  option (hive.domain.v1.machine_initial) = "{:phase :running, :restarts 0, :record :none, :gate-ok 0, :waits 0}";
+  option (hive.domain.v1.machine_state_domain) = ":invariant-states";
+  // gave-up and stopped are final by design. machine_terminates would say so,
+  // but at hive-domain 9a54dfc it lowers to :terminates?, which the closed
+  // MachineDef schema refuses (generator trap, card filed); B4 is stated by
+  // the step laws instead (each step's guard excludes the final phases).
+  option (hive.domain.v1.machine_invariants) = ":recover.supervisor/restart-budget";
+  option (hive.domain.v1.machine_invariants) = ":recover.supervisor/relaunch-needs-headroom";
+  option (hive.domain.v1.machine_invariants) = ":recover.supervisor/death-is-recorded";
+  option (hive.domain.v1.machine_liveness) = ":recover.supervisor/death-settles";
+  // B1. REQ-RESTART-BUDGET: at most 5 restarts inside the window.
+  option (hive.domain.v1.law) = "{:id :recover.supervisor/restart-budget, :kind :invariant, :params {:state :hive.recover.v1/supervisor-state}, :assert [:implies [:not= [:get [:var :state] :phase] :gave-up] [:<= [:get [:var :state] :restarts] 5]], :targets #{:ansatz :recife :stateful}, :satisfies [\"REQ-RESTART-BUDGET\"], :doc \"B1: outside gave-up, deaths in the window never exceed the budget of 5.\"}";
+  // B2. REQ-HEADROOM.
+  option (hive.domain.v1.law) = "{:id :recover.supervisor/relaunch-needs-headroom, :kind :invariant, :params {:state :hive.recover.v1/supervisor-state}, :assert [:implies [:= [:get [:var :state] :phase] :relaunching] [:= [:get [:var :state] :gate-ok] 1]], :targets #{:ansatz :recife :stateful}, :satisfies [\"REQ-HEADROOM\"], :doc \"B2: relaunching only after the gate saw enough headroom.\"}";
+  // B3. REQ-RECORD and REQ-DEGRADE.
+  option (hive.domain.v1.law) = "{:id :recover.supervisor/death-is-recorded, :kind :invariant, :params {:state :hive.recover.v1/supervisor-state}, :assert [:implies [:in [:get [:var :state] :phase] #{:gating :waiting :relaunching}] [:in [:get [:var :state] :record] #{:manifest :recover-failed}]], :targets #{:ansatz :recife :stateful}, :satisfies [\"REQ-RECORD\" \"REQ-DEGRADE\"], :doc \"B3: past the recover step there is a manifest, or a record that the step failed.\"}";
+  // Liveness. REQ-DEGRADE: a death never leaves the supervisor stuck.
+  option (hive.domain.v1.law) = "{:id :recover.supervisor/death-settles, :kind :leads-to, :params {:state :hive.recover.v1/supervisor-state}, :when [:= [:get [:var :state] :phase] :dead], :assert [:in [:get [:var :state] :phase] #{:running :gave-up :stopped}], :targets #{:recife}, :satisfies [\"REQ-DEGRADE\"], :doc \"Under weak fairness of the supervisor steps a death ends running, gave-up or stopped.\"}";
+
+  // Environment: the JVM's direct child exits. Only 3 and 137 restart; the
+  // sixth restartable death inside the window gives up.
+  rpc Die(Death) returns (SupervisorState) {
+    option (hive.domain.v1.guard) = "[:= [:get [:var :state] :phase] :running]";
+    option (hive.domain.v1.updates) = "{:phase [:if [:in [:get [:var :input] :exit-class] #{:exit-3 :exit-137}] [:if [:>= [:get [:var :state] :restarts] 5] :gave-up :dead] :stopped], :restarts [:if [:in [:get [:var :input] :exit-class] #{:exit-3 :exit-137}] [:+ [:get [:var :state] :restarts] 1] [:get [:var :state] :restarts]], :record :none, :gate-ok 0, :waits 0}";
+    option (hive.domain.v1.method_law) = "{:id :recover.supervisor/final-is-final.die, :kind :relation, :params {:state :hive.recover.v1/supervisor-state}, :when true, :assert [:implies [:= [:get [:var :state] :phase] :running] [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]], :targets #{:ansatz}, :satisfies [\"REQ-RESTART-BUDGET\"], :doc \"B4, step form: this step is enabled only outside gave-up and stopped.\"}";
+  }
+  // Supervisor: the recover step answered (ok, failed or timed out).
+  rpc RecoverDone(RecoverResult) returns (SupervisorState) {
+    option (hive.domain.v1.guard) = "[:= [:get [:var :state] :phase] :dead]";
+    option (hive.domain.v1.updates) = "{:phase :gating, :record [:if [:= [:get [:var :input] :outcome] :ok] :manifest :recover-failed]}";
+    option (hive.domain.v1.fairness) = "weak";
+    option (hive.domain.v1.method_law) = "{:id :recover.supervisor/final-is-final.recover-done, :kind :relation, :params {:state :hive.recover.v1/supervisor-state}, :when true, :assert [:implies [:= [:get [:var :state] :phase] :dead] [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]], :targets #{:ansatz}, :satisfies [\"REQ-DEGRADE\"], :doc \"B4, step form: this step is enabled only outside gave-up and stopped.\"}";
+  }
+  // Supervisor: the headroom gate (operation headroom-ok decides the input).
+  rpc Gate(Headroom) returns (SupervisorState) {
+    option (hive.domain.v1.guard) = "[:= [:get [:var :state] :phase] :gating]";
+    option (hive.domain.v1.updates) = "{:phase [:if [:= [:get [:var :input] :ok] 1] :relaunching [:if [:>= [:get [:var :state] :waits] 2] :gave-up :waiting]], :gate-ok [:get [:var :input] :ok]}";
+    option (hive.domain.v1.fairness) = "weak";
+    option (hive.domain.v1.method_law) = "{:id :recover.supervisor/final-is-final.gate, :kind :relation, :params {:state :hive.recover.v1/supervisor-state}, :when true, :assert [:implies [:= [:get [:var :state] :phase] :gating] [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]], :targets #{:ansatz}, :satisfies [\"REQ-HEADROOM\"], :doc \"B4, step form: this step is enabled only outside gave-up and stopped.\"}";
+  }
+  // Supervisor: one backoff wait (operation backoff-delay gives its length).
+  rpc WaitTick(NoInput) returns (SupervisorState) {
+    option (hive.domain.v1.guard) = "[:and [:= [:get [:var :state] :phase] :waiting] [:< [:get [:var :state] :waits] 2]]";
+    option (hive.domain.v1.updates) = "{:phase :gating, :waits [:+ [:get [:var :state] :waits] 1]}";
+    option (hive.domain.v1.fairness) = "weak";
+    option (hive.domain.v1.method_law) = "{:id :recover.supervisor/final-is-final.wait-tick, :kind :relation, :params {:state :hive.recover.v1/supervisor-state}, :when true, :assert [:implies [:and [:= [:get [:var :state] :phase] :waiting] [:< [:get [:var :state] :waits] 2]] [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]], :targets #{:ansatz}, :satisfies [\"REQ-HEADROOM\"], :doc \"B4, step form: this step is enabled only outside gave-up and stopped.\"}";
+  }
+  // Supervisor: start the JVM again.
+  rpc Relaunch(NoInput) returns (SupervisorState) {
+    option (hive.domain.v1.guard) = "[:= [:get [:var :state] :phase] :relaunching]";
+    option (hive.domain.v1.updates) = "{:phase :running, :gate-ok 0, :waits 0}";
+    option (hive.domain.v1.fairness) = "weak";
+    option (hive.domain.v1.method_law) = "{:id :recover.supervisor/final-is-final.relaunch, :kind :relation, :params {:state :hive.recover.v1/supervisor-state}, :when true, :assert [:implies [:= [:get [:var :state] :phase] :relaunching] [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]], :targets #{:ansatz}, :satisfies [\"REQ-HEADROOM\"], :doc \"B4, step form: this step is enabled only outside gave-up and stopped.\"}";
+  }
+  // Environment: a death older than the window is forgotten.
+  rpc WindowSlide(NoInput) returns (SupervisorState) {
+    option (hive.domain.v1.guard) = "[:and [:= [:get [:var :state] :phase] :running] [:> [:get [:var :state] :restarts] 0]]";
+    option (hive.domain.v1.updates) = "{:restarts [:- [:get [:var :state] :restarts] 1]}";
+    option (hive.domain.v1.method_law) = "{:id :recover.supervisor/final-is-final.window-slide, :kind :relation, :params {:state :hive.recover.v1/supervisor-state}, :when true, :assert [:implies [:and [:= [:get [:var :state] :phase] :running] [:> [:get [:var :state] :restarts] 0]] [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]], :targets #{:ansatz}, :satisfies [\"REQ-RESTART-BUDGET\"], :doc \"B4, step form: this step is enabled only outside gave-up and stopped.\"}";
+  }
+  // Operator: stop the supervisor (Ctrl-C, systemctl stop). Not fair.
+  rpc OperatorStop(NoInput) returns (SupervisorState) {
+    option (hive.domain.v1.guard) = "[:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]";
+    option (hive.domain.v1.updates) = "{:phase :stopped}";
+    option (hive.domain.v1.method_law) = "{:id :recover.supervisor/final-is-final.operator-stop, :kind :relation, :params {:state :hive.recover.v1/supervisor-state}, :when true, :assert [:implies [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]] [:not [:in [:get [:var :state] :phase] #{:gave-up :stopped}]]], :targets #{:ansatz}, :satisfies [\"REQ-OPERATOR-RUNTIME\"], :doc \"B4, step form: this step is enabled only outside gave-up and stopped.\"}";
+  }
+}
