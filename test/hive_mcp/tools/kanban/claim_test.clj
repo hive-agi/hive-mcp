@@ -42,7 +42,9 @@
     (is (= {:holder-live? true :same-lineage? false}
            (claim/claim-ctx (card "doing" held) "coordinator:hive-mcp" tid
                             {:get-slave (constantly nil)
-                             :session-records (constantly [])})))))
+                             :session-records (constantly [])}))))
+  (is (not (claim/same-session? "coordinator:hive-chess" "coordinator:1234"
+                                [{:session-id "hive-chess-legacy" :pid 1234}]))))
 
 (deftest short-and-full-uuid-spellings-keep-the-same-owner
   (let [held {:owner "coordinator:618b88f3" :since "t0"}

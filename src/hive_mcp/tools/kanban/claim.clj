@@ -280,8 +280,10 @@
     (boolean
      (and ta tb
           (or (= ta tb)
-              (seq (set/intersection (token-session-ids ta records)
-                                     (token-session-ids tb records))))))))
+              (and (identity/session-id-shape? ta)
+                   (identity/session-id-shape? tb)
+                   (seq (set/intersection (token-session-ids ta records)
+                                          (token-session-ids tb records)))))))))
 
 (def sessions-dir
   "Where Claude Code keeps one record per live session process."
