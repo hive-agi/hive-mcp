@@ -43,7 +43,7 @@
   ([cls] (sense cls "s-1"))
   ([cls id]
    {:sense/id id :sense/class cls :sense/agent "ling-a" :sense/project "hive"
-    :sense/parent "coordinator:abc" :sense/text "done" :sense/at 42}))
+    :sense/parent "coordinator:a1b2c3d4" :sense/text "done" :sense/at 42}))
 
 (defn- clean [f]
   (sr/uninstall!)
@@ -67,14 +67,21 @@
   (is (not (sr/republishable? nil))))
 
 (deftest a-coordinator-lane-binds-by-its-session
-  (is (= "coordinator:abc" (sr/binding-key "coordinator:abc")))
-  (is (= "coordinator:abc" (sr/binding-key "coordinator:abc-hive")))
+  (is (= "coordinator:a1b2c3d4" (sr/binding-key "coordinator:a1b2c3d4")))
+  (is (= "coordinator:a1b2c3d4" (sr/binding-key "coordinator:a1b2c3d4-hive")))
   (is (= "ling-7" (sr/binding-key "ling-7"))))
 
+(deftest named-coordinators-do-not-share-a-binding
+  (let [bindings {"coordinator:build-west" "west" "coordinator:build-east" "east"}]
+    (is (= "west" (sr/inbox-for bindings "coordinator:build-west")))
+    (is (= "east" (sr/inbox-for bindings "coordinator:build-east"))))
+  (is (= "coordinator:a1b2c3d4"
+         (sr/binding-key "coordinator:a1b2c3d4-413f-4e0a-9c55-0123456789ab"))))
+
 (deftest inbox-for-reads-bindings-then-ling-names
-  (let [b {"coordinator:abc" "pedro"}]
-    (is (= "pedro" (sr/inbox-for b "coordinator:abc")))
-    (is (= "pedro" (sr/inbox-for b "coordinator:abc-hive")) "project suffix")
+  (let [b {"coordinator:a1b2c3d4" "pedro"}]
+    (is (= "pedro" (sr/inbox-for b "coordinator:a1b2c3d4")))
+    (is (= "pedro" (sr/inbox-for b "coordinator:a1b2c3d4-hive")) "project suffix")
     (is (nil? (sr/inbox-for b "coordinator:zzz")) "an unarmed coordinator has no inbox")
     (is (nil? (sr/inbox-for b "coordinator")) "a lane without a session has none")
     (is (= "ling-parent" (sr/inbox-for b "ling-parent")) "a ling parent reads its own name")
@@ -104,7 +111,7 @@
 ;; Republisher
 ;; =============================================================================
 
-(defn- rp [pub] (sr/republisher (mem-feed) pub {:resolve-inbox #(sr/inbox-for {"coordinator:abc" "pedro"} %)}))
+(defn- rp [pub] (sr/republisher (mem-feed) pub {:resolve-inbox #(sr/inbox-for {"coordinator:a1b2c3d4" "pedro"} %)}))
 
 (deftest a-terminal-sense-reaches-the-parent-inbox-once
   (let [pub (mem-publisher) r (rp pub)]
@@ -155,13 +162,13 @@
       (emit! feed (sense :sense/ask "a1"))
       (is (empty? @(:sent* pub))))
     (testing "after the coordinator arms, its lings' senses arrive"
-      (is (= "coordinator:abc" (sr/bind-inbox! "coordinator:abc-hive" "pedro")))
+      (is (= "coordinator:a1b2c3d4" (sr/bind-inbox! "coordinator:a1b2c3d4-hive" "pedro")))
       (emit! feed (sense :sense/ask "a2"))
       (is (= ["sense-a2"] (mapv :id @(:sent* pub))))
       (is (= "pedro" (:to (first @(:sent* pub))))))
     (let [st (sr/status)]
       (is (m/validate sr/Status st))
-      (is (= {"coordinator:abc" "pedro"} (:bindings st)))
+      (is (= {"coordinator:a1b2c3d4" "pedro"} (:bindings st)))
       (is (= 1 (get-in st [:stats :sent]))))
     (sr/uninstall!)
     (is (empty? @(:listeners* feed)))
@@ -174,7 +181,7 @@
 
 (deftest bind-refuses-a-bad-inbox-id
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"invalid inbox id"
-                        (sr/bind-inbox! "coordinator:abc" "a.b"))))
+                        (sr/bind-inbox! "coordinator:a1b2c3d4" "a.b"))))
 
 ;; =============================================================================
 ;; Adapters
@@ -225,7 +232,7 @@
 
 (deftest inbox-ids-are-what-the-binding-checks
   (is (inbox/valid-inbox-id? "pedro"))
-  (is (= "hive.v1.inbox.pedro" (inbox/subject (sr/inbox-for {"coordinator:abc" "pedro"} "coordinator:abc")))))
+  (is (= "hive.v1.inbox.pedro" (inbox/subject (sr/inbox-for {"coordinator:a1b2c3d4" "pedro"} "coordinator:a1b2c3d4")))))
 
 (deftest status-verb-without-a-bus-still-refuses-plainly
   (is (:isError (tool/handle-status {:inbox "nobody-armed-here"}))
