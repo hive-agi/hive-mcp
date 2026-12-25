@@ -71,7 +71,9 @@
    while an empty sequence means a successful, empty membership query.
    The vessel is asked only when one is registered (`swarm-core/vessel-registered?`),
    so a headless host with no editor answers nil at once instead of waiting
-   out a vessel timeout."
+   out a vessel timeout. A row carries `:slave/buffer` only when the editor
+   sent `buffer`: null means the ling has no buffer, a missing field means the
+   editor does not say."
   []
   (when (swarm-core/swarm-addon-available?)
     (let [{:keys [success result timed-out]}
@@ -82,38 +84,45 @@
             (when (sequential? parsed)
               (->> parsed
                    (map (fn [ling]
-                          {:slave/id (or (:slave-id ling) (:slave_id ling))
-                           :slave/name (:name ling)
-                           :slave/status (keyword (or (:status ling) "idle"))
-                           ;; Emacs reports no parent: an elisp-only ling is depth 1.
-                           :slave/depth 1
-                           :slave/cwd (:cwd ling)
-                           :slave/project-id (:project-id ling)
-                           :slave/presets (:presets ling)}))
+                          (cond-> {:slave/id (or (:slave-id ling) (:slave_id ling))
+                                   :slave/name (:name ling)
+                                   :slave/status (keyword (or (:status ling) "idle"))
+                                   ;; Emacs reports no parent: an elisp-only ling is depth 1.
+                                   :slave/depth 1
+                                   :slave/cwd (:cwd ling)
+                                   :slave/project-id (:project-id ling)
+                                   :slave/presets (:presets ling)}
+                            (contains? ling :buffer) (assoc :slave/buffer (:buffer ling)))))
                    (filter :slave/id))))
           (catch Exception e
             (log/debug "Failed to parse elisp lings:" (ex-message e))
             nil))))))
 
+(defn split-elisp-lings
+  "Merge DataScript agents with elisp lings, DataScript taking precedence, as
+   {:agents rows :hidden rows}. Elisp rows are reconciled against `:probe` (an
+   ILivenessEvidence, default: live registries); the dead orphans and ghosts it
+   leaves out are under `:hidden`, and in `:agents` with `:include-stale?`."
+  [ds-agents {:keys [probe include-stale? elisp-lings]}]
+  (try
+    (let [elisp-lings (or elisp-lings (query-elisp-lings) [])
+          ds-ids      (set (map :slave/id ds-agents))
+          elisp-only  (remove #(ds-ids (:slave/id %)) elisp-lings)
+          {:keys [kept hidden]} (reconcile/reconcile-split
+                                 (or probe (reconcile/live-evidence))
+                                 elisp-only
+                                 {:include-stale? include-stale?})]
+      (log/debug "Merging agents: DataScript=" (count ds-agents)
+                 "elisp-only=" (count kept) "hidden=" (count hidden))
+      {:agents (concat ds-agents kept) :hidden hidden})
+    (catch Exception e
+      (log/warn "Failed to merge elisp lings (returning DataScript only):" (ex-message e))
+      {:agents ds-agents :hidden []})))
+
 (defn merge-with-elisp-lings
-  "Merge DataScript agents with elisp lings, DataScript taking precedence.
-   Elisp orphan rows are reconciled against `:probe` (an ILivenessEvidence,
-   default: live registries); dead orphans appear only with `:include-stale?`."
+  "The rows `split-elisp-lings` lists, without the hidden ones."
   ([ds-agents] (merge-with-elisp-lings ds-agents {}))
-  ([ds-agents {:keys [probe include-stale? elisp-lings]}]
-   (try
-     (let [elisp-lings (or elisp-lings (query-elisp-lings) [])
-           ds-ids      (set (map :slave/id ds-agents))
-           elisp-only  (remove #(ds-ids (:slave/id %)) elisp-lings)
-           new-lings   (reconcile/reconcile (or probe (reconcile/live-evidence))
-                                            elisp-only
-                                            {:include-stale? include-stale?})]
-       (log/debug "Merging agents: DataScript=" (count ds-agents)
-                  "elisp-only=" (count new-lings))
-       (concat ds-agents new-lings))
-     (catch Exception e
-       (log/warn "Failed to merge elisp lings (returning DataScript only):" (ex-message e))
-       ds-agents))))
+  ([ds-agents opts] (:agents (split-elisp-lings ds-agents opts))))
 
 ;; =============================================================================
 ;; Contracts (kept in this namespace: tools.agent is a frozen extraction prefix)
@@ -166,6 +175,12 @@
            [:probe {:optional true} [:maybe reconcile/LivenessProbe]]
            [:include-stale? {:optional true} :any]
            [:elisp-lings {:optional true} [:maybe [:sequential reconcile/AgentRow]]]]])
+
+(m/=> split-elisp-lings
+      [:=> [:cat AgentRows MergeOpts]
+       [:map
+        [:agents [:maybe [:sequential [:maybe reconcile/AgentRow]]]]
+        [:hidden [:vector reconcile/AgentRow]]]])
 
 (m/=> generate-agent-id [:=> [:cat [:or :keyword :string]] [:string {:min 1}]])
 

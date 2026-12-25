@@ -65,6 +65,16 @@
      (when-let [backend (some-> (:ling/spawn-mode row) backend-for)]
        (headless/headless-status backend {:id (:slave/id row)} nil)))))
 
+(defn- with-hidden
+  "ANSWER with the editor rows left out of it counted and named under :hidden,
+   so \"none\" and \"hidden\" read differently; unchanged when none was."
+  [answer hidden]
+  (cond-> answer
+    (seq hidden)
+    (assoc :hidden {:count (count hidden)
+                    :ids   (mapv :slave/id hidden)
+                    :note  "rows with no live agent known behind them; include_stale=true lists them"})))
+
 (defn handle-status
   "Get agent status, optionally filtered by agent_id, type, or project_id.
    Stale/zombie rows, and orphan rows with no live agent behind them, are
@@ -76,7 +86,7 @@
   [{:keys [agent_id type project_id include_stale]}]
   (let [eid    (when (and agent_id (not= agent_id "coordinator")) agent_id)
         stale? (boolean include_stale)
-        merge-elisp #(helpers/merge-with-elisp-lings % {:include-stale? stale?})
+        merge-elisp #(helpers/split-elisp-lings % {:include-stale? stale?})
         status-fn (backend-status-fn)
         with-age  #(annotate-liveness status-fn %)]
     (try
@@ -89,19 +99,21 @@
         (let [agent-type (keyword type)
               depth (when (agent-type-registry/valid-type? agent-type)
                       (agent-type-registry/type-depth agent-type))
-              all-agents (if project_id
-                           (queries/get-slaves-by-project project_id :include-stale? stale?)
-                           (if (= agent-type :ling)
-                             (merge-elisp (queries/get-all-slaves :include-stale? stale?))
-                             (queries/get-all-slaves :include-stale? stale?)))
+              {all-agents :agents :keys [hidden]}
+              (if project_id
+                {:agents (queries/get-slaves-by-project project_id :include-stale? stale?)}
+                (if (= agent-type :ling)
+                  (merge-elisp (queries/get-all-slaves :include-stale? stale?))
+                  {:agents (queries/get-all-slaves :include-stale? stale?)}))
               filtered (if depth
                          (filter #(= depth (:slave/depth %)) all-agents)
                          all-agents)]
-          (mcp-json (helpers/format-agents (with-age filtered))))
+          (mcp-json (with-hidden (helpers/format-agents (with-age filtered)) hidden)))
         project_id
         (mcp-json (helpers/format-agents (with-age (queries/get-slaves-by-project project_id :include-stale? stale?))))
         :else
-        (mcp-json (helpers/format-agents (with-age (merge-elisp (queries/get-all-slaves :include-stale? stale?))))))
+        (let [{:keys [agents hidden]} (merge-elisp (queries/get-all-slaves :include-stale? stale?))]
+          (mcp-json (with-hidden (helpers/format-agents (with-age agents)) hidden))))
       (catch Exception e
         (log/error "Failed to get agent status" {:error (ex-message e)})
         (mcp-error (str "Failed to get status: " (ex-message e)))))))

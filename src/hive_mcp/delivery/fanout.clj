@@ -30,7 +30,8 @@
             [hive-weave.safe :as ws]
             [taoensso.timbre :as log]
             [hive-weave.pool :as wp]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.channel.heard-ledger :as heard]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -191,6 +192,7 @@
    outcomes can ignore the return value — fanout never throws."
   ([event] (fanout! event nil))
   ([event opts]
+   (heard/record! event)
    (let [policy   (merge default-policy opts)
          envelope (wrap-envelope event)
          env-id   (::id envelope)
