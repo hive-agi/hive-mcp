@@ -25,7 +25,8 @@
             [hive-mcp.channel.audience :as audience]
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.presets.resolve :as preset-resolve]
-            [hive-mcp.extensions.spawn-admission :as admission]))
+            [hive-mcp.extensions.spawn-admission :as admission]
+            [hive-mcp.context.tests-brief :as tests-brief]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -294,15 +295,19 @@
                    {:ling-id slave-id})))))
 
 (defn- enrich-task
+  "The text a spawned ling starts with: its project context when the extension
+   answers one, the Tests paragraph in a Clojure project (preset or not), then
+   the task. nil when the spawn has no task."
   [{:keys [task cwd kanban-task-id]}]
   (when task
     (let [ling-context-str (r/rescue nil
                              (when-let [ling-catchup (soft/resolve-soft 'hive-mcp.workflows.catchup-ling/ling-catchup)] (ling-catchup {:directory cwd
                                :task task
-                               :kanban-task-id kanban-task-id})))]
+                               :kanban-task-id kanban-task-id})))
+          brief (tests-brief/with-tests-brief task cwd)]
       (if ling-context-str
-        (str ling-context-str "\n\n---\n\n" task)
-        task))))
+        (str ling-context-str "\n\n---\n\n" brief)
+        brief))))
 
 (defn- resolve-headless-inputs
   [{:keys [mode ctx presets ling-id]}]
