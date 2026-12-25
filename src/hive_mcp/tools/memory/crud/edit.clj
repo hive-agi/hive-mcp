@@ -23,7 +23,8 @@
             [taoensso.timbre :as log]
             [hive-mcp.memory.write-events :as write-events]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.memory.card-boundary :as card]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -165,7 +166,7 @@
 
 (defn- build-updates
   "Compute the partial-update map from the incoming edit params against the
-   existing entry. Returns [updates content-changed?].
+   existing entry. Returns [updates content-changed?] or [{} false refusal].
 
    :duration and :expires are written ONLY when the caller passed a duration
    (`requested-duration`). Every other edit (content, find/replace, tags,
@@ -173,6 +174,7 @@
    exactly as it is."
   [existing {:keys [type tags abstraction_level] :as params}]
   (let [content (resolve-content existing params)
+        refusal (card/refusal existing {:type type :content content :tags tags})
         duration (requested-duration params)
         ;; Same write gate as the add path: an edit may not launder an entry
         ;; into a human-gated type either. Parking rewrites BOTH the type and
@@ -201,7 +203,7 @@
         updates (cond-> requested-updates
                   (seq requested-updates)
                   (assoc :updated (mem-proto/iso-timestamp)))]
-    [updates content-changed?]))
+    (if refusal [{} false refusal] [updates content-changed?])))
 
 (defn- store-holding
   "Resolve the registered store that actually holds `id`, plus the entry it
@@ -337,7 +339,8 @@
   [{:keys [id reason] :as params}]
   (locking (nth edit-locks (mod (hash id) (count edit-locks)))
     (when-let [[store existing] (store-holding id)]
-      (let [[updates content-changed?] (build-updates existing params)]
+      (let [[updates content-changed? refusal] (build-updates existing params)]
+        (when refusal (invalid-edit! refusal {:id id}))
         (if (empty? updates)
           {:id id :noop true :existing existing}
           (do
@@ -469,7 +472,8 @@
     (let [existing (lookup id)]
       (when-not existing
         (invalid-edit! (str "Entry not found: " id) {:id id}))
-      (resolve-content existing op))
+      (when-let [refusal (nth (build-updates existing op) 2 nil)]
+        (invalid-edit! refusal {:id id})))
     {:id id :ok true}
     (catch Exception e
       {:id id :ok false :error (.getMessage e)})))

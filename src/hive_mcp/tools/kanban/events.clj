@@ -273,7 +273,7 @@
       (r/err :kanban/triple-refused
              (merge {:message (:message v) :task-id task-id}
                     (select-keys v [:rule :path :unmet :missing :basis
-                                    :self-attested :problems]))))
+                                    :self-attested :unverified-writers :problems]))))
 
     (seq fx-map)
     (r/ok fx-map)
@@ -515,6 +515,11 @@
             :given   {:new-project-id new-project-id
                       :add-tags       add-tags
                       :remove-tags    remove-tags}})
+
+    (and (triple/enabled?) (some triple/evidence-tag? (concat add-tags remove-tags)))
+    (r/err :kanban/evidence-retag-refused
+           {:message "Use kanban update to add or remove evidence tags with their writer records."
+            :task-id task-id})
 
     :else
     (dispatch-committed! [:kanban/retag event-payload] task-id)))

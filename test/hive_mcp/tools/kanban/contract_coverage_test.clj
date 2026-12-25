@@ -68,8 +68,11 @@
     ;; (phase-agents-param, reset-context-param) live on
     ;; hive-mcp.tools.memory-kanban, which this gate does not walk (it covers
     ;; src/hive_mcp/tools/kanban only); they carry m/=> contracts too.
-    (is (= 221 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 221 (count (:covered report))))))
+    ;; 224 = 221 + ATTEST-2: triple-attest caller-of, writer-record,
+    ;; live-lineage?.
+    ;; 225 = 224 + ATTEST-3: triple-attest verified-writer?.
+    (is (= 225 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 225 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

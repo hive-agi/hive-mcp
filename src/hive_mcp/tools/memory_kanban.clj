@@ -44,7 +44,8 @@
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.presence.hooks :as presence-hooks]
             [hive-mcp.tools.kanban.phase-agents :as pa]
-            [hive-mcp.tools.kanban.triple-decl :as decl]))
+            [hive-mcp.tools.kanban.triple-decl :as decl]
+            [hive-mcp.tools.memory.card-boundary :as card-boundary]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -298,44 +299,34 @@
          (triple/refusal {:task-id "(new card)" :path :create :new-status status :ctx ctx})))))
 
 (defn- persist-card!
-  "Boundary stage: write the card through the generic memory-add pipeline
-   (embedding + duplicate detection + KG edges stay on `mem-crud/handle-add`;
-   only the IMemoryStore slot changes — :default in legacy mode, :kanban after
-   the cutover flag flips), then record the movement for wrap harvest. The
-   card triple (:requires, :establishes, :sha) is stored only while the
-   card-triple guards are on (`triple/enabled?`); off, a create writes the
-   same content as before the guards existed. `:phase-agents` is card data
-   and is stored whenever it is valid."
+  "Persist a validated card through the memory write pipeline. The internal
+   binding is not a tool argument; only the kanban path may create cards."
   [{:keys [title] :as params}
    {:keys [eff-dir eff-agent priority status project-id idem-key]}]
-  (let [triple?     (triple/enabled?)
-        content     (create-card-content
-                     {:title title :status status :priority priority
-                      :context (:context params)
-                      :description (create-description params)
-                      :requires (when triple? (:requires params))
-                      :establishes (when triple? (:establishes params))
-                      :sha (when triple? (:sha params))
-                      :phase-agents (phase-agents-param params)
-                      :now (kt/kanban-timestamp)})
-        tags        (create-card-tags status priority project-id
-                                      (create-extra-tags (:tags params))
-                                      (idempotency-tag idem-key))
-        crud-result (mem-crud/handle-add {:type "note"
-                                          :content (json/write-str content)
-                                          :tags tags :directory eff-dir
-                                          :agent_id eff-agent :duration "permanent"
-                                          :knowledge_gaps []
-                                          ;; a retry of a timed-out create names the id the
-                                          ;; timeout error reserved; see handle-add
-                                          :reserved_id (:reserved_id params)
-                                          :store-key (kanban-facade/active-key)})]
+  (let [triple? (triple/enabled?)
+        content (create-card-content
+                 {:title title :status status :priority priority
+                  :context (:context params) :description (create-description params)
+                  :requires (when triple? (:requires params))
+                  :establishes (when triple? (:establishes params))
+                  :sha (when triple? (:sha params))
+                  :phase-agents (phase-agents-param params) :now (kt/kanban-timestamp)})
+        tags (create-card-tags status priority project-id
+                               (create-extra-tags (:tags params))
+                               (idempotency-tag idem-key))
+        crud-result (binding [card-boundary/*kanban-create?* true]
+                      (mem-crud/handle-add {:type "note"
+                                            :content (json/write-str content)
+                                            :tags tags :directory eff-dir
+                                            :agent_id eff-agent :duration "permanent"
+                                            :knowledge_gaps []
+                                            :reserved_id (:reserved_id params)
+                                            :store-key (kanban-facade/active-key)}))]
     (log/info "kanban-create result:" crud-result)
     (if (:isError crud-result)
       crud-result
       (do (track-movement! {:task-id (or (:text crud-result) "unknown")
-                            :title title :from nil :to status
-                            :project-id project-id})
+                            :title title :from nil :to status :project-id project-id})
           {:type "text" :text (:text crud-result)}))))
 
 (defn- create*
@@ -398,7 +389,10 @@
    `coordinator:<session>`); `steal_claim` true takes a card a live foreign
    owner holds. See hive-mcp.tools.kanban.claim."
   [params]
-  {:owner        (swallow/attempt (ctx/current-session-agent-id params))
+  {:owner        (or (when (triple/enabled?)
+                      (when-let [id (ctx/current-verified-caller-id)]
+                        (or (get-in (ctx/current-identity) [:claims :agent-id]) id)))
+                    (swallow/attempt (ctx/current-session-agent-id params)))
    :steal-claim? (contains? #{true "true"} (:steal_claim params))})
 
 (m/=> claim-params [:=> [:cat [:maybe :map]] [:map [:owner [:maybe :string]] [:steal-claim? :boolean]]])

@@ -12,7 +12,9 @@
             [hive-mcp.tools.kanban.update :as update]
             [hive-mcp.tools.memory.crud :as mem-crud]
             [hive-mcp.tools.memory-kanban :as mk]
-            [hive-mcp.vectordb.kanban-facade :as kanban-facade]))
+            [hive-mcp.vectordb.kanban-facade :as kanban-facade]
+            [hive-mcp.context.request :as req]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -30,7 +32,7 @@
               sha         (assoc :sha sha)
               closed-sha  (assoc :closed-sha closed-sha)
               claim       (assoc :claim claim)
-              (seq tags)  (assoc :evidence-by (zipmap tags (repeat "reviewer:9"))))})
+              (seq tags)  (assoc :evidence-by (zipmap tags (repeat {:writer "reviewer:9" :verified? true}))))})
 
 (defn- ports
   "Fake reads: `cards` by id, `evidence` a set of [check sha stamp]."
@@ -41,6 +43,13 @@
                          {:tags [(str "check:" c') (str "sha:" s') (str "stamp:" (name st))]}))})
 
 (def ^:private no-ports (ports {} #{}))
+
+(clojure.test/use-fixtures :each
+  (fn [f]
+    ;; This suite models already-verified memory facts; cryptographic and
+    ;; storage round trips are exercised in triple-provenance-test.
+    (with-redefs [provenance/verified-writer (constantly {:writer "reviewer:9" :verified? true})]
+      (f))))
 
 (deftest declarations-normalize
   (let [c {:requires ["c1" {:card "c2"} {:check "k" :sha "s"} {"check" "j" "sha" "t" "level" "proven"}]
@@ -188,11 +197,16 @@
         (is (= :declaration (:rule (mk/create-triple-refusal {:requires ["dep"]} {:status "todo"} no-ports)))
             "a required card that does not exist is refused in any status")))))
 
+(defn- as-test-reviewer [f]
+  (req/with-request-context {:identity {:verified? true :caller-id "coordinator:9"
+                                        :session-role :coordinator}}
+    (f)))
+
 (deftest a-one-call-close-reads-the-tags-the-update-writes
   ;; `kanban update new_status=done add_tags=[verdict:pass@<sha>]` in ONE call:
   ;; the guard judges the card as the update leaves it, not as it was.
   (let [entry (card "review" :establishes [{:check "review" :kind :verdict}] :sha "s1")
-        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :_caller_id "reviewer:9"
+        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :_caller_id "coordinator:9"
                                             :add-tags add :remove-tags rm}])
         run   (fn [e]
                 (update/update-fx {:kanban/entry entry :kanban/project-id "hive-mcp"
@@ -201,10 +215,12 @@
                                   e))]
     (binding [triple/*enabled?* true]
       (testing "the verdict tag added in the same call is the evidence"
-        (let [fx (run (ev ["verdict:pass@s1"] []))]
+        (let [fx (as-test-reviewer #(run (ev ["verdict:pass@s1"] [])))]
           (is (nil? (:kanban/triple-refused fx)))
           (is (= "done" (get-in fx [:kanban/facade-update :payload :content :status])))
           (is (= "s1" (get-in fx [:kanban/facade-update :payload :content :closed-sha])))
+          (is (= {"verdict:pass@s1" {:writer "coordinator:9" :verified? true :coordinator? true}}
+                 (get-in fx [:kanban/facade-update :payload :content :evidence-by])))
           (is (some #{"verdict:pass@s1"} (get-in fx [:kanban/facade-update :payload :tags])))))
       (testing "a verdict for another sha, or a bare verdict, is still refused"
         (is (= :establishes-evidence (refused (run (ev ["verdict:pass@s2"] [])))))
@@ -232,15 +248,17 @@
                    (fn []
                      (ms/install! (ms/->stub [review]))
                      (binding [triple/*enabled?* on?]
-                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :_caller_id "reviewer:9"
+                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :_caller_id "coordinator:9"
                                                  :directory "/tmp/kanban-triple-test"})))))]
-    (let [ok (close true "verdict:pass@s1")]
+    (let [ok (as-test-reviewer #(close true "verdict:pass@s1"))]
       (is (nil? (:error ok)))
       (is (= "s1" (get-in ok [:ok :kanban/facade-update :payload :content :closed-sha]))))
     (is (= :kanban/triple-refused (:error (close true "verdict:pass@s2"))))
     (let [off (close false "verdict:pass@s2")]
       (is (nil? (:error off)) "off, nothing is guarded")
       (is (nil? (get-in off [:ok :kanban/facade-update :payload :content :closed-sha]))))))
+
+
 
 (deftest off-the-guards-change-nothing
   (binding [triple/*enabled?* false]

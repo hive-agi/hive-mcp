@@ -30,8 +30,8 @@
 
    A tag is evidence only when a writer other than the card's claimant is on
    record for it under content `:evidence-by`; the writers of an update are
-   recorded in the same commit. Memory entries (the run spine) are evidence
-   whoever wrote them.
+   recorded in the same commit. Run-spine memory only counts with a valid
+   server-issued writer record, independently of caller-supplied agent tags.
 
    The three questions of card 20261203195011-1fa40d89 are ruled (decision
    20261219140226-1a2c6438 item 7), each in one named fn: `claim-gated?`,
@@ -43,7 +43,9 @@
             [hive-mcp.tools.kanban.predicates :as pred]
             [hive-mcp.tools.kanban.transitions :as kt]
             [malli.core :as m]
-            [hive-mcp.tools.kanban.triple-attest :as attest]))
+            [hive-mcp.tools.kanban.triple-attest :as attest]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]
+            [hive-mcp.tools.kanban.claim :as claim]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -172,32 +174,30 @@
 (defn evidence-tag? [t] (boolean (seq (tag-facts [t]))))
 
 (defn writer-of
-  "Who writes a kanban event's tags: the transport-stamped caller
-   (`:_caller_id`, else the request context's caller), resolved through the
-   SAME identity the claim holder is written with (`session-agent-id`, then
-   `claim/owner-key`). Never a caller-supplied `agent_id`. nil when no caller
-   is known, so an unattributable write records no writer."
+  "Who writes a kanban event's tags: `attest/caller-of` of the payload, the
+   SAME identity the claim holder is written with. Never a caller-supplied
+   `agent_id`. nil when no caller is known, so an unattributable write records
+   no writer."
   [payload]
-  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))
-        cur     (requiring-resolve 'hive-mcp.context.request/current-caller-id)
-        ses     (requiring-resolve 'hive-mcp.context.request/session-agent-id)
-        keyf    (requiring-resolve 'hive-mcp.tools.kanban.claim/owner-key)
-        caller  (or (present (:_caller_id payload)) (present (cur)))]
-    (when caller
-      (present (keyf (ses nil caller))))))
+  (attest/caller-of payload))
 
 (defn entry-facts
-  "Evidence facts from memory entries tagged `check:C` `sha:S` and optional
-   `stamp:L`."
+  "Facts from signed memory entries tagged `check:C`, `sha:S` and optional
+   `stamp:L`. Duplicate values for a field are ambiguous and fail closed."
   [entries]
   (into []
-        (keep (fn [e]
-                (let [tags (filter string? (:tags e))
-                      pick (fn [p] (some #(when (str/starts-with? % p) (subs % (count p))) tags))
-                      c    (pick "check:")
-                      s    (pick "sha:")]
-                  (when (and c s)
-                    {:check c :sha s :stamp (or (kw (pick "stamp:")) :tested) :source :memory}))))
+        (keep (fn [entry]
+                (let [tags (filter string? (:tags entry))
+                      pick (fn [p] (let [vs (distinct (keep #(when (str/starts-with? % p)
+                                                               (subs % (count p))) tags))]
+                                     (when (next vs) (throw (ex-info "Ambiguous evidence tag" {})))
+                                     (first vs)))]
+                  (when-let [writer (provenance/verified-writer entry)]
+                    (swallow/attempt-ex
+                     (let [c (pick "check:") s (pick "sha:") stamp (pick "stamp:")]
+                       (when (and (not (str/blank? c)) (not (str/blank? s)))
+                         {:check c :sha s :stamp (if (nil? stamp) :tested (or (kw stamp) :unproven))
+                          :source :memory :writer-record writer})))))))
         entries))
 
 (defn- reaches? [stamp level]
@@ -247,15 +247,20 @@
                            []))})
 
 (defn- facts-for
-  "Facts about `checks` on `sha`: the card's attested tag facts (a writer
-   other than the claimant or its lineage is on record, `attest/attested`)
-   plus the memory entries the port answers. Answers {:facts :self-attested}."
+  "Only attested card tags and independently written signed memory facts."
   [entry checks sha {:keys [evidence-entries]}]
-  (let [{:keys [facts self-attested]} (attest/attested (tag-facts (:tags entry))
-                                                       (kt/entry-content entry)
-                                                       (:id entry))]
-    {:facts         (into facts (when sha (mapcat #(entry-facts (evidence-entries % sha)) (distinct checks))))
-     :self-attested self-attested}))
+  (let [content (kt/entry-content entry)
+        holder (or (:owner (claim/claim-of content))
+                   (kt/content-val content :closed-by-claimant nil))
+        task-id (:id entry)
+        tag-result (attest/attested (tag-facts (:tags entry)) content task-id)
+        independent? (fn [{:keys [writer-record]}]
+                       (not (attest/lineage? writer-record holder task-id)))]
+    (update tag-result :facts into
+            (when sha
+              (filter independent?
+                      (mapcat #(entry-facts (evidence-entries % sha))
+                              (distinct checks)))))))
 
 (defn card-evidence
   "{:evidence :missing :basis :self-attested} of a card `entry` on the sha
@@ -264,9 +269,10 @@
   (let [content (kt/entry-content entry)
         est     (establishes-of content)
         basis   (evidence-basis content move-sha)
-        {:keys [facts self-attested]} (if (seq est) (facts-for entry (map :check est) basis ports) {:facts []})]
+        {:keys [facts self-attested unverified-writers]} (if (seq est) (facts-for entry (map :check est) basis ports) {:facts []})]
     (cond-> (assoc (evidence-state est basis facts) :basis basis)
-      (seq self-attested) (assoc :self-attested self-attested))))
+      (seq self-attested) (assoc :self-attested self-attested)
+      (seq unverified-writers) (assoc :unverified-writers unverified-writers))))
 
 (defn- unmet-reason
   "nil when requirement `ref` is met, else why not: :missing (no such card),
@@ -362,15 +368,21 @@
                                      (when (seq (:self-attested ctx))
                                        (str "; " (pr-str (:self-attested ctx))
                                             " were written by the card's claimant or by no recorded writer,"
-                                            " and a claimant cannot attest its own work"))))
-          (seq (:self-attested ctx)) (assoc :self-attested (:self-attested ctx)))))))
+                                            " and a claimant cannot attest its own work"))
+                                     (when (seq (:unverified-writers ctx))
+                                       (str "; unverified writer on " (pr-str (:unverified-writers ctx))
+                                            " (including legacy records); re-attest through a verified kanban update"))))
+          (seq (:self-attested ctx)) (assoc :self-attested (:self-attested ctx))
+          (seq (:unverified-writers ctx)) (assoc :unverified-writers (:unverified-writers ctx)))))))
 
 (defn close-content
-  "Content of a card written into done under the guards: the basis sha is
-   pinned as :closed-sha (Q3). Unchanged when off or with no basis."
+  "Pin the basis and the claimant used for an independently attested close,
+   so subsequent prerequisite reads do not lose the comparison when the
+   active claim is cleared."
   [content ctx]
   (if (and (:enabled? ctx) (:basis ctx))
-    (assoc content :closed-sha (:basis ctx))
+    (cond-> (assoc content :closed-sha (:basis ctx))
+      (:closing-claimant ctx) (assoc :closed-by-claimant (:closing-claimant ctx)))
     content))
 
 ;; -----------------------------------------------------------------------------
@@ -413,7 +425,10 @@
    (if (and entry (enabled?) (relevant? event)) (ctx-for entry event (default-ports)) off-ctx))
   ([entry event ports]
    (if (and entry (enabled?) (relevant? event))
-     (read-ctx (as-written entry event) (:sha (second event)) ports)
+     (let [ctx (read-ctx (as-written entry event) (:sha (second event)) ports)]
+       (assoc ctx :closing-claimant
+              (or (:owner (claim/claim-of (kt/entry-content entry)))
+                  (kt/content-val (kt/entry-content entry) :closed-by-claimant nil))))
      off-ctx)))
 
 (defn- triple-ctx-cofx [coeffects]

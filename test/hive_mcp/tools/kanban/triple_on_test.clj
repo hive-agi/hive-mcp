@@ -7,6 +7,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [hive-mcp.test.stub.memory-store :as ms]
             [hive-mcp.tools.agent.spawn :as spawn]
+            [hive-mcp.context.request :as req]
             [hive-mcp.tools.kanban.events :as events]
             [hive-mcp.tools.kanban.port :as kport]
             [hive-mcp.tools.kanban.triple :as triple]
@@ -18,7 +19,8 @@
             [malli.core :as m]
             [hive-mcp.tools.kanban.requires-check :as rc]
             [taoensso.timbre :as log]
-            [hive-mcp.tools.kanban.schema :as ks]))
+            [hive-mcp.tools.kanban.schema :as ks]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -331,6 +333,11 @@
 ;; N2: evidence the claimant wrote is no evidence
 ;; -----------------------------------------------------------------------------
 
+(clojure.test/use-fixtures :each
+  (fn [f]
+    (with-redefs [provenance/verified-writer (constantly {:writer "reviewer:9" :verified? true})]
+      (f))))
+
 (deftest evidence-counts-only-when-someone-other-than-the-claimant-wrote-it
   (let [est    [{:check "a" :kind nil :level :tested}]
         judge  (fn [e] (:evidence (triple/card-evidence e "s1" (ports {}))))]
@@ -340,7 +347,7 @@
                               :evidence-by {"evidence:a@s1" "coordinator:holder"})))
         "the claimant's own tag is no evidence")
     (is (= :all (judge (card "x" "review" :establishes est :claim held :tags ["evidence:a@s1"]
-                             :evidence-by {"evidence:a@s1" "reviewer:9"}))))
+                             :evidence-by {"evidence:a@s1" {:writer "reviewer:9" :verified? true}}))))
     (is (= :all (:evidence (triple/card-evidence (card "x" "review" :establishes est :claim held)
                                                  "s1" (ports {} #{["a" "s1"]}))))
         "an evidence memory (the run spine) counts"))
@@ -370,11 +377,13 @@
             (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))
             (is (= ["verdict:pass@s1"] (get-in fx [:kanban/triple-refused :self-attested])))))
         (testing "a caller who is someone else closes the card and is recorded"
-          (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
-                                         :add-tags ["verdict:pass@s1"]
-                                         :_caller_id "reviewer:9"}])]
+          (let [fx (req/with-request-context {:identity {:verified? true :caller-id "coordinator:9"
+                                                            :session-role :coordinator}}
+                     (run [:kanban/update {:task-id "x" :new-status "done"
+                                           :add-tags ["verdict:pass@s1"]
+                                           :_caller_id "coordinator:9"}]))]
             (is (nil? (:kanban/triple-refused fx)))
-            (is (= {"verdict:pass@s1" "reviewer:9"}
+            (is (= {"verdict:pass@s1" {:writer "coordinator:9" :verified? true :coordinator? true}}
                    (get-in fx [:kanban/facade-update :payload :content :evidence-by]))))))))
   (testing "a ling the holder spawned is the claimant's lineage and attests nothing (F1)"
     (binding [triple/*enabled?* true]
@@ -398,6 +407,97 @@
                                 :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)]
         (is (nil? (get-in fx [:kanban/facade-update :payload :content :evidence-by])))))))
 
+(deftest a-caller-id-param-cannot-beat-a-verified-caller
+  ;; R1: _caller_id is a tool argument; a verified request identity or the
+  ;; request context's caller wins over it.
+  (let [e   (card "x" "review" :establishes [{:check "review" :kind :verdict}] :sha "s1" :claim held)
+        run (fn [ev]
+              (binding [triple/*enabled?* true]
+                (update/update-fx {:kanban/entry e :kanban/project-id "p" :kanban/claim-ctx {}
+                                   :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)))]
+    (testing "a verified holder cannot be spoofed away by a _caller_id param"
+      (req/with-request-context {:caller-id "coordinator:holder"
+                                 :identity {:verified? true :caller-id "coordinator:holder"}}
+        (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
+                                       :add-tags ["verdict:pass@s1"]
+                                       :_caller_id "coordinator:9"}])]
+          (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))
+          (is (= ["verdict:pass@s1"] (get-in fx [:kanban/triple-refused :self-attested])))
+          (is (= "coordinator:holder" (triple/writer-of {:_caller_id "coordinator:9"}))))))
+    (testing "a verified non-holder cannot be spoofed into attesting as the holder"
+      (req/with-request-context {:caller-id "coordinator:9"
+                                 :identity {:verified? true :caller-id "coordinator:9" :session-role :coordinator}}
+        (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
+                                       :add-tags ["verdict:pass@s1"]
+                                       :_caller_id "coordinator:holder"}])]
+          (is (nil? (:kanban/triple-refused fx)))
+          (is (= {"verdict:pass@s1" {:writer "coordinator:9" :verified? true :coordinator? true}}
+                 (get-in fx [:kanban/facade-update :payload :content :evidence-by]))))))
+    (testing "the request context caller beats the param too (unverified context)"
+      (req/with-request-context {:caller-id "coordinator:holder"}
+        (let [fx (run [:kanban/update {:task-id "x" :new-status "done"
+                                       :add-tags ["verdict:pass@s1"]
+                                       :_caller_id "coordinator:9"}])]
+          (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule]))))))
+    (testing "weaken-refusal: a claimant's _caller_id cannot hide behind a verified identity"
+      (binding [triple/*enabled?* true]
+        (let [x (card "x" "review" :establishes ["a"] :claim held)]
+          (req/with-request-context {:caller-id "coordinator:holder"
+                                     :identity {:verified? true :caller-id "coordinator:holder"}}
+            (is (= :establishes-weakened
+                   (:rule (decl/weaken-refusal x {:task-id "x" :_caller_id "coordinator:9"}
+                                               {:establishes []}))))
+            (is (= "coordinator:holder"
+                   (triple/writer-of {:_caller_id "coordinator:9"})))))))))
+
+(deftest a-lings-recorded-lineage-still-refuses-done-after-it-is-unregistered
+  ;; R2: the lineage is recorded at write time; the judge reads the record, so
+  ;; removing the registry row after the write changes nothing.
+  (binding [triple/*enabled?* true]
+    (let [row   (atom {:slave/id "ling-worker" :slave/kanban-task-id "x"
+                       :slave/parent "coordinator:holder"
+                       :slave/spawned-by "coordinator:holder"})
+          e     (card "x" "review" :establishes [{:check "review" :kind :verdict}] :sha "s1" :claim held)
+          write (fn [ev]
+                  (req/with-request-context {:identity {:caller-id "ling-worker" :verified? true}}
+                    (update/update-fx {:kanban/entry e :kanban/project-id "p" :kanban/claim-ctx {}
+                                       :kanban/triple-ctx (triple/ctx-for e ev (ports {}))} ev)))]
+      (with-redefs [attest/slave-row (fn [id] (when (= "ling-worker" id) @row))]
+        (testing "a ling writes the verdict tag: the lineage is recorded, the tag counts for nothing"
+          (let [fx    (write [:kanban/update {:task-id "x" :new-status "review"
+                                              :add-tags ["verdict:pass@s1"]
+                                              :_caller_id "ling-worker" :agent-id "ling-worker"}])
+                by    (get-in fx [:kanban/facade-update :payload :content :evidence-by])]
+            (is (= {"verdict:pass@s1" {:writer "ling-worker" :verified? true
+                                       :parent "coordinator:holder"
+                                       :spawned-by "coordinator:holder"
+                                       :kanban-task-id "x"}}
+                   by))))
+        (testing "a spawned writer with no registry row at write time is unattributable"
+          (reset! row nil)
+          (let [fx (write [:kanban/update {:task-id "x" :new-status "review"
+                                           :add-tags ["verdict:pass@s1"]
+                                           :_caller_id "ling-worker"}])]
+            (is (= {"verdict:pass@s1" {:writer "ling-worker" :unattributable? true}}
+                   (get-in fx [:kanban/facade-update :payload :content :evidence-by]))))))
+      (testing "after the registry row is gone, the recorded lineage still refuses done"
+        (reset! row nil)
+        (with-redefs [attest/slave-row (fn [_] nil)]
+          (let [written (card "x" "review" :establishes [{:check "review" :kind :verdict}] :sha "s1"
+                              :claim held :tags ["verdict:pass@s1"]
+                              :evidence-by {"verdict:pass@s1" {:writer "ling-worker" :verified? true
+                                                               :parent "coordinator:holder"
+                                                               :spawned-by "coordinator:holder"
+                                                               :kanban-task-id "x"}})
+                ev      [:kanban/move {:task-id "x" :new-status "done"}]
+                fx      (events/move-fx {:kanban/entry written :kanban/project-id "p" :kanban/claim-ctx {}
+                                         :kanban/triple-ctx (triple/ctx-for written ev (ports {}))} ev)]
+            (is (= :establishes-evidence (get-in fx [:kanban/triple-refused :rule])))
+            (is (= ["verdict:pass@s1"] (get-in fx [:kanban/triple-refused :self-attested]))))))
+      (testing "a nil task-id never matches a nil kanban-task-id (nit)"
+        (is (false? (attest/lineage? {:writer "ling-other" :kanban-task-id nil} "coordinator:holder" nil)))
+        (is (true? (attest/lineage? {:writer "ling-other" :kanban-task-id "x"} "coordinator:holder" "x")))))))
+
 ;; -----------------------------------------------------------------------------
 ;; The done path hive-knowledge takes, and the update sha (M3b)
 ;; -----------------------------------------------------------------------------
@@ -413,7 +513,7 @@
         (is (= "review" (status-of store "x")))))))
 
 (deftest update-judges-a-done-move-on-the-sha-it-names
-  (let [e (card "x" "review" :establishes ["a"] :tags ["evidence:a@s7"] :evidence-by {"evidence:a@s7" "reviewer:9"})]
+  (let [e (card "x" "review" :establishes ["a"] :tags ["evidence:a@s7"] :evidence-by {"evidence:a@s7" {:writer "reviewer:9" :verified? true}})]
     (binding [triple/*enabled?* true]
       (let [ev [:kanban/update {:task-id "x" :new-status "done" :title "t2" :sha "s7"}]
             fx (update/update-fx {:kanban/entry e :kanban/project-id "p" :kanban/claim-ctx {}

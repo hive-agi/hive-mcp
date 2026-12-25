@@ -292,7 +292,8 @@
     [:map [:refused [:= true]]
      [:rule [:enum :requires-met :establishes-evidence :declaration]]
      [:task-id :any] [:path :keyword] [:message :string]
-     [:problems {:optional true} [:vector :map]]]]])
+     [:problems {:optional true} [:vector :map]]
+     [:unverified-writers {:optional true} [:vector :string]]]]])
 
 (def RequiresHeld
   "Effect map of a requires check that had nothing to change."

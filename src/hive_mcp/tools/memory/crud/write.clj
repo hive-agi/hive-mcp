@@ -33,7 +33,9 @@
             [malli.core :as m]
             [hive-mcp.memory.write-latency :as write-latency]
             [hive-mcp.resilience.swallow :as swallow]
-            [hive-dsl.result :as r]))
+            [hive-dsl.result :as r]
+            [hive-mcp.tools.memory.card-boundary :as card]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 
 (def ^:const ^:private memory-write-timeout-ms
   "Timeout budget for a single memory write (Chroma add + KG tx + fetch).
@@ -858,9 +860,12 @@
    over budget answers an error naming that stage."
   [{:keys [type content tags duration directory agent_id
            kg_implements kg_supersedes kg_depends_on kg_refines abstraction_level
-           knowledge_gaps store-key progress reserved_id entry-id]
+           knowledge_gaps store-key progress reserved_id entry-id kanban-create?]
     :or   {store-key :default}}]
-  (let [tags-vec (coerce-vec! tags :tags [])
+  (let [tags-vec (into [] (provenance/strip-records (coerce-vec! tags :tags [])))
+        _ (when-not kanban-create?
+            (when-let [refusal (card/refusal {:type type :content content :tags tags-vec})]
+              (throw (ex-info refusal {:type :card-write-refused}))))
         kg-vecs {:kg-implements-vec (coerce-vec! kg_implements :kg_implements [])
                  :kg-supersedes-vec (coerce-vec! kg_supersedes :kg_supersedes [])
                  :kg-depends-on-vec (coerce-vec! kg_depends_on :kg_depends_on [])
@@ -899,7 +904,9 @@
                                         (mem-proto/find-duplicate store type content-hash
                                                                   {:project-id project-id}))))]
         (if existing
-          (let [merged-tags (dedup-merged-tags (:tags existing) tags-with-scope)
+          (let [_ (when-let [refusal (card/refusal existing)]
+                    (throw (ex-info refusal {:type :card-write-refused})))
+                merged-tags (dedup-merged-tags (:tags existing) tags-with-scope)
                 updated (run-stage! progress :dedup-update
                                     #(with-stage-resilience
                                        (mem-proto/update-entry! store (:id existing) {:tags merged-tags})))]
@@ -910,7 +917,11 @@
             (mcp-json (fmt/entry->receipt updated)))
           (let [_ (when (= type "plan") (validate-plan-gate! content))
                 _ (when (= type "role") (validate-role-gate! content))
-                entry-ctx {:type type :content content :tags-with-scope tags-with-scope
+                record (when-not kanban-create?
+                         (provenance/mint-tag {:id entry-id :project-id project-id
+                                               :content content :tags tags-with-scope}))
+                entry-ctx {:type type :content content
+                           :tags-with-scope (cond-> tags-with-scope record (conj record))
                            :content-hash content-hash :duration-str duration-str
                            :expires expires :project-id project-id
                            :abstraction-level abstraction-level
@@ -981,7 +992,8 @@
                           (:reserved_id args)
                           (mem-proto/generate-id))
             _ (swap! progress assoc :reserved-id reserved-id)
-            args (assoc args :progress progress :entry-id reserved-id)
+            args (assoc args :progress progress :entry-id reserved-id
+                        :kanban-create? card/*kanban-create?*)
             ;; Only this (the caller's) thread records, once, after await!
             ;; answered: the outcome is decided by what await! returned, so a
             ;; worker interrupted by the timeout can never record :error over
@@ -994,11 +1006,10 @@
                                                 :outcome  outcome})))
             result (*await-write!*
                     (or *write-pool* (pool/memory-pool))
-                    (let [budgets *stage-budgets-ms*]
-                      #(binding [*stage-budgets-ms* budgets
-                                 write-latency/*embed-ms* embed-ms]
-                         (try (do-add! args)
-                              (catch Throwable t {::caught t}))))
+                    (bound-fn []
+                      (binding [write-latency/*embed-ms* embed-ms]
+                        (try (do-add! args)
+                             (catch Throwable t {::caught t}))))
                     {:timeout-ms timeout-ms
                      :fallback   timeout-sentinel
                      :name       "memory-add"})]
@@ -1017,7 +1028,7 @@
           (do (record! (if (:isError result) :error :ok))
               result))))
     (catch clojure.lang.ExceptionInfo e
-      (if (#{:coercion-error :embedding-too-long :plan-gate-rejected :role-gate-rejected} (:type (ex-data e)))
+      (if (#{:coercion-error :embedding-too-long :plan-gate-rejected :role-gate-rejected :card-write-refused} (:type (ex-data e)))
         (mcp-error (.getMessage e))
         (throw e)))))
 
