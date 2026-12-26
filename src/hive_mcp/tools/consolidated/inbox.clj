@@ -200,18 +200,18 @@
 (declare presence-ttl-ms)
 
 (defn- send-to-inbox [conn to body from meta msg-id]
-  ;; reach is read BEFORE the publish: a fast listener would already
-  ;; have woken a parked wait, and the answer would say :live
-  (let [reach   (mailbox/reach-of (or (inbox/safe-encode-inbox-id to) to))
+  (let [reach (mailbox/reach-of (or (inbox/safe-encode-inbox-id to) to))
         receipt (inbox/send! conn (cond-> {:to to :body body :from from}
                                     (map? meta) (assoc :meta meta)
-                                    (blank->nil msg-id) (assoc :id msg-id)))]
-    (assoc receipt
-           :reach reach
-           :expect (case reach
-                     :parked      "the target is parked in a wait: it is woken now and handed this message"
-                     :live        "the target session is bound: its next hive tool call carries this message in an ---INBOX--- block"
-                     :stored-only "no listener in this host: stored in HIVE_INBOX until the target binds (its next call) or reads it"))))
+                                    (blank->nil msg-id) (assoc :id msg-id)))
+        check (str " Client display is not confirmed. Check attachment with `swarm inbox status inbox="
+                   (:to receipt) " seq=" (:seq receipt) "`.")]
+    (assoc receipt :reach reach
+           :expect (str (case reach
+                          :parked "The target has a parked wait; published mail can wake it."
+                          :live "The target has a listener; mail can ride an ---INBOX--- block or be read separately."
+                          :stored-only "No listener in this host; mail is stored until the target binds or reads it.")
+                        check))))
 
 (defn handle-send
   "Publish `body` (alias `message`) to inbox `to`, or resolve a project owner with `to_owner`."
@@ -266,7 +266,29 @@
 (defn- truthy? [v]
   (or (true? v) (and (string? v) (contains? #{"true" "yes" "1"} (str/lower-case (str/trim v))))))
 
-(defn handle-read
+(defn- sequence-query [verb params f]
+  (need-inbox verb params
+              (fn [id]
+                (let [s (parse-long (str (:seq params)))]
+                  (if (and s (pos? s))
+                    (f id s)
+                    (mcp-error "inbox: seq must be a positive integer"))))))
+
+(defn- read-sequence [params]
+  (sequence-query "read" params
+                  (fn [id s]
+                    (let [caller (or (request/current-caller-id) (:_caller_id params))]
+                      (cond
+                        (not= id (mailbox/inbox-of-caller caller))
+                        (mcp-error "inbox read: seq recovery is only available to the receiving session")
+
+                        :else
+                        (if-let [mail (mailbox/read-by-seq! id s)]
+                          (mcp-json {:inbox id :via "session-mailbox"
+                                     :messages [(mailbox/mail->wire mail)]})
+                          (mcp-error "inbox read: sequence not in this host's pending or recent mailbox")))))))
+
+(defn- read-next
   "Pull and ack up to `n` messages; `wait_ms` long-polls for the first one.
    An inbox bound to a session listener (hive-mcp.nats.session-mailbox) is
    read from that mailbox instead, so a message is handed over once across
@@ -292,7 +314,12 @@
                     #(inbox/read! % id {:n (->int (or (:n params) (:limit params)))
                                         :wait-ms (->int (or (:wait_ms params) (:wait-ms params)))}))))))
 
-(defn handle-status
+(defn handle-read
+  "Drain pending mail, include recent full hand-offs, or recover one full message by seq."
+  [params]
+  (if (contains? params :seq) (read-sequence params) (read-next params)))
+
+(defn- cursor-status
   "One inbox's cursor, or every armed inbox when none is named, with the
    sense republisher's state (bindings, counts, degraded?)."
   [params]
@@ -304,6 +331,13 @@
                                            (inbox/safe-encode-inbox-id id)))
                            (some-> (inbox/safe-encode-inbox-id id) mailbox/status)
                            (assoc :binding (mailbox/status (inbox/safe-encode-inbox-id id)))))))
+
+(defn handle-status
+  "Report the cursor, or this host's attachment evidence for a single sequence."
+  [params]
+  (if (contains? params :seq)
+    (sequence-query "status" params #(mcp-json (mailbox/delivery-status %1 %2)))
+    (cursor-status params)))
 
 (def ^:private presence-ttl-ms (* 15 60 1000))
 (defn handle-who
@@ -352,6 +386,7 @@
                               "msg_id"  {:type "string" :description "[send] Idempotency id; a resend inside 2 min is stored once"}
                               "n"       {:type "integer" :description "[read] Max messages (default 10, max 256)"}
                               "wait_ms" {:type "integer" :description "[read] Long-poll for the first message, ms (max 30000)"}
+                              "seq"     {:type "integer" :description "[status/read] Stream sequence from a send receipt. Status shows this host's attachment evidence; read recovers the whole message without draining the inbox."}
                               "recent"  {:type "boolean" :description "[read] Also return the last messages already delivered to your session (piggyback, ss wait or read), flagged with who took them"}
                               "project" {:type "string" :description "[who] Filter coordinators by project id or scope tag"}
                               "query"   {:type "string" :description "[who] Case-insensitive substring in title, owned projects or inbox"}

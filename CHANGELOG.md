@@ -67,6 +67,11 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- Inbox mail stays pending when its block does not fit a tool answer. An
+  oversized message is identified by sequence with instructions to recover
+  it whole using `swarm inbox read inbox=… seq=…`. Send receipts point to
+  `swarm inbox status inbox=… seq=…`, which reports this host's attachment
+  evidence, not whether the client displayed the answer.
 - A ling with a limited grant could spawn an unrestricted child by naming
   another agent as `parent`. The child's grant, `max_depth` and `may_spawn`
   now follow the agent that asked for the spawn (`:slave/spawned-by`), at spawn

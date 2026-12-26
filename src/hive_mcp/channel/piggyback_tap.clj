@@ -81,89 +81,48 @@
 (m/=> format-block [:=> [:cat :string :any] [:maybe :string]])
 
 (defn drain-all!
-  "Drain all 5 piggyback channels for an agent.
-
-   Arguments:
-   - agent-id:   The ling identity (e.g. \"ling-xyz\")
-   - project-id: Project scope string (e.g. \"hive-mcp\"), or nil for global
-   - ctx:        Drain ctx forwarded to the MEMORY channel, or nil for FIFO
-
-   Channels (in render order):
-     1. TOOLRESULT: async completion results
-     2. MEMORY: axioms, conventions, enrichment batches
-     3. INBOX: per-agent conversation envelopes (tell/ask/respond)
-     4. Catchup enrichment blocks
-     5. HIVEMIND: agent shouts
-
-   Returns a string of concatenated delimited blocks, or nil if all channels empty.
-   Designed to be appended to tool observation text in the agentic loop."
+  "Drain piggyback channels for an agent into delimited observation text.
+   Contributed blocks with attachment callbacks are committed only when the
+   observation is assembled. Returns nil if every channel is empty."
   ([agent-id project-id] (drain-all! agent-id project-id nil))
   ([agent-id project-id ctx]
    (try
-     (let [caller-id agent-id  ; for session-scoped channels (async, memory, catchup)
-
-           ;; 1. Async results
+     (let [caller-id agent-id
            async-drain (async-buf/drain! caller-id)
-
-           ;; 2. Memory entries
            memory-drain (drain-memory-piggyback caller-id ctx)
-
-           ;; 3. Conversation inbox (per-agent)
            inbox-drain (try (conv-inbox/drain! agent-id)
                             (catch Exception e
-                              (log/debug "piggyback-tap: inbox drain failed:"
-                                         (.getMessage e))
+                              (log/debug "piggyback-tap: inbox drain failed:" (.getMessage e))
                               nil))
-
-           ;; 4. Contributed :block/* emitters: the MCP lane's render and
-           ;; budget (blocks/render-on-lane), keyed by this ling's own id.
-           extra-blocks (blocks/render-on-lane :headless
-                                               {:caller-id caller-id
-                                                :cues (:tokens ctx)})
-
-           ;; 5. Catchup enrichment blocks
+           extra-blocks (binding [blocks/*stage-attachments?* true]
+                          (blocks/render-on-lane :headless
+                                                 {:caller-id caller-id :cues (:tokens ctx)}))
            catchup-blocks (drain-catchup-piggyback caller-id)
-
-           ;; 5. Hivemind (project-scoped cursor, session-scoped global cursor)
            hm-caller (ctx-id/parse-caller-id agent-id)
            hm-scope (ctx-id/parse-project-scope project-id)
            hm-agent-id (ctx-id/make-piggyback-agent-id hm-caller hm-scope)
            hm-project-id (ctx-id/project-scope-string hm-scope)
            hivemind-msgs (drain-hivemind-piggyback hm-agent-id hm-project-id
                                                    (ctx-id/caller-id-string hm-caller))
-
-           ;; Build concatenated blocks
-           blocks (cond-> []
-                    async-drain
-                    (conj (format-block "TOOLRESULT" (pr-str async-drain)))
-
-                    memory-drain
-                    (conj (format-block "MEMORY" (pr-str memory-drain)))
-
-                    inbox-drain
-                    (conj (format-block "INBOX" (pr-str inbox-drain)))
-
-                    (seq extra-blocks)
-                    (into (for [[tag body] extra-blocks] (format-block tag body)))
-
-                    (seq catchup-blocks)
-                    (into (for [[tag body] catchup-blocks]
-                            (format-block
-                             (clojure.string/upper-case (name tag))
-                             (if (string? body) body (pr-str body)))))
-
-                    (seq hivemind-msgs)
-                    (conj (format-block "HIVEMIND" (pr-str hivemind-msgs))))]
-
-       (when (seq blocks)
-         (let [result (apply str blocks)]
-           (log/debug "piggyback-tap: drained for" agent-id
-                      {:async? (some? async-drain)
-                       :memory? (some? memory-drain)
-                       :inbox? (some? inbox-drain)
-                       :catchup? (some? (seq catchup-blocks))
-                       :hivemind? (some? (seq hivemind-msgs))})
-           result)))
+           prefix (cond-> []
+                    async-drain (conj (format-block "TOOLRESULT" (pr-str async-drain)))
+                    memory-drain (conj (format-block "MEMORY" (pr-str memory-drain)))
+                    inbox-drain (conj (format-block "INBOX" (pr-str inbox-drain))))
+           suffix (cond-> (mapv (fn [[tag body]]
+                                  (format-block (clojure.string/upper-case (name tag)) body))
+                                catchup-blocks)
+                    (seq hivemind-msgs) (conj (format-block "HIVEMIND" (pr-str hivemind-msgs))))
+           formatted (mapv (fn [[tag body :as block]] [block (format-block tag body)]) extra-blocks)
+           middle (keep (fn [[block text]] (when (blocks/attach! block) text)) formatted)
+           result (apply str (concat prefix middle suffix))]
+       (when (seq result)
+         (log/debug "piggyback-tap: drained for" agent-id
+                    {:async? (some? async-drain)
+                     :memory? (some? memory-drain)
+                     :inbox? (some? inbox-drain)
+                     :catchup? (boolean (seq catchup-blocks))
+                     :hivemind? (boolean (seq hivemind-msgs))})
+         result))
      (catch Exception e
        (log/warn "piggyback-tap: drain-all! failed:" (.getMessage e))
        nil))))

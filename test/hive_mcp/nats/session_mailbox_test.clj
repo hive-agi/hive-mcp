@@ -10,6 +10,8 @@
             [hive-mcp.nats.inbox :as inbox-store]
             [hive-mcp.tools.consolidated.inbox :as tool]
             [hive-mcp.nats.session-mailbox :as mb]
+            [hive-mcp.server.routes.identity :as identity]
+            [hive-mcp.server.routes.middleware :as middleware]
             [hive-mcp.spi.session :as session]
             [malli.instrument :as mi]))
 
@@ -137,17 +139,23 @@
 
 (deftest a-parked-wait-is-woken-by-a-send
   (session/record-session-start! caller)
-  (let [t0     (System/currentTimeMillis)
-        parked (future (mb/park-for-caller! caller 5000))]
-    (loop [n 0] (when (and (< n 200) (not= :parked (mb/reach-of inbox)))
-                  (Thread/sleep 5) (recur (inc n))))
-    (is (= :parked (mb/reach-of inbox)) "a sender sees the target parked")
-    (send! "wake up")
-    (is (true? (deref parked 2000 ::timeout)))
-    (is (< (- (System/currentTimeMillis) t0) 2000) "woken, not run to its 5 s timeout")
-    (let [got (mb/take-for-caller! caller)]
-      (is (= ["wake up"] (mapv #(get % "body") got)))
-      (is (= inbox (get (first got) "inbox")))))
+  (let [box-state @#'mb/mailboxes*
+        ready (promise)]
+    (add-watch box-state ::park-ready
+               (fn [_ _ _ boxes]
+                 (when (pos? (get-in boxes [inbox :parked] 0)) (deliver ready true))))
+    (let [parked (future (mb/park-for-caller! caller 10000))]
+      (try
+        (is (= true (deref ready 2000 ::timeout)))
+        (is (= :parked (mb/reach-of inbox)))
+        (send! "wake up")
+        (is (= true (deref parked 2000 ::timeout)))
+        (let [got (mb/take-for-caller! caller)]
+          (is (= ["wake up"] (mapv #(get % "body") got)))
+          (is (= inbox (get (first got) "inbox"))))
+        (finally
+          (remove-watch box-state ::park-ready)
+          (future-cancel parked)))))
   (is (nil? (inbox-block caller)) "what the wait took is not piggybacked again"))
 
 (deftest exactly-once-across-wait-piggyback-and-read
@@ -175,11 +183,125 @@
         (@h {:seq 9 :id "m-9" :from "x" :body "dup" :ts 1})
         (is (= 1 (count (:mail (mb/take! inbox :read)))))))))
 
+(defn- receipt [s]
+  (with-redefs [hive-mcp.tools.consolidated.inbox/connection (constantly nil)]
+    (let [r (tool/handle-status {:inbox inbox :seq s})]
+      (when-not (:isError r) (json/read-str (:text r) :key-fn keyword)))))
+
+(deftest two-long-messages-wait-for-whole-answers
+  (session/record-session-start! caller)
+  (let [a (str (apply str (repeat 1500 "a")) "a-end")
+        b (str (apply str (repeat 1500 "b")) "b-end")
+        ctx {:caller-id caller}]
+    (send! a)
+    (send! b)
+    (is (empty? (blocks/render ctx 100)) "neither fits this answer")
+    (is (empty? (mb/recent inbox)) "deferral is not delivery")
+    (is (= 2 (:pending (mb/status inbox))))
+    (let [body (some (fn [[tag body]] (when (= "INBOX" tag) body))
+                     (blocks/render ctx 2200))]
+      (is (str/includes? body a) "take just the message that fits")
+      (is (not (str/includes? body "b-end"))))
+    (is (= [1] (mapv :seq (mb/recent inbox))))
+    (is (= "waiting" (:state (receipt 2))))
+    (is (str/includes? (inbox-block caller) b))
+    (is (= [1 2] (mapv :seq (mb/recent inbox))))))
+
+(deftest failed-mcp-answer-construction-leaves-mail-pending
+  (session/record-session-start! caller)
+  (let [handler (middleware/wrap-handler-piggybacks
+                 (constantly [{:type "text" :text "answer"}]) "test")
+        args {:_caller_id caller}]
+    (send! "whole at the end")
+    (with-redefs [identity/wrap-piggyback (fn [& _] (throw (ex-info "no answer" {})))]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no answer" (handler args))))
+    (is (= "waiting" (:state (receipt 1))))
+    (is (empty? (mb/recent inbox)))
+    (let [answer (apply str (map :text (handler args)))]
+      (is (str/includes? answer "---INBOX---"))
+      (is (str/includes? answer "whole at the end"))
+      (is (= "attached-whole" (:state (receipt 1)))))))
+
+(deftest oversized-mail-is-noticed-by-id-and-readable-whole
+  (session/record-session-start! caller)
+  (let [body (apply str (repeat 4200 "x"))]
+    (send! body)
+    (send! "next")
+    (let [block (inbox-block caller)]
+      (is (str/includes? block "m-1"))
+      (is (str/includes? block (str "swarm inbox read inbox=" inbox " seq=1")))
+      (is (not (str/includes? block "...[truncated]"))))
+    (is (= [2] (mapv :seq (mb/recent inbox))))
+    (is (= "attached-cut" (:state (receipt 1))))
+    (is (:isError (tool/handle-read {:inbox inbox :seq 1 :_caller_id "coordinator:deadbeef"})))
+    (is (= 1 (:pending (mb/status inbox))))
+    (send! "unrelated")
+    (let [reply (tool/handle-read {:inbox inbox :seq "1" :_caller_id caller})]
+      (is (= [body] (mapv :body (:messages (json/read-str (:text reply) :key-fn keyword))))))
+    (is (= 1 (:pending (mb/status inbox))) "only the requested sequence was taken")
+    (is (= "attached-cut" (:state (receipt 1))) "the cut receipt survives recovery")
+    (is (= "read" (:reader (receipt 1))))
+    (is (str/includes? (inbox-block caller) "unrelated"))))
+
+(deftest a-dropped-answer-does-not-prove-client-display
+  (session/record-session-start! caller)
+  (let [s (send! "recover me")]
+    (inbox-block caller) ; simulate the client discarding the returned answer
+    (let [state (receipt s)]
+      (is (= "attached-whole" (:state state)))
+      (is (= caller (:session state)))
+      (is (= 42 (:attached-at state)))
+      (is (false? (:client-display-confirmed? state))))
+    (let [r (tool/handle-read {:inbox inbox :recent true})
+          result (json/read-str (:text r) :key-fn keyword)]
+      (is (= [] (:messages result)))
+      (is (= [[s "recover me" "piggyback"]]
+             (mapv (juxt :seq :body :delivered-by) (:recent result)))))))
+
+(deftest a-timed-out-lane-does-not-mark-a-block-delivered
+  (session/record-session-start! caller)
+  (let [entered (promise)
+        release (promise)
+        finished (promise)
+        render blocks/render
+        ctx {:caller-id caller}]
+    (send! "still waiting")
+    (try
+      (with-redefs [blocks/lane-deadline-ms 0
+                    blocks/render (fn [& args]
+                                    (deliver entered true)
+                                    @release
+                                    (try (apply render args)
+                                         (finally (deliver finished true))))]
+        (is (= [] (blocks/render-on-lane :headless ctx)))
+        (is (= true (deref entered 2000 ::timeout)))
+        (deliver release true)
+        (is (= true (deref finished 2000 ::timeout)))
+        (is (empty? (mb/recent inbox)))
+        (is (= 1 (:pending (mb/status inbox)))))
+      (finally (deliver release true)))
+    (is (str/includes? (inbox-block caller) "still waiting"))))
+
+(deftest a-shared-inbox-keeps-its-listener-and-names-the-receiving-lane
+  (let [other (str caller "-second-lane")]
+    (session/record-session-start! caller)
+    (session/record-session-start! other)
+    (is (= 1 @(:consumes *broker*)))
+    (send! "shared")
+    (is (str/includes? (inbox-block other) "shared"))
+    (is (nil? (inbox-block caller)))
+    (is (= other (:session (receipt 1))))
+    (is (true? (session/record-session-end! other :disconnect)))
+    (is (= :live (mb/reach-of inbox)))
+    (send! "after disconnect")
+    (is (str/includes? (inbox-block caller) "after disconnect"))
+    (is (= caller (:session (receipt 2))))))
+
 (deftest a-large-backlog-is-split-across-calls
   (session/record-session-start! caller)
   (dotimes [i 5] (send! (apply str i (repeat 1200 "x"))))
   (let [b1 (inbox-block caller)]
-    (is (re-find #"more on your next call" b1))
+    (is (re-find #"more waiting" b1))
     (is (<= (count b1) blocks/max-body-chars) "never truncated by the renderer"))
   (loop [n 0] (when (and (< n 10) (inbox-block caller)) (recur (inc n))))
   (is (= 5 (count (mb/recent inbox))) "every message delivered, none twice"))
@@ -212,29 +334,22 @@
       (json/read-str (:text r) :key-fn keyword))))
 
 (deftest inbox-send-answers-what-the-sender-can-expect
-  (testing "stored-only: no listener for the target in this host"
-    (let [a (send-answer {:to "coordinator:ef0b5cd5" :body "hello" :from "me"})]
-      (is (= "stored-only" (:reach a)))
-      (is (= inbox (:to a)) "the colon spelling is encoded")
-      (is (str/includes? (:expect a) "until the target binds"))))
-  (testing "live: the target session is bound"
-    (session/record-session-start! caller)
-    (let [a (send-answer {:to inbox :body "next call" :from "me"})]
-      (is (= "live" (:reach a)))
-      (is (str/includes? (:expect a) "---INBOX---")))
-    (is (str/includes? (inbox-block caller) "next call")))
-  (testing "parked: a wait is woken now"
-    (let [parked (future (mb/park-for-caller! caller 5000))]
-      (loop [n 0] (when (and (< n 200) (not= :parked (mb/reach-of inbox)))
-                    (Thread/sleep 5) (recur (inc n))))
-      (let [a (send-answer {:to inbox :body "wake" :from "me"})]
-        (is (= "parked" (:reach a)))
-        (is (str/includes? (:expect a) "woken now")))
-      (is (true? (deref parked 2000 ::timeout)))))
-  (testing "the receipt rides along"
-    (let [a (send-answer {:to "coordinator-deadbeef" :message "alias" :from "me"})]
-      (is (= #{:id :to :subject :seq :duplicate? :reach :expect} (set (keys a))))
-      (is (false? (:duplicate? a))))))
+  (let [a (send-answer {:to caller :body "hello" :from "me"})]
+    (is (= "stored-only" (:reach a)))
+    (is (= inbox (:to a)))
+    (is (str/includes? (:expect a) "until the target binds")))
+  (session/record-session-start! caller)
+  (let [a (send-answer {:to inbox :body "next call" :from "me"})]
+    (is (= "live" (:reach a)))
+    (is (str/includes? (:expect a) "---INBOX---"))
+    (is (str/includes? (:expect a) "Client display is not confirmed"))
+    (is (str/includes? (:expect a) (str "seq=" (:seq a))))
+    (is (= "waiting" (:state (receipt (:seq a)))))
+    (is (str/includes? (inbox-block caller) "next call"))
+    (is (= "attached-whole" (:state (receipt (:seq a))))))
+  (let [a (send-answer {:to "coordinator-deadbeef" :message "alias" :from "me"})]
+    (is (= #{:id :to :subject :seq :duplicate? :reach :expect} (set (keys a))))
+    (is (false? (:duplicate? a)))))
 
 (deftest an-unknown-target-is-stored-only
   (is (= :stored-only (mb/reach-of "coordinator-deadbeef")))
