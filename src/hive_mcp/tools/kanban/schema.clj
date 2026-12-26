@@ -323,6 +323,8 @@
    [:agent-id {:optional true} :any]
    [:owner {:optional true} :any]
    [:steal-claim? {:optional true} :any]
+   ;; the ling a wake is starting (claim/for-successor)
+   [:successor {:optional true} [:maybe :string]]
    ;; the commit a move into done is judged on (card-triple evidence basis)
    [:sha {:optional true} :any]
    ;; per-phase agent profiles (phase-agents/PhaseAgents) and the optional

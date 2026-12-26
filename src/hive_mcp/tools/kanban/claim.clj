@@ -29,7 +29,8 @@
             [hive-dsl.context.identity :as identity]
             [hive-mcp.channel.audience :as audience]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.await.lineage :as lineage]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -205,6 +206,16 @@
   "True when a move to `new-status` is a claim attempt."
   [new-status]
   (= "doing" new-status))
+
+(defn for-successor
+  "Pure: the `decide` input of a claim made while a wake starts the ling
+   `successor`. When the card is held by the run it continues, the successor
+   takes the card over under its own name; any other holder is judged as before.
+   `input` unchanged without a successor."
+  [{:keys [claim] :as input} successor]
+  (if (and claim (lineage/succeeds? successor (:owner claim)))
+    (assoc input :owner successor :steal? true :same-lineage? false)
+    input))
 
 ;; -----------------------------------------------------------------------------
 ;; Boundary reads (the :kanban/claim-ctx coeffect)
@@ -397,6 +408,7 @@
 (m/=> refused? [:=> [:cat :any] :boolean])
 (m/=> refusal-message [:=> [:cat :any :map] :string])
 (m/=> apply-claim [:=> [:cat [:maybe :map] [:maybe :string] :any [:maybe :string] [:maybe :string]] [:maybe :map]])
+(m/=> for-successor [:=> [:cat :map [:maybe :string]] :map])
 (m/=> claims-on? [:=> [:cat [:maybe :string]] :boolean])
 (m/=> token-session-ids [:=> [:cat :any [:maybe [:sequential SessionRecord]]] [:set :string]])
 (m/=> token-live? [:=> [:cat :any [:maybe [:sequential SessionRecord]] ifn?] [:maybe :boolean]])

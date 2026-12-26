@@ -31,7 +31,8 @@
             [hive-mcp.await.ports :as ports]
             [malli.core :as m]
             [taoensso.timbre :as log]
-            [hive-mcp.resilience.swallow :as swallow])
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.await.wake-gate :as wake-gate])
   (:import (java.io File RandomAccessFile)
            (java.nio.channels FileChannel FileLock OverlappingFileLockException)
            (java.nio.file Files StandardCopyOption CopyOption)
@@ -104,7 +105,8 @@
   "What an owner's resumer answered, as resume! records it: {:ok? true
    :value v} or {:ok? false :error message :data ex-data :attempt n}. A
    deferred answer (heap pressure) carries :deferred true, and the recorded
-   failure carries :give-up? once :max-attempts is reached."
+   failure carries :give-up? once :max-attempts is reached. A wake that waits
+   for a place, with no attempt run, is {:ok? false :waiting why}."
   [:map {:closed true}
    [:ok? :boolean]
    [:value {:optional true} :any]
@@ -112,7 +114,8 @@
    [:data {:optional true} [:maybe :map]]
    [:attempt {:optional true} [:maybe :int]]
    [:deferred {:optional true} :boolean]
-   [:give-up? {:optional true} :boolean]])
+   [:give-up? {:optional true} :boolean]
+   [:waiting {:optional true} :string]])
 
 (def InitReport
   "What init! answers: how many awaiters were loaded, the ids armed, the ids
@@ -401,20 +404,45 @@
 
 (declare resume! redeliver-late!)
 
+(defn- resume-after!
+  "Run `resume!` for `id` in `ms`, on the resume executor: resumes run one at a
+   time, so two wakes never take the same last place."
+  [reg id ms]
+  (let [^ScheduledExecutorService ex (:executor reg)
+        ^ExecutorService resumes     (:resume-executor reg)
+        run (fn [] (try (resume! reg id)
+                        (catch Throwable t
+                          (log/warn t "await: re-drive failed" {:id id}))))]
+    (.schedule ex ^Runnable (fn []
+                              (try (.execute resumes ^Runnable run)
+                                   (catch Throwable t
+                                     (log/warn t "await: re-drive not started" {:id id}))))
+               (long ms) TimeUnit/MILLISECONDS)))
+
 (defn- redrive!
-  "Schedule one more resume attempt for `id`, on the deadline executor,
-   after the backoff for its attempt count."
+  "Schedule one more resume attempt for `id`, after the backoff for its attempt
+   count."
   [reg id]
-  (let [a     (lookup reg id)
-        delay (backoff-for (or (:attempt a) 1))
-        ^ScheduledExecutorService ex (:executor reg)]
-    (when a
+  (when-let [a (lookup reg id)]
+    (let [delay (backoff-for (or (:attempt a) 1))]
       (log/warn "await: re-driving a wake" {:id id :attempt (:attempt a) :in-ms delay})
-      (.schedule ex ^Runnable (fn []
-                               (try (resume! reg id)
-                                    (catch Throwable t
-                                      (log/warn t "await: re-drive failed" {:id id}))))
-                 (long delay) TimeUnit/MILLISECONDS))))
+      (resume-after! reg id delay))))
+
+(def ask-again-ms
+  "How long a wake that waits for a place rests before it asks again."
+  5000)
+
+(defn- wait-for-place
+  "The recorded result of the waking awaiter `a` when it must wait before an
+   attempt (hive-mcp.await.wake-gate), else nil. It spends no attempt, however
+   long it waits, and asks again in `ask-again-ms`."
+  [reg {:keys [id owner] :as a}]
+  (when (domain/begin-attempt a (long (:max-attempts reg default-max-attempts)))
+    (when-let [why (wake-gate/why-wait owner)]
+      (when-not (:waiting (resume-result reg id))
+        (log/info "await: a wake waits" {:id id :why why}))
+      (resume-after! reg id (:ask-again-ms reg ask-again-ms))
+      (record-result! reg id {:ok? false :waiting why}))))
 
 (defn- claim-attempt!
   "Claim the next attempt number of the :waking awaiter `id` in one swap and
@@ -455,8 +483,55 @@
         (log/warn e "await: resumer failed" {:id id :owner (:owner a)})
         {:ok? false :error (.getMessage e) :data (ex-data e)}))))
 
+(defn- attempt!
+  "Claim and run one attempt of awaiter `id`; `a0` is the awaiter as it was
+   looked up. See `resume!`."
+  [reg id a0]
+  (if-let [a (claim-attempt! reg id)]
+    (let [attempt (:attempt a)
+          result  (assoc (call-resumer reg id a) :attempt attempt)
+          _       (observe! reg a result)
+          still?  (fn [st] (domain/waking? (get-in st [:awaiters id])))]
+      (if (:ok? result)
+        (let [successor (some-> (get-in result [:value :spawned]) str)
+              [old _] (swap-vals! (:state reg)
+                                  #(if (still? %)
+                                     (-> % (update-in [:awaiters id] domain/mark-woken successor)
+                                         (update :resumers dissoc id))
+                                     %))]
+          (when (still? old)
+            (persist! reg)
+            ;; a dispatch recorded after the prompt was built is not in it
+            (when successor
+              (redeliver-late! id successor
+                               (drop (count (:forwarded a))
+                                     (get-in old [:awaiters id :forwarded])))))
+          (record-result! reg id result))
+        (let [give-up? (>= (long attempt) (long (:max-attempts reg default-max-attempts)))]
+          (record-result! reg id (assoc result :give-up? give-up?))
+          (cond
+            (not (still? @(:state reg)))
+            (log/info "await: awaiter left :waking during its resume; no re-drive" {:id id})
+
+            give-up?
+            (log/error "await: wake could not be delivered; leaving it :waking for a human"
+                       {:id id :attempt attempt :error (:error result)})
+
+            :else (redrive! reg id))
+          result)))
+    (if (domain/waking? a0)
+      (or (resume-result reg id)
+          (do (log/error "await: attempts were spent before this restart; leaving it :waking for a human"
+                         {:id id :attempt (:attempt a0)})
+              (record-result! reg id {:ok? false :give-up? true :attempt (:attempt a0)
+                                      :error "attempts spent before this restart; left :waking for a human"})))
+      (or (resume-result reg id) {:ok? false :error "not waking"}))))
+
 (defn resume!
   "Run ONE attempt of the waking awaiter's resumer, off the deadline thread.
+
+   A wake that must wait for a place first (`wait-for-place`) runs no attempt:
+   it stays :waking, says under :waiting what it waits for, and asks again.
 
    The attempt number is claimed and persisted first (claim-attempt!), so a
    crash anywhere after makes the next run a new attempt: no [id attempt]
@@ -474,45 +549,8 @@
   [reg id]
   (let [id (str id)]
     (when-let [a0 (lookup reg id)]
-      (if-let [a (claim-attempt! reg id)]
-        (let [attempt (:attempt a)
-              result  (assoc (call-resumer reg id a) :attempt attempt)
-              _       (observe! reg a result)
-              still?  (fn [st] (domain/waking? (get-in st [:awaiters id])))]
-          (if (:ok? result)
-            (let [successor (some-> (get-in result [:value :spawned]) str)
-                  [old _] (swap-vals! (:state reg)
-                                      #(if (still? %)
-                                         (-> % (update-in [:awaiters id] domain/mark-woken successor)
-                                             (update :resumers dissoc id))
-                                         %))]
-              (when (still? old)
-                (persist! reg)
-                ;; a dispatch recorded after the prompt was built is not in it
-                (when successor
-                  (redeliver-late! id successor
-                                   (drop (count (:forwarded a))
-                                         (get-in old [:awaiters id :forwarded])))))
-              (record-result! reg id result))
-            (let [give-up? (>= (long attempt) (long (:max-attempts reg default-max-attempts)))]
-              (record-result! reg id (assoc result :give-up? give-up?))
-              (cond
-                (not (still? @(:state reg)))
-                (log/info "await: awaiter left :waking during its resume; no re-drive" {:id id})
-
-                give-up?
-                (log/error "await: wake could not be delivered; leaving it :waking for a human"
-                           {:id id :attempt attempt :error (:error result)})
-
-                :else (redrive! reg id))
-              result)))
-        (if (domain/waking? a0)
-          (or (resume-result reg id)
-              (do (log/error "await: attempts were spent before this restart; leaving it :waking for a human"
-                             {:id id :attempt (:attempt a0)})
-                  (record-result! reg id {:ok? false :give-up? true :attempt (:attempt a0)
-                                          :error "attempts spent before this restart; left :waking for a human"})))
-          (or (resume-result reg id) {:ok? false :error "not waking"}))))))
+      (or (wait-for-place reg a0)
+          (attempt! reg id a0)))))
 
 (m/=> resume! [:=> [:cat Registry domain/AwaiterId] [:maybe ResumeResult]])
 

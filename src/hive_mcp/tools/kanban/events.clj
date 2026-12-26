@@ -110,19 +110,24 @@
   "Pure handler of `:kanban/claim`: record `:owner`'s claim on the card
    without moving its status (the `agent spawn` kanban_task_id path). A card
    held by a live foreign owner answers only `:kanban/claim-refused` unless
-   `:steal-claim?`. A done card is never claimed. A claim that writes a
+   `:steal-claim?`. `:successor` names the ling a wake is starting: it takes the
+   card over from the run it continues (`claim/for-successor`). A done card is
+   never claimed. A claim that writes a
    holder on a card whose requires are not met answers only
    `:kanban/triple-refused` when the card-triple guards are on
    (`triple/claim-gated?`). Returns nil for a missing or non-kanban entry."
-  [{:keys [:kanban/entry :kanban/claim-ctx :kanban/triple-ctx]} [_ {:keys [task-id owner steal-claim?]}]]
+  [{:keys [:kanban/entry :kanban/claim-ctx :kanban/triple-ctx]}
+   [_ {:keys [task-id owner steal-claim? successor]}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [content (or (:content entry) {})
+          input   (claim/for-successor (merge claim-ctx
+                                              {:claim  (claim/claim-of content)
+                                               :owner  owner
+                                               :steal? (true? steal-claim?)})
+                                       successor)
           verdict (if (pred/done? (kt/current-status entry))
                     :skip
-                    (claim/decide (merge claim-ctx
-                                         {:claim  (claim/claim-of content)
-                                          :owner  owner
-                                          :steal? (true? steal-claim?)})))
+                    (claim/decide input))
           refused (when-not (claim/refused? verdict)
                     (triple/refusal {:task-id task-id :path :claim :verdict verdict
                                      :ctx triple-ctx}))]
@@ -137,7 +142,7 @@
         {:kanban/facade-update
          {:task-id task-id
           :payload {:content (claim/apply-claim content nil verdict
-                                                (claim/owner-key owner)
+                                                (claim/owner-key (:owner input))
                                                 (kt/kanban-timestamp))}}}))))
 
 (defn requires-check-fx

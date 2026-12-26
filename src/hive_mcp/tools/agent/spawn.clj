@@ -36,7 +36,8 @@
             [hive-spi.kanban.registry :as kanban-port]
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.tools.kanban.transitions :as kt]
-            [hive-mcp.plan.status :as plan-status]))
+            [hive-mcp.plan.status :as plan-status]
+            [hive-mcp.await.wake-gate :as wake-gate]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -657,17 +658,19 @@
    answer the refusal text when another live owner holds it, else nil. The
    claim owner is the spawn's `parent` lineage: the explicit parent when
    given, else the caller (`effective-parent`), so the coordinator that spawns
-   holds the card and its ling works under that claim. `steal_claim` true
+   holds the card and its ling works under that claim. A ling started by a wake
+   takes over the claim of the run it continues. `steal_claim` true
    takes the card over. A claim the card-triple guard refuses (requires not
    met, ruling 20261219140226-1a2c6438 item 7a) refuses the spawn with the
    guard's reason. No card, no owner, or a claim that cannot be checked
    (store down, unknown card) never blocks a spawn."
-  [{:keys [kanban_task_id steal_claim] :as params}]
+  [{:keys [kanban_task_id steal_claim name] :as params}]
   (when-not (str/blank? (str kanban_task_id))
     (when-let [owner (effective-parent params)]
       (let [res (try ((requiring-resolve 'hive-mcp.tools.kanban.events/dispatch-claim!)
-                      {:task-id kanban_task_id :owner owner
-                       :steal-claim? (contains? #{true "true"} steal_claim)})
+                      (cond-> {:task-id kanban_task_id :owner owner
+                               :steal-claim? (contains? #{true "true"} steal_claim)}
+                        (wake-gate/starting? name) (assoc :successor name)))
                      (catch Throwable e
                        (log/debug "kanban claim on spawn failed (non-fatal):" (ex-message e))
                        nil))]

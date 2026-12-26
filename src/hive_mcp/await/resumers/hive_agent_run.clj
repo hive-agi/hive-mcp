@@ -31,7 +31,8 @@
             [hive-mcp.await.lineage :as lineage]
             [hive-mcp.await.ports :as ports]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.await.wake-gate :as wake-gate]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -161,7 +162,8 @@
         (throw (ex-info (str "await: the parked run's cwd no longer exists: " cwd)
                         {:error :await/cwd-missing :cwd cwd})))
       (let [params (spawn-params owner (:id awaiter) prompt attempt)
-            resp   ((resolve-spawn) params)]
+            resp   (binding [wake-gate/*successor* (:name params)]
+                     ((resolve-spawn) params))]
         (when (answer-failed? resp)
           (throw (ex-info (str "await: resume spawn refused: "
                                (or (answer-text resp) (pr-str resp)))

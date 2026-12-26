@@ -88,7 +88,20 @@
                      (pos? (:generation po))
                      (>= (:generation pc) (:generation po)))))))))
 
+(defn succeeds?
+  "True when ling id `successor` continues the runs of ling id `earlier`: one
+   ROOT, and `earlier` at the same or an earlier generation. Unlike `same-ling?`
+   it does not read a bare -r<n> as a resume, so lander-r3-wg1 does not succeed
+   lander. Pure."
+  [successor earlier]
+  (let [s (parse successor) e (parse earlier)]
+    (boolean (and s e
+                  (pos? (:generation s))
+                  (= (:root s) (:root e))
+                  (<= (:generation e) (:generation s))))))
+
 (m/=> parse [:=> [:cat :any] [:maybe [:map [:root :string] [:generation :int]]]])
 (m/=> root-of [:=> [:cat :any] [:maybe :string]])
 (m/=> successor-id [:function [:=> [:cat :any] :string] [:=> [:cat :any :any] :string]])
+(m/=> succeeds? [:=> [:cat :any :any] :boolean])
 (m/=> same-ling? [:=> [:cat [:maybe :any] [:maybe :any]] :boolean])
