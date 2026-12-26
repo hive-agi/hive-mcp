@@ -299,12 +299,25 @@
   [:map {:closed true}
    [:kanban/requires-held [:map [:task-id :any] [:guarded? :boolean] [:requires-met :boolean]]]])
 
+(def HandoverRefused
+  "Effect map of a refused release or transfer: nothing is written. :holder
+   is who holds the card now, nil for nobody."
+  [:map {:closed true}
+   [:kanban/handover-refused
+    [:map [:task-id :any] [:reason [:enum :not-holder :done]] [:holder [:maybe :string]]
+     [:since [:maybe :string]] [:message :string]]]])
+
+(def AlreadyFree
+  "Effect map of a release that found no claim to clear."
+  [:map {:closed true} [:kanban/already-free [:map [:task-id :any]]]])
+
 (def FxMap
   "Effect map of a kanban handler. The soft commit is always present, except
    in a refused claim (`ClaimRefused`), a refused card-triple guard
-   (`TripleRefused`) or a requires check with nothing to do (`RequiresHeld`),
-   which write nothing."
-  [:or ClaimRefused TripleRefused RequiresHeld CommitFxMap])
+   (`TripleRefused`), a refused release or transfer (`HandoverRefused`), a
+   requires check with nothing to do (`RequiresHeld`) or a release of a free
+   card (`AlreadyFree`), which write nothing."
+  [:or ClaimRefused TripleRefused HandoverRefused RequiresHeld AlreadyFree CommitFxMap])
 
 (def DispatchPayload
   "Payload of a public kanban dispatch entry point."
@@ -323,6 +336,9 @@
    [:agent-id {:optional true} :any]
    [:owner {:optional true} :any]
    [:steal-claim? {:optional true} :any]
+   ;; release and transfer: who must hold the card, and who gets it
+   [:expected-owner {:optional true} :any]
+   [:new-owner {:optional true} :any]
    ;; the commit a move into done is judged on (card-triple evidence basis)
    [:sha {:optional true} :any]
    ;; per-phase agent profiles (phase-agents/PhaseAgents) and the optional
