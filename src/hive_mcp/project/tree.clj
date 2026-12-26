@@ -37,24 +37,26 @@
 ;;   :project/last-scanned :project/git-root :project/config
 (defonce ^:private index (atom (sorted-map)))
 
-;; Cached project tree structure.
-;; Populated by scan-project-tree!, queried by get-cached-tree.
+;; Cached project tree structure: a projection of the WHOLE index.
+;; Dropped by every write to the index, built again by get-cached-tree. A scan
+;; never sets it: a scan knows only the projects below its own root.
 ;; Structure: {:roots [...] :by-id {...} :children {...}}
-;; Invalidated on rescan.
 (defonce ^:private tree-cache (atom nil))
 
 (defn- upsert!
-  "Merge ENTITIES into the index under their :project/id. An entity with no id
-   is dropped. Returns the new index."
+  "Merge ENTITIES into the index under their :project/id and drop the cached
+   tree. An entity with no id is dropped. Returns the new index."
   [entities]
-  (swap! index
-         (fn [idx]
-           (reduce (fn [acc e]
-                     (if-let [pid (:project/id e)]
-                       (update acc pid merge e)
-                       acc))
-                   idx
-                   entities))))
+  (let [idx (swap! index
+                   (fn [idx]
+                     (reduce (fn [acc e]
+                               (if-let [pid (:project/id e)]
+                                 (update acc pid merge e)
+                                 acc))
+                             idx
+                             entities)))]
+    (reset! tree-cache nil)
+    idx))
 
 (defn reset-index!
   "Drop every indexed project and the cached tree. Returns nil."
@@ -455,7 +457,7 @@
    (`visible-projects`); the index and the cached tree hold all of them.
 
    Side effects:
-     - Persists project entities to the index
+     - Persists project entities to the index, which drops the cached tree
      - Registers configs in scope.clj cache"
   [root-path & [{:keys [max-depth] :or {max-depth 5}}]]
   (log/info "Scanning project tree from:" root-path {:max-depth max-depth})
@@ -465,7 +467,6 @@
           entities (->> discovered
                         (map config->entity)
                         (filter some?))
-          _ (reset! tree-cache (build-project-tree entities))
           _ (doseq [{:keys [config]} discovered]
               (when-let [project-id (:project-id config)]
                 (project-scope/register-project-config! project-id config)))
