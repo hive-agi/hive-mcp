@@ -67,6 +67,13 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- A project scan (every `workflow catchup` of a stale tree runs one) replaced
+  the cached project tree with the projects below its own root. Until the next
+  scan, every parent project outside that root lost its children: `memory
+  query`, a card's workspace and the hivemind messages of child projects were
+  filtered as if the children did not exist. The cached tree is now built from
+  the whole project index and dropped by every write to it.
+  (kanban 20261225210646-6196fc73)
 - A ling with a limited grant could spawn an unrestricted child by naming
   another agent as `parent`. The child's grant, `max_depth` and `may_spawn`
   now follow the agent that asked for the spawn (`:slave/spawned-by`), at spawn
