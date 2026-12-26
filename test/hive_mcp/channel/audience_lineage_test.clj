@@ -78,10 +78,10 @@
             ctx  (gen/elements ["x1" "x2"])
             ts   gen/nat]
     (case kind
-      :child    {:agent-id "irs-b" :parent-id "coordinator:t300b" :project-id "global" :timestamp ts}
+      :child    {:agent-id "irs-b" :parent-id "coordinator:a300b123" :project-id "global" :timestamp ts}
       :team     {:agent-id "team:delib-x" :project-id "global" :timestamp ts}
       :orphan   {:agent-id "wave-1-m0" :timestamp ts}
-      :directed {:agent-id "irs-d4" :parent-id "coordinator:t300b" :to "irs-x"
+      :directed {:agent-id "irs-d4" :parent-id "coordinator:a300b123" :to "irs-x"
                  :context-id ctx :timestamp ts})))
 
 (def ^:private gen-read
@@ -125,12 +125,12 @@
     (let [leaked [{:agent-id "team:delib-constitutional-review-1791512672794"
                    :project-id "global" :event-type :progress}
                   {:agent-id "irs-b" :project-id "global"}
-                  {:agent-id "coordinator:t300b" :project-id "global"}
+                  {:agent-id "coordinator:a300b123" :project-id "global"}
                   {:agent-id "wave-da4ea70d-m0" :parent-id "wave-da4ea70d"
                    :project-id "global"}]]
       (is (= [] (aud/filter-messages "coordinator:246159-hive-mcp" leaked)))
-      (is (= [{:agent-id "coordinator:t300b" :project-id "global"}]
-             (aud/filter-messages "coordinator:t300b-hive" leaked))
+      (is (= [{:agent-id "coordinator:a300b123" :project-id "global"}]
+             (aud/filter-messages "coordinator:a300b123-hive" leaked))
           "the author session still sees its own root shout")))
   (testing "explicit broadcasts and directed messages are unchanged"
     (is (aud/addressed-to? "coordinator:1-hive"

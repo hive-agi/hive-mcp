@@ -193,10 +193,10 @@
     (doseq [[k n] sizes]
       (is (< 0 n 5000) (str k " sends " n " characters of preset")))
     (testing "the exact sizes, so a text change shows up here"
-      (is (= {:forge-strike-default 2816
-              :dag-default 2132
-              :direct-ling 2132
-              :direct-ling-reviewer 2906}
+      (is (= {:forge-strike-default 3525
+              :dag-default 2793
+              :direct-ling 2793
+              :direct-ling-reviewer 3567}
              sizes)))))
 
 (deftest the-bundled-headless-texts-keep-their-caps-and-speak-to-a-headless-ling
@@ -221,6 +221,34 @@
         (is (str/includes? t s) s))))
   (testing "mcp-first contributes nothing to a headless ling"
     (is (str/blank? (bundled "mcp-first.headless.md")))))
+
+(deftest a-ling-may-become-a-lead-and-no-bundled-text-says-otherwise
+  (testing "hive-lead loads on both lanes, from the plain file"
+    (with-dir {}
+      (fn [cfg]
+        (doseq [headless? [true false]
+                :let [out (pr/resolve-presets (pr/fs-reader cfg) ["ling" "hive-lead"] headless?)]]
+          (is (= [] (:missing out)))
+          (is (= "hive-lead.md" (:file (second (:resolved out)))))
+          (is (str/includes? (:content out) "# Hive Lead"))))))
+  (testing "it teaches the plan, the guard's bound, the plea, the borrow, the answers and the collect"
+    (let [t (bundled "hive-lead.md")]
+      (doseq [s ["kanban plan-to-kanban" ":guard/ling-no-plan-to-kanban" "lead-<something>"
+                 "`turns`, `minutes`, `reason` and `progress`" "borrow_from" "PLEAS" "ss reply"
+                 "grant 40 30m" "split 40" "`kill`" "respawn" "Collect Before You End or Park"
+                 "6 live children" "Depth 3"]]
+        (is (str/includes? t s) s))))
+  (testing "each ling text names the lead way, the plea and the borrow"
+    (doseq [file ["ling.md" "ling.headless.md"]
+            s    ["hive-lead" "plan-to-kanban" "request_turns" "borrow_from" "plea"]]
+      (is (str/includes? (bundled file) s) (str file " " s)))
+    (doseq [file ["saa.md" "saa.headless.md"]]
+      (is (str/includes? (bundled file) "hive-lead") file)))
+  (testing "no ling text forbids spawning or cards outright"
+    (doseq [file ["ling.md" "ling.headless.md" "saa.md" "saa.headless.md" "hive-lead.md"]
+            re   [#"(?i)do not spawn other lings" #"(?i)never creates? (a )?(kanban )?cards?\b"
+                  #"(?i)no `kanban plan-to-kanban`" #"(?i)a ling does none of them"]]
+      (is (not (re-find re (bundled file))) (str file " " re)))))
 
 (deftest a-variant-file-is-not-listed-as-a-preset
   (with-dir {"ling.md" "# Ling" "ling.headless.md" "# Ling headless"} (fn [cfg]

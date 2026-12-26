@@ -58,6 +58,23 @@
    [:routes {:optional true} [:map-of :keyword RouteTarget]]
    [:stores {:optional true} [:map-of :keyword StoreDefinition]]])
 
+(def memory-search-templates
+  "The query templates memory-search.query-template accepts, by name. Their
+   text and the models they fit are hive-mcp.embeddings.role/query-templates."
+  [:qwen3-retrieval-v1 :raw])
+
+(def MemorySearchConfig
+  "Schema for the :memory-search section of config.edn.
+   :query-template is the template the query of the `memory search` command is
+   shaped with before it is embedded; absent or nil is :raw.
+   :hide-superseded true makes that command leave out entries a newer entry
+   supersedes; absent, nil or false shows them. Closed, so a misspelled key is
+   refused instead of ignored."
+  [:map {:closed true}
+   [:query-template {:optional true}
+    [:maybe (into [:enum {:error/message "unknown query template"}] memory-search-templates)]]
+   [:hide-superseded {:optional true} [:maybe :boolean]]])
+
 ;; =============================================================================
 ;; Top-level Config Schema (extensible — validates known sections)
 ;; =============================================================================
@@ -67,6 +84,7 @@
    Only validates structure of known sections."
   [:map
    [:memory {:optional true} MemoryConfig]
+   [:memory-search {:optional true} [:maybe MemorySearchConfig]]
    [:project-roots {:optional true} [:vector :string]]
    [:defaults {:optional true} [:map
                                  [:kg-backend {:optional true} :keyword]
@@ -143,6 +161,19 @@
     (validate-section :memory mem)))
 
 (m/=> validate-memory-config [:=> [:cat [:maybe :map]] [:maybe SectionValidation]])
+
+(defn memory-search-refusal
+  "Why the :memory-search section of CFG is refused, as one line naming the
+   value and what is accepted, or nil when the section is valid or absent."
+  [cfg]
+  (let [section (:memory-search cfg)]
+    (when-not (m/validate [:maybe MemorySearchConfig] section)
+      (str "config memory-search " (pr-str section) " refused: "
+           (pr-str (me/humanize (m/explain MemorySearchConfig section)))
+           ". Accepted: {:query-template <one of "
+           (pr-str memory-search-templates) "> :hide-superseded <true or false>}"))))
+
+(m/=> memory-search-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
 
 (comment
   ;; Valid memory config

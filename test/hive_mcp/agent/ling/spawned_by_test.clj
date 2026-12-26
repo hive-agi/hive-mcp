@@ -13,7 +13,8 @@
             [hive-mcp.agent.ling.start-preflight :as sp]
             [hive-mcp.agent.ling.terminal-registry :as terminal-registry]
             [hive-mcp.context.request :as request-ctx]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [hive-mcp.agent.grant :as grant]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -73,24 +74,28 @@
   (ling/create-ling! id (merge {:cwd "/tmp/sb" :spawn-mode :claude} opts)))
 
 (deftest create-ling-outside-the-tool-handler-records-the-request-caller
-  (with-claude-terminal
-    (fn []
-      (testing "a direct create-ling! (dag, workflows, swarm spawn) reads the caller from the request"
-        (in-request "ling-parent-7" #(spawn! "sb-direct" {}))
-        (is (recorded? "sb-direct"))
-        (is (= "ling-parent-7" (spawned-by-of "sb-direct"))))
-      (testing "a session-less coordinator lane is root-level: \"\""
-        (in-request "coordinator" #(spawn! "sb-root" {}))
-        (is (= "" (spawned-by-of "sb-root"))))
-      (testing "a coordinator session is recorded as that session"
-        (in-request "coordinator:abc123" #(spawn! "sb-session" {}))
-        (is (= "coordinator:abc123" (spawned-by-of "sb-session"))))
-      (testing "an explicit :spawned-by (captured by a scheduler) wins over the request"
-        (in-request "someone-else" #(spawn! "sb-explicit" {:spawned-by "dag-starter"}))
-        (is (= "dag-starter" (spawned-by-of "sb-explicit"))))
-      (testing "an explicit :parent does not become the spawner"
-        (in-request "real-caller" #(spawn! "sb-parent" {:parent "other-ling"}))
-        (is (= "real-caller" (spawned-by-of "sb-parent")))))))
+  ;; the callers must have a readable row: a ling that has none may not spawn
+  (with-redefs [grant/registry-get-slave
+                (into {} (map (fn [id] [id {:slave/id id :slave/depth 1 :slave/spawned-by "coordinator:s"}]))
+                      ["ling-parent-7" "dag-starter" "real-caller"])]
+    (with-claude-terminal
+      (fn []
+        (testing "a direct create-ling! (dag, workflows, swarm spawn) reads the caller from the request"
+          (in-request "ling-parent-7" #(spawn! "sb-direct" {}))
+          (is (recorded? "sb-direct"))
+          (is (= "ling-parent-7" (spawned-by-of "sb-direct"))))
+        (testing "a session-less coordinator lane is root-level: \"\""
+          (in-request "coordinator" #(spawn! "sb-root" {}))
+          (is (= "" (spawned-by-of "sb-root"))))
+        (testing "a coordinator session is recorded as that session"
+          (in-request "coordinator:abc123" #(spawn! "sb-session" {}))
+          (is (= "coordinator:abc123" (spawned-by-of "sb-session"))))
+        (testing "an explicit :spawned-by (captured by a scheduler) wins over the request"
+          (in-request "someone-else" #(spawn! "sb-explicit" {:spawned-by "dag-starter"}))
+          (is (= "dag-starter" (spawned-by-of "sb-explicit"))))
+        (testing "an explicit :parent does not become the spawner"
+          (in-request "real-caller" #(spawn! "sb-parent" {:parent "other-ling"}))
+          (is (= "real-caller" (spawned-by-of "sb-parent"))))))))
 
 (deftest unknown-spawner-is-not-recorded-and-is-logged
   (with-claude-terminal
@@ -107,6 +112,47 @@
         (is (nil? (spawned-by-of "sb-unknown"))
             "no request in flight: nothing recorded, never a silent \"\"")
         (is (some #(re-find #"no spawner known" %) @warned))))))
+
+(deftest a-spawn-outside-the-tool-handler-decides-the-grant-too
+  ;; dag-waves and the deprecated swarm spawn reach create-ling! directly, so
+  ;; the handler never decided a grant for them.
+  (let [rows {"lead"    {:slave/id "lead" :slave/depth 1 :slave/spawned-by "coordinator:s1"}
+              "limited" {:slave/id "limited" :slave/depth 1 :slave/spawned-by "coordinator:s1"
+                         :slave/grant {:tools ["memory"]}}
+              "barren"  {:slave/id "barren" :slave/depth 1 :slave/spawned-by "coordinator:s1"
+                         :slave/grant {:may-spawn? false}}
+              "orphan"  {:slave/id "orphan" :slave/depth 1 :slave/spawned-by "gone"}}
+        domain {:from-wire identity :->wire identity
+                :attenuate (fn [p _] {:ok p})
+                :refusal (fn [g _] (when (false? (:may-spawn? g)) {:message "no spawn"}))}]
+    (with-redefs [grant/registry-get-slave rows
+                  grant/domain (constantly domain)]
+      (with-claude-terminal
+        (fn []
+          (testing "a lead with no grant: the child records that decision, so it outlives its lead's row"
+            (spawn! "dg-free" {:spawned-by "lead"})
+            (is (true? (get-in @*rows* ["dg-free" :slave/unrestricted?]))))
+          (testing "a restricted spawner hands its grant on, whatever parent is named"
+            (spawn! "dg-held" {:spawned-by "limited" :parent "lead"})
+            (is (= {:tools ["memory"]} (get-in @*rows* ["dg-held" :slave/grant]))))
+          (testing "may_spawn false and an unreadable spawner refuse, and nothing is recorded"
+            (doseq [by ["barren" "orphan"]]
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"SPAWN DENIED"
+                                    (spawn! (str "dg-" by) {:spawned-by by})) by)
+              (is (not (recorded? (str "dg-" by))) by)))
+          (testing "an unknown spawner is not recorded as a decision"
+            (spawn! "dg-unknown" {})
+            (is (nil? (get-in @*rows* ["dg-unknown" :slave/unrestricted?])))))))))
+
+(deftest the-grant-decision-is-recorded-on-the-row
+  (with-claude-terminal
+    (fn []
+      (testing "a decision taken at the tool boundary is recorded as given"
+        (spawn! "sb-free" {:spawned-by "x" :unrestricted? true})
+        (is (true? (get-in @*rows* ["sb-free" :slave/unrestricted?])))
+        (spawn! "sb-held" {:spawned-by "x" :unrestricted? true :grant {:tools ["memory"]}})
+        (is (= {:tools ["memory"]} (get-in @*rows* ["sb-held" :slave/grant])) "a grant wins over the marker")
+        (is (nil? (get-in @*rows* ["sb-held" :slave/unrestricted?])))))))
 
 (deftest resolve-spawned-by-decides-in-one-place
   (is (= "x" (spawn/resolve-spawned-by "l" {:spawned-by "x"} (constantly "y"))))

@@ -1,7 +1,7 @@
 (ns hive-mcp.tools.swarm.channel
   "Channel-based event management for swarm task tracking via core.async and NATS."
   (:require [clojure.core.async :as async :refer [go-loop <!]]
-            [hive-dsl.bounded-atom :refer [bounded-atom bput! bget bclear! register-sweepable!]]
+            [hive-dsl.bounded-atom :refer [bounded-atom bput! bget bclear! register-sweepable! sweep!]]
             [hive-dsl.result :refer [rescue]]
             [taoensso.timbre :as log]
             [malli.core :as m]))
@@ -18,7 +18,8 @@
 (register-sweepable! event-journal :event-journal)
 
 ;; Dispatched-task registry — ids minted by a JVM-side dispatch.
-;; FIFO eviction, 1000 entries, 24hr TTL. Presence only; no payload.
+;; FIFO eviction, 1000 entries, 24hr TTL. Each entry holds when the task was
+;; dispatched and, when the dispatcher named it, the ling it went to.
 (defonce ^:private dispatched-tasks
   (bounded-atom {:max-entries 1000
                  :ttl-ms 86400000   ;; 24 hours
@@ -151,7 +152,20 @@
 
 (m/=> dispatched-at [:=> [:cat [:maybe TaskId]] [:maybe :int]])
 
-(m/=> record-dispatched-task! [:=> [:cat TaskId] BoundedPut])
+(m/=> dispatched-ling [:=> [:cat [:maybe TaskId]] [:maybe :string]])
+
+(def DispatchedRow
+  "A dispatched task shaped like a swarm registry task row."
+  [:map [:task/id :string] [:task/slave :string] [:task/started-at inst?]])
+
+(m/=> dispatched-rows [:=> [:cat [:maybe TaskId]] [:vector DispatchedRow]])
+
+(m/=> expire-event-journal! [:=> [:cat] [:map [:evicted-count :int] [:remaining [:int {:min 0}]]]])
+
+(m/=> record-dispatched-task!
+      [:function
+       [:=> [:cat TaskId] BoundedPut]
+       [:=> [:cat TaskId [:maybe TaskId]] BoundedPut]])
 
 (m/=> record-task-result! [:=> [:cat TaskId [:maybe :map]] [:maybe BoundedPut]])
 
@@ -170,6 +184,13 @@
   "Clear all entries from the event journal."
   []
   (bclear! event-journal))
+
+(defn expire-event-journal!
+  "Evict the journal entries past their TTL and keep the rest, so a task
+   result stays collectable for as long as the journal promises. Answers
+   {:evicted-count n :remaining n}."
+  []
+  (select-keys (sweep! event-journal :event-journal) [:evicted-count :remaining]))
 
 ;; =============================================================================
 ;; Journal write port — single entry point for all external adapters
@@ -193,10 +214,15 @@
 ;; =============================================================================
 
 (defn record-dispatched-task!
-  "Record TASK-ID as handed out by a JVM-side dispatch.
+  "Record TASK-ID as handed out by a JVM-side dispatch, to LING-ID when the
+   dispatcher names it. The ling's registry row is retracted when its run
+   ends; this entry is what still names the ling of an ended task.
    Bounded: FIFO eviction past 1000 ids, 24hr TTL."
-  [task-id]
-  (bput! dispatched-tasks (str task-id) {:dispatched-at (System/currentTimeMillis)}))
+  ([task-id] (record-dispatched-task! task-id nil))
+  ([task-id ling-id]
+   (bput! dispatched-tasks (str task-id)
+          (cond-> {:dispatched-at (System/currentTimeMillis)}
+            (some? ling-id) (assoc :ling-id (str ling-id))))))
 
 (defn dispatched-task?
   "True when TASK-ID was recorded by `record-dispatched-task!` and not evicted."
@@ -210,6 +236,23 @@
    belongs to an earlier run of the same ling."
   [task-id]
   (some-> (bget dispatched-tasks (str task-id)) :dispatched-at long))
+
+(defn dispatched-ling
+  "The ling TASK-ID was dispatched to, or nil when nobody named it."
+  [task-id]
+  (:ling-id (bget dispatched-tasks (str task-id))))
+
+(defn dispatched-rows
+  "The tasks dispatched to LING-ID, as swarm registry task rows: what is left
+   to read once the registry has retracted the ling and its tasks."
+  [ling-id]
+  (into []
+        (keep (fn [[task-id {:keys [data]}]]
+                (when (= (str ling-id) (:ling-id data))
+                  {:task/id         task-id
+                   :task/slave      (:ling-id data)
+                   :task/started-at (java.util.Date. (long (:dispatched-at data)))})))
+        @(:atom dispatched-tasks)))
 
 (defn clear-dispatched-tasks!
   "Clear all entries from the dispatched-task registry."

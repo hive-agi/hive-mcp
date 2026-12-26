@@ -537,7 +537,7 @@
   (when task-id
     (result/guard Throwable nil
       (when-let [f (requiring-resolve 'hive-mcp.tools.swarm.channel/record-dispatched-task!)]
-        (f task-id)))
+        (f task-id ling-id)))
     (result/guard Throwable nil
       (when-let [f (requiring-resolve 'hive-mcp.swarm.datascript.lings/add-task!)]
         (f task-id ling-id {:status :dispatched :prompt prompt}))))

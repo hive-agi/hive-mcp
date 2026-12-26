@@ -172,6 +172,15 @@
   [attr value]
   (avet/eids-with-value (ensure-store!) attr value))
 
+(defn index-reader
+  "Direct index reads from one snapshot of the active store, or nil when it
+   has no value index for every one of `attrs` (see connection.avet)."
+  [attrs]
+  (avet/index-reader (ensure-store!) attrs))
+
+(m/=> index-reader [:=> [:cat [:sequential :keyword]]
+                    [:maybe [:map [:eids ifn?] [:value ifn?]]]])
+
 (defn entity-rows
   "Lazy seq of [eid {attr value}] for every entity holding `driver-attr`,
    ascending by eid, carrying each of `attrs` the entity has, read as one

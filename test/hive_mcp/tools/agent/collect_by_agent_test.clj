@@ -35,6 +35,22 @@
       (is (:isError (lifecycle/handle-collect tasks-for {:agent_id "ghost"})))
       (is (:isError (lifecycle/handle-collect tasks-for {}))))))
 
+(deftest an-ended-ling-is-collected-by-its-id
+  (testing "the registry has dropped the ling and its tasks; the dispatch record still names it"
+    (let [ling (str "ended-" (random-uuid))
+          task (str "task-" ling)
+          tasks-for (partial lifecycle/known-tasks (constantly nil))]
+      (channel/record-dispatched-task! task ling)
+      (channel/record-task-result! task {:status "completed" :result "the report" :slave-id ling})
+      (let [b (body (lifecycle/handle-collect tasks-for {:agent_id ling}))]
+        (is (= task (:task_id b)))
+        (is (= "the report" (:result b))))
+      (testing "a ling nobody dispatched to is still an MCP error"
+        (is (:isError (lifecycle/handle-collect tasks-for {:agent_id (str "ghost-" (random-uuid))}))))
+      (testing "the registry's own rows win"
+        (is (= [{:task/id "t-live"}]
+               (lifecycle/known-tasks (constantly [{:task/id "t-live"}]) ling)))))))
+
 (deftest run-answer-reads-a-native-run-backend-status
   (testing "run-answer projects the backend status to {:status :result :error}"
     (is (= {:status "succeeded" :result "PONG from Gemini"}

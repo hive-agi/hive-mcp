@@ -21,19 +21,21 @@
  ;; deep-diamond from :deps. Measured: the resolved :test:test-swarm classpath
  ;; (committed deps.edn, and with local.deps.edn merged) holds no deep-diamond
  ;; jar, and no jar on it references clojure.core$seq_QMARK___5492.
- :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure {:mvn/version "1.12.8"}
         org.clojure/data.json {:mvn/version "2.5.2"}
         org.clojure/core.async {:mvn/version "1.9.865"}
 
-        ;; MCP SDK - BuddhiLW fork with async handler fix
-        ;; Includes: graceful stdin EOF fix, dep upgrades, lsp4clj lint fix
+        ;; MCP SDK: our fork. Error codes, version negotiation and result shapes
+        ;; come from propolis; also an async handler fix and a graceful stdin EOF.
+        ;; A git pin on purpose: the 0.3.5 jar (io.github.hive-agi/mcp-clojure-sdk)
+        ;; does not carry me.vedang.logger, which the SDK requires at load.
         io.github.buddhilw/mcp-clojure-sdk
-        {:git/tag "v0.1.1" :git/sha "49203a6"
+        {:git/tag "v0.3.5" :git/sha "3db26ea"
          :exclusions [org.apache.logging.log4j/log4j-slf4j2-impl]}
 
         ;; JNA: server/log_sink.clj calls libc (stat/open/write) through it.
         ;; Declared directly; it used to arrive transitively via libpython-clj.
-        net.java.dev.jna/jna {:mvn/version "5.12.1"}
+        net.java.dev.jna/jna {:mvn/version "5.19.1"}
 
         ;; nREPL client support
         nrepl/bencode {:mvn/version "1.2.0"}
@@ -43,7 +45,7 @@
         nrepl/nrepl {:mvn/version "1.8.0"}
 
         ;; Aleph for robust async TCP/networking (replaces custom sockets)
-        aleph/aleph {:mvn/version "0.9.11"}
+        aleph/aleph {:mvn/version "0.9.13"}
         manifold/manifold {:mvn/version "0.5.0"}
 
         ;; Logic programming for swarm hivemind coordination
@@ -67,28 +69,28 @@
 
         ;; sci pinned to latest ecosystem-wide. Requires overarch consumed as
         ;; source (hive-overarch), not its AOT uberjar which bundles older sci.
-        org.babashka/sci {:mvn/version "0.15.59"}
+        org.babashka/sci {:mvn/version "0.15.60"}
 
         ;; Logging - SLF4J with Logback backend
         ;; clojure.tools.logging provides the Clojure facade
         ;; logback-classic is the SLF4J implementation
         ;; logstash-encoder provides JSON output for Loki/ELK ingestion
-        org.clojure/tools.logging {:mvn/version "1.3.1"}
-        ch.qos.logback/logback-classic {:mvn/version "1.6.5"}
+        org.clojure/tools.logging {:mvn/version "1.3.2"}
+        ch.qos.logback/logback-classic {:mvn/version "1.6.10"}
         net.logstash.logback/logstash-logback-encoder {:mvn/version "9.0"}
         ;; Keep Timbre for gradual migration (existing code uses it)
         ;; It will log to its own backend, not SLF4J
         com.taoensso/timbre {:mvn/version "6.8.0"}
 
         ;; Schema validation (malli)
-        metosin/malli {:mvn/version "0.20.2"}
+        metosin/malli {:mvn/version "0.20.4"}
 
         ;; propolis: the single source of the agent wire contracts. The MCP
         ;; HTTP, WebSocket and stdio-bridge transports build their JSON-RPC
         ;; envelopes through propolis.core.jsonrpc; the seed pack validates
         ;; SKILL.md through propolis.skills (0.1.5 carries the Agent Skills
         ;; spec, frontmatter reader and conformance cases).
-        io.github.hive-agi/propolis {:mvn/version "0.1.5"}
+        io.github.hive-agi/propolis {:mvn/version "0.1.6"}
 
         ;; Chroma is the hive-chroma IAddon (github.com/hive-agi/hive-chroma),
         ;; which carries clojure-chroma-client. Like every backend it is NOT
@@ -105,7 +107,7 @@
 
         ;; clj-kondo for code analysis (call graphs, linting)
         ;; Exclude log4j-slf4j2-impl to avoid conflict with slf4j-timbre
-        clj-kondo/clj-kondo {:mvn/version "2026.08.04"
+        clj-kondo/clj-kondo {:mvn/version "2026.12.07"
                              :exclusions [org.apache.logging.log4j/log4j-slf4j2-impl]}
 
         ;; hive-events - re-frame inspired event system for JVM
@@ -113,11 +115,11 @@
         ;; 0.5.10 publishes the router registry API (get-event, get-interceptors,
         ;; append-interceptor!, get-fx) that hive-mcp.events.registry delegates to.
         io.github.hive-agi/hive-events
-        {:mvn/version "0.6.2"}
+        {:mvn/version "0.6.6"}
 
         ;; hive-hot - unified hot-reload with events integration
         io.github.hive-agi/hive-hot
-        {:mvn/version "0.2.5"}
+        {:mvn/version "0.2.7"}
 
         ;; Prometheus metrics - iapetos wrapper; hotspot collector adds
         ;; JVM metrics (memory, GC, threads).
@@ -125,19 +127,19 @@
         io.prometheus/simpleclient_hotspot {:mvn/version "0.16.0"}
 
         ;; NATS client for push-based drone notifications
-        io.nats/jnats {:mvn/version "2.26.4"}
+        io.nats/jnats {:mvn/version "2.27.0"}
 
         ;; java-diff-utils for proper unified diff computation (hunks, context)
         ;; Used by drone diff protocol for token-efficient diff storage
-        io.github.java-diff-utils/java-diff-utils {:mvn/version "4.17"}
+        io.github.java-diff-utils/java-diff-utils {:mvn/version "4.18"}
 
         ;; Process execution - babashka.process for CLI wrappers
         ;; Used by overarch, scc, and other CLI tool integrations
-        babashka/process {:mvn/version "0.6.25"}
+        babashka/process {:mvn/version "0.6.27"}
 
         ;; hive-dsl — Result monad, rescue/guard DSL, error taxonomy
         io.github.hive-agi/hive-dsl
-        {:mvn/version "0.7.2"}
+        {:mvn/version "0.8.4"}
 
         ;; hive-spi — pure SPI contract leaf (protocols + schemas + ADTs).
         ;; Required at compile time by core namespaces. Pinned to the published
@@ -170,38 +172,38 @@
         ;; hive-help — required directly by hive-mcp.embeddings.routing. It used
         ;; to arrive transitively through hive-milvus; once the backend left
         ;; :deps that route vanished, so the real dependency is declared here.
-        io.github.hive-agi/hive-help {:mvn/version "0.2.2"}
+        io.github.hive-agi/hive-help {:mvn/version "0.2.3"}
 
         ;; hive-addon — standalone IAddon contract (leaf lib) + plug/mount/compose.
         ;; hive-mcp.addons.protocol re-exports it via def-aliases so the ~30
         ;; monorepo addon implementors can depend on hive-addon instead of
         ;; compile-depending on hive-mcp.
         ;; 1.1.7 is the first Clojars release carrying hive-addon.resources.
-        io.github.hive-agi/hive-addon {:mvn/version "1.1.14"}
+        io.github.hive-agi/hive-addon {:mvn/version "1.1.16"}
 
         ;; hive-di — declarative typed config resolution (defconfig/env/literal)
         ;; Used by hive-mcp.embeddings.env-config and downstream addons.
-        io.github.hive-agi/hive-di {:mvn/version "0.5.3"}
+        io.github.hive-agi/hive-di {:mvn/version "0.5.4"}
 
         ;; hive-weave — Parallel utilities (bounded-pmap) used by project/tree.clj;
         ;; hive-weave.retry/with-recovery used by knowledge-graph/store/datahike.clj
         ;; (first released in 0.2.6 — 0.2.5 does not contain the retry ns).
-        io.github.hive-agi/hive-weave {:mvn/version "0.4.8"}
+        io.github.hive-agi/hive-weave {:mvn/version "0.4.10"}
 
         ;; hive-schemas — pinned at the TOP level, not only in :test/:test-unit.
         ;; Transitive callers can pull 0.1.6, which exists on Gitea only (404 on
         ;; Clojars and Central), so the default tree cannot resolve from a public
         ;; runner. :use-top makes this pin win everywhere.
-        io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}
+        io.github.hive-agi/hive-schemas {:mvn/version "0.2.6"}
 
         ;; hive-ttracking — telemetry/timing (timed-query, track*, bench*).
         ;; Consumed by catchup.clj and siblings (bundle/hydration/hierarchy).
-        io.github.hive-agi/hive-ttracking {:mvn/version "0.2.3"}
+        io.github.hive-agi/hive-ttracking {:mvn/version "0.2.5"}
 
         ;; hive-system — system-level abstractions (IProcess, INetwork,
         ;; process liveness, secrets, shell, redaction) plus hive-system.path,
         ;; .env and .xdg, which the launcher reads. Pinned to bb.edn's version.
-        io.github.hive-agi/hive-system {:mvn/version "0.4.5"}
+        io.github.hive-agi/hive-system {:mvn/version "0.4.7"}
 
         ;; Integrant — lifecycle framework for component-based systems
         ;; Replaces monolithic start! with declarative system map + profile merging
@@ -257,13 +259,13 @@
   {:extra-paths ["dev" "test"]
    :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
                 cider/cider-nrepl {:mvn/version "0.62.2"}
-                refactor-nrepl/refactor-nrepl {:mvn/version "3.14.0"}
+                refactor-nrepl/refactor-nrepl {:mvn/version "3.16.0"}
                 ;; --- Heap/RAM diagnostics (clojure-goes-fast). Toggleable via
                 ;; hive-mcp.diag.heap; needs -Djdk.attach.allowAttachSelf=true
                 ;; (clj-memory-meter self-attach) + DebugNonSafepoints (profiler).
                 com.clojure-goes-fast/clj-memory-meter {:mvn/version "0.5.0"}
                 com.clojure-goes-fast/jvm-alloc-rate-meter {:mvn/version "0.1.4"}
-                com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.8.0"}}
+                com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.9.0"}}
    ;; Heap cap + G1GC tuning, string dedup, bounded core.async pool, Netty
    ;; access, Proximum HNSW SIMD. -Xmx6g hard cap; SoftMaxHeapSize=4g soft-caps
    ;; the peak; ratio flags + periodic GC return idle RSS to the OS.
@@ -335,13 +337,13 @@
   {:extra-paths ["dev" "test"]
    :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
                 cider/cider-nrepl {:mvn/version "0.62.2"}
-                refactor-nrepl/refactor-nrepl {:mvn/version "3.14.0"}
+                refactor-nrepl/refactor-nrepl {:mvn/version "3.16.0"}
                 ;; --- Heap/RAM diagnostics (clojure-goes-fast). Toggleable via
                 ;; hive-mcp.diag.heap; needs -Djdk.attach.allowAttachSelf=true
                 ;; (clj-memory-meter self-attach) + DebugNonSafepoints (profiler).
                 com.clojure-goes-fast/clj-memory-meter {:mvn/version "0.5.0"}
                 com.clojure-goes-fast/jvm-alloc-rate-meter {:mvn/version "0.1.4"}
-                com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.8.0"}}
+                com.clojure-goes-fast/clj-async-profiler {:mvn/version "1.9.0"}}
    ;; Heap cap + G1GC tuning, string dedup, bounded core.async pool, Netty
    ;; access, Proximum HNSW SIMD. -Xmx6g hard cap; SoftMaxHeapSize=4g soft-caps
    ;; the peak; ratio flags + periodic GC return idle RSS to the OS.
@@ -425,19 +427,19 @@
                 ;; Generative testing for spec validation
                 org.clojure/test.check {:mvn/version "1.1.3"}
                 ;; Trifecta macro: golden + property + mutation facets
-                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
+                io.github.hive-agi/hive-test {:mvn/version "0.6.3"}
                 ;; hive-schemas.test — a malli schema drives hive-test property +
                 ;; mutation facets with no hand-written generator, oracle, or
                 ;; mutant. Must come from the JAR, not :local/root — the macros
                 ;; live in src/synth, which ships but is not on the project's
                 ;; :paths.
-                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.6"}
                 ;; MCP wire schemas (propolis.mcp.schema) the tool
                 ;; conformance suite validates every advertised tool and
                 ;; tool result against. Kept equal to :deps (0.1.5): an alias
                 ;; pin wins the classpath, and 0.1.3 lacks propolis.skills.spec,
                 ;; which src (hive-mcp.memory.seed.spec) requires.
-                io.github.hive-agi/propolis {:mvn/version "0.1.5"}
+                io.github.hive-agi/propolis {:mvn/version "0.1.6"}
                 ;; JSON Schema 2020-12 metaschema check of every advertised
                 ;; inputSchema (same conformance suite).
                 com.networknt/json-schema-validator {:mvn/version "1.5.9"}}
@@ -499,16 +501,16 @@
    :extra-deps {io.github.cognitect-labs/test-runner
                 {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                 org.clojure/test.check {:mvn/version "1.1.3"}
-                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
+                io.github.hive-agi/hive-test {:mvn/version "0.6.3"}
                 ;; Must match :test. The runner LOADS every test namespace before
                 ;; it filters by selector, so a test ns requiring hive-schemas.test
                 ;; aborts this whole alias — all 405 namespaces — if the dep is
                 ;; only declared on :test. This is the CI alias; it is the one that
                 ;; must not be able to fail at load.
-                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.6"}
                 ;; Must match :test and :deps (the MCP conformance suite and
                 ;; hive-mcp.memory.seed.spec load it).
-                io.github.hive-agi/propolis {:mvn/version "0.1.5"}
+                io.github.hive-agi/propolis {:mvn/version "0.1.6"}
                 ;; JSON Schema 2020-12 metaschema check of every advertised
                 ;; inputSchema (same conformance suite).
                 com.networknt/json-schema-validator {:mvn/version "1.5.9"}}
@@ -539,8 +541,8 @@
    :extra-deps {io.github.cognitect-labs/test-runner
                 {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                 org.clojure/test.check {:mvn/version "1.1.3"}
-                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
-                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}}
+                io.github.hive-agi/hive-test {:mvn/version "0.6.3"}
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.6"}}
    :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
    :main-opts ["-m" "cognitect.test-runner" "-d" "test-e2e" "-i" ":e2e"
                "-r" "^hive-mcp\\..*-test$"]}
@@ -562,10 +564,10 @@
    :extra-deps {io.github.cognitect-labs/test-runner
                 {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                 org.clojure/test.check {:mvn/version "1.1.3"}
-                io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
+                io.github.hive-agi/hive-test {:mvn/version "0.6.3"}
                 ;; Same reason as :test-unit — this alias also puts test/ on the
                 ;; path, so it loads every test ns before selecting :integration.
-                io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}}
+                io.github.hive-agi/hive-schemas {:mvn/version "0.2.6"}}
    :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
    :main-opts ["-m" "cognitect.test-runner" "-i" ":integration"
                "-r" "^hive-mcp\\.(?!backends\\.).*-test$"]
@@ -632,7 +634,7 @@
   ;; There is NO `uber` task; the server runs from source everywhere,
   ;; including the container (see Dockerfile and bin/docker-entrypoint.sh).
   :build
-  {:deps {io.github.hive-agi/hive-build {:mvn/version "0.3.5"}}
+  {:deps {io.github.hive-agi/hive-build {:mvn/version "0.3.7"}}
    :ns-default hive-build.api}
   :aot-boot {:extra-paths ["target/boot-classes"]
              :exec-fn hive-mcp.scripts.aot-boot/compile-boot-closure!
@@ -658,7 +660,7 @@
   {:extra-paths ["dev" "test"]
    :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}
                 cider/cider-nrepl {:mvn/version "0.62.2"}
-                refactor-nrepl/refactor-nrepl {:mvn/version "3.14.0"}}
+                refactor-nrepl/refactor-nrepl {:mvn/version "3.16.0"}}
    :main-opts ["-m" "nrepl.cmdline"
                "--port" "0"
                "--middleware" "[cider.nrepl/cider-middleware,refactor-nrepl.middleware/wrap-refactor]"]}

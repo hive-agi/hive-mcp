@@ -130,6 +130,8 @@
                         "\nExpected shape: {:default-store :keyword"
                         ":routes {type-kw :store-kw-or-{:primary :kw :projection :kw}}"
                         ":stores {store-kw {:addon :kw ...}}}"))
+         _ (when-let [refusal (schema/memory-search-refusal merged)]
+             (log/error refusal "The section is ignored: raw query, superseded entries shown."))
          ;; Resolve secrets: config → env → pass(1) → nil
          {:keys [secrets sources]} (secrets/resolve-all-secrets (:secrets merged))
          merged (assoc merged :secrets secrets)]
@@ -229,6 +231,30 @@
   []
   (or (:kanban-store (get-memory-config)) :default))
 
+(defn get-memory-search-template
+  "The query template of the `memory search` command: the configured
+   memory-search.query-template, :raw when the key is absent or the section is
+   refused (`schema/memory-search-refusal`)."
+  []
+  (let [cfg (get-global-config)]
+    (or (when-not (schema/memory-search-refusal cfg)
+          (get-in cfg [:memory-search :query-template]))
+        :raw)))
+
+(defn hide-superseded?
+  "True when the `memory search` command leaves out entries a newer entry
+   supersedes: memory-search.hide-superseded is true and the section is not
+   refused (`schema/memory-search-refusal`)."
+  []
+  (let [cfg (get-global-config)]
+    (and (true? (get-in cfg [:memory-search :hide-superseded]))
+         (nil? (schema/memory-search-refusal cfg)))))
+
+(m/=> hide-superseded? [:=> [:cat] :boolean])
+
+(m/=> get-memory-search-template
+      [:=> [:cat] (into [:enum] schema/memory-search-templates)])
+
 ;; =============================================================================
 ;; Generic Path Accessor
 ;; =============================================================================
@@ -282,12 +308,22 @@
 ;; Set Config Value (Orchestrator)
 ;; =============================================================================
 
+(defn- refuse-memory-search!
+  "Throw when setting VALUE at path KP would leave the :memory-search section
+   of CONFIG refused. Any other path is not judged."
+  [config kp value]
+  (when (= :memory-search (first kp))
+    (when-let [refusal (schema/memory-search-refusal (assoc-in config kp value))]
+      (throw (ex-info refusal {:error :config/value-refused :key kp :value value})))))
+
 (defn set-config-value!
   "Update a value at a dotted key path and persist to disk.
 
    The write is read-modify-write against the FILE, not the boot-time atom:
    keys edited on disk while the server runs survive. An unreadable file is
    left untouched (the in-memory value is still updated).
+
+   A :memory-search value the schema refuses throws and changes nothing.
 
    Under a bound `*config-source*` the write stays in memory: a test declares
    config, it does not rewrite the developer's ~/.config/hive-mcp."
@@ -299,10 +335,12 @@
      (if *config-source*
        (let [a (active-config-atom)
              kp (merge/resolve-key-path @a kp0)]
+         (refuse-memory-search! @a kp value)
          (swap! a assoc-in kp value))
        (do
          (when-not @global-config
            (load-global-config! path))
+         (refuse-memory-search! @global-config kp0 value)
          (let [kp (merge/resolve-key-path @global-config kp0)
                updated (swap! global-config assoc-in kp value)
                on-disk (config-io/read-config-file path)]

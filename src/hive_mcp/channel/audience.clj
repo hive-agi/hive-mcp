@@ -51,7 +51,8 @@
    at the position of that agent's last such row. Every other event (started,
    completed, error, aborted, ask) passes through verbatim and in place."
   (:require [clojure.string :as str]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-dsl.context.identity :refer [session-id-shape?]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -105,14 +106,17 @@
 (m/=> coordinator-reader? [:=> [:cat :any] :boolean])
 
 (defn coordinator-session
-  "The session token of a coordinator-lane id, or nil when the id names the
-   lane without one (\"coordinator\", \"coordinator-hive\"). The MCP lane
-   spells a session `coordinator:<session>` and may suffix `-<project>`; a
-   session token never contains a dash
-   (hive-dsl.context.identity/session-id-shape?), so the first dash ends it."
+  "The identity token after `coordinator:`, or nil for a sessionless lane.
+   A full UUID folds to its eight-hex session prefix. Only a PID or an
+   eight-hex session token may lose a `-<project>` suffix; other coordinator
+   names are kept whole, including their dashes."
   [id]
-  (when (and (some? id) (coordinator-reader? id))
-    (second (re-find #"^coordinator:([^-]+)" (str id)))))
+  (when-let [[_ token] (re-matches #"coordinator:(.+)" (str id))]
+    (or (second (re-matches #"([0-9a-f]{8})(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}" token))
+        (let [[head suffix] (str/split token #"-" 2)]
+          (if (and (seq suffix) (session-id-shape? head))
+            head
+            token)))))
 
 (m/=> coordinator-session [:=> [:cat :any] [:maybe :string]])
 

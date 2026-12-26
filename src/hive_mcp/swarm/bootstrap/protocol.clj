@@ -52,4 +52,7 @@
    [:project-id {:optional true} [:maybe :string]]
    [:parent-id {:optional true} [:maybe :string]]
    [:spawn-mode {:optional true} [:maybe :keyword]]
-   [:process-pid {:optional true} [:maybe :int]]])
+   [:process-pid {:optional true} [:maybe :int]]
+   [:spawned-by {:optional true} [:maybe :string]]
+   [:grant {:optional true} [:maybe :map]]
+   [:unrestricted? {:optional true} [:maybe :boolean]]])

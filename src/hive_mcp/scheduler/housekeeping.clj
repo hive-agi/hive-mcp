@@ -8,7 +8,7 @@
    Targets:
    - Stale callbacks (> 30 min)
    - Completed multi-async batches
-   - Event journal old entries
+   - Event journal entries past their TTL
    - Completed SAA states
    - Bounded atom GC sweep (TTL + capacity eviction)
    - Terminal liveness sweep and ledger cold sweep
@@ -97,7 +97,8 @@
    symbol resolved at call time, and the fallback a throwing task answers.
 
    1. stale callbacks (30 min threshold)  2. completed multi-async batches
-   3. event journal  4. completed SAA states
+   3. event journal: expired results only; a live one is still collectable
+   4. completed SAA states
    5. bounded atom GC sweep: evicts TTL-expired and over-capacity entries
       from every registered bounded atom (no GC death spiral from unbounded
       atom growth)
@@ -108,7 +109,8 @@
    it could not see (see the kg-gc ns)."
   [[:callbacks 'hive-mcp.swarm.callback/cleanup-stale! {:cleaned 0}]
    [:async-batches 'hive-mcp.tools.multi-async/gc-completed! {:cleaned 0}]
-   [:event-journal 'hive-mcp.tools.swarm.channel/clear-event-journal! {:cleared true}]
+   [:event-journal 'hive-mcp.tools.swarm.channel/expire-event-journal!
+    {:evicted-count 0 :remaining 0}]
    [:saa-states 'hive-mcp.agent.saa.orchestrator/clear-completed-states! {:cleaned 0}]
    [:gc-sweep 'hive-mcp.gc.bounded-atom/sweep-all!
     {:total-evicted 0 :atom-count 0 :duration-ms 0}]
