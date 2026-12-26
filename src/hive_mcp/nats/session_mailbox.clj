@@ -116,6 +116,18 @@
    [:listener {:optional true} :keyword]
    [:caller {:optional true} :string]])
 
+(def DeliveryStatus
+  "What this host knows about one sequence (`delivery-status`), by :state."
+  (let [base [:map [:inbox InboxId] [:seq :int] [:id [:maybe :string]]
+              [:client-display-confirmed? [:= false]] [:note :string]]]
+    [:or
+     (into base [[:state [:= "attached-whole"]] [:session :string] [:attached-at :int]])
+     (into base [[:state [:= "attached-cut"]] [:session :string] [:attached-at :int]
+                 [:reader {:optional true} Reader] [:handed-at {:optional true} :int]])
+     (into base [[:state [:= "handed-to-reader"]] [:reader Reader] [:handed-at :int]])
+     (into base [[:state [:= "waiting"]]])
+     (into base [[:state [:= "unknown"]] [:reason :string]])]))
+
 (def Ports
   "The swappable effects: :consume (fn [inbox handler opts] -> stop-fn),
    :now-ms (fn [] -> ms). Either may be absent (the default stays)."
@@ -576,6 +588,8 @@
              delivered-by {:state "handed-to-reader" :reader delivered-by :handed-at delivered-at}
              mail {:state "waiting"}
              :else {:state "unknown" :reason "No receipt for this sequence in this host's mailbox."}))))
+
+(m/=> delivery-status [:=> [:cat InboxId :int] DeliveryStatus])
 
 (defn render-block
   "Stage an intact INBOX block. The selected answer commits its snapshot;

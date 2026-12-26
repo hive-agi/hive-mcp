@@ -170,6 +170,8 @@
            false))
     true))
 
+(m/=> attach! [:=> [:cat [:tuple :string :string]] :boolean])
+
 (defn- cue-hits
   "How many of `cues` appear in `body`. The relevance signal for ordering."
   [body cues]
