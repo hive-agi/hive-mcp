@@ -381,7 +381,7 @@
   "Does event `[id payload]` write status doing, done or a holder, or ask
    for a requires re-check (`:kanban/requires-check`)?"
   [[id {:keys [new-status]}]]
-  (boolean (or (#{:kanban/claim :kanban/requires-check} id)
+  (boolean (or (#{:kanban/claim :kanban/transfer :kanban/requires-check} id)
                (contains? #{"doing" "done"} (pred/normalize-status new-status)))))
 
 (defn- as-written

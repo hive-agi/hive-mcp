@@ -275,6 +275,9 @@
                     (select-keys v [:rule :path :unmet :missing :basis
                                     :self-attested :problems]))))
 
+    (:kanban/handover-refused fx-map)
+    (r/err :kanban/handover-refused (:kanban/handover-refused fx-map))
+
     (seq fx-map)
     (r/ok fx-map)
 
@@ -311,10 +314,10 @@
       (cond
         (not (r/ok? res)) res
 
-        ;; A RequiresHeld map is a no-op, not a write: nothing had to be
-        ;; committed, so no outcome is expected (F4: never a false
+        ;; A RequiresHeld or AlreadyFree map is a no-op, not a write: nothing
+        ;; had to be committed, so no outcome is expected (F4: never a false
         ;; :kanban/write-failed, never a spurious WARN).
-        (:kanban/requires-held (:ok res)) res
+        (some (:ok res) [:kanban/requires-held :kanban/already-free]) res
 
         (nil? answer)
         (r/err :kanban/write-failed
