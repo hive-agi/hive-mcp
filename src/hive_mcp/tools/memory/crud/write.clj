@@ -215,7 +215,7 @@
         (record-stage-ms! progress stage (quot (- (System/nanoTime) t0) 1000000))))))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- find-target-store
   "Probe each registered IMemoryStore for `target-id`. Returns the

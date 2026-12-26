@@ -22,7 +22,7 @@
 # HIVE_MCP_LAUNCHER points the cases at another launcher (mutation checks).
 #
 # Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # shellcheck disable=SC2016  # stub bodies are expanded by the stub
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -17,7 +17,7 @@
    hive-mcp.server.lifecycle (same project) and is required directly."
   ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
   ;;
-  ;; SPDX-License-Identifier: AGPL-3.0-or-later
+  ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
   (:require [hive-mcp.dns.result :as result]
             [hive-mcp.protocols.lifecycle :as lifecycle]
             [hive-mcp.server.lifecycle :as server-lifecycle]

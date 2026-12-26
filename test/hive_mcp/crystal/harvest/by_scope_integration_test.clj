@@ -12,7 +12,7 @@
             [hive-mcp.crystal.harvest.partition :as p]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- mock-legacy-result
   "Shape mirrors what `harvest-all` returns today (single-scope).

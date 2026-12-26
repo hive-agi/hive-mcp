@@ -44,7 +44,7 @@
    [hive-datahike.kg.store]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- flush-pending!
   "Blocking sentinel: returns once the coalescing queue has drained, so an

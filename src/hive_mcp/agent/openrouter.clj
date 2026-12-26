@@ -17,7 +17,7 @@
             [hive-dsl.result :as r]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;;; ---------------------------------------------------------------------------
 ;;; Provider surface (facade over hive-mcp.agent.provider.*)

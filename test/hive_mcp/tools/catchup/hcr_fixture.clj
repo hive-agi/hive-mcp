@@ -15,7 +15,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- ago [minutes] (str (.minusSeconds (java.time.Instant/now) (* 60 minutes))))
 (defn- in-days [days] (str (.plusSeconds (java.time.Instant/now) (* 86400 days))))

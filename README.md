@@ -5,7 +5,7 @@
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.hive-agi/hive-mcp.svg)](https://clojars.org/io.github.hive-agi/hive-mcp)
 [![cljdoc](https://cljdoc.org/badge/io.github.hive-agi/hive-mcp)](https://cljdoc.org/d/io.github.hive-agi/hive-mcp/CURRENT)
 [![CI](https://github.com/hive-agi/hive-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/hive-agi/hive-mcp/actions/workflows/ci.yml)
-[![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.txt)
+[![License: MIT + No Capture License 1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 <!-- /hive-badges -->
 
@@ -319,7 +319,7 @@ just leave `tools/list`.
 └─────────────────────────┬────────────────────────────────┘
                           │ MCP protocol
 ┌─────────────────────────▼────────────────────────────────┐
-│  hive-mcp — THE HOST (AGPL-3.0)                          │
+│  hive-mcp — THE HOST (MITNC-1.1)                          │
 │                                                          │
 │   Memory  ──►  Chroma vectors + scoped entries           │
 │   KG      ──►  DataScript / Datalevin / Datahike         │
@@ -504,4 +504,4 @@ Everything else:
 
 ---
 
-[AGPL-3.0-or-later](LICENSE)
+[MIT + No Capture License 1.1](LICENSE)

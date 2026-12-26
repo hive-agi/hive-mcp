@@ -15,7 +15,7 @@
             [clojure.test :refer [deftest is testing]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private header-re
   "A comment line carrying an SPDX id. Anchored on the comment prefix so a
@@ -90,7 +90,7 @@
 (deftest repository-headers-match-version-edn
   (let [declared (declared-licence)
         sources  (repo-sources)]
-    (is (= "AGPL-3.0-or-later" declared))
+    (is (= "MIT + No Capture License 1.1" declared))
     (is (< 1000 (count sources)) "the walk must actually see the repository")
     (is (= [] (drift declared known-exceptions sources))
         "SPDX headers that disagree with version.edn :license")))

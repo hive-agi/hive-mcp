@@ -33,7 +33,7 @@
 # available (no systemd user manager, no /proc), never to a failure.
 #
 # Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 # oom_adj_set <value>: set THIS shell's oom_score_adj; children inherit it.
 # Raising always works; lowering needs CAP_SYS_RESOURCE. Prints the outcome.

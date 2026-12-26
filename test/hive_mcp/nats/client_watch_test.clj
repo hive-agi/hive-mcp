@@ -10,7 +10,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; the atom itself, not its var: it is a defonce, so deref-at-load is stable
 (def ^:private connection @#'client/connection)

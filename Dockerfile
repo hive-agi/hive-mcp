@@ -39,7 +39,7 @@ ARG DEPS_OVERLAY=starter.deps.edn
 LABEL org.opencontainers.image.title="hive-mcp"
 LABEL org.opencontainers.image.description="Hive MCP server: agent coordination, memory and knowledge graph"
 LABEL org.opencontainers.image.source="https://github.com/hive-agi/hive-mcp"
-LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.1"
 
 # git: tools.deps git coordinates; lynx: hive-crawl HTML-to-text; curl: probes
 RUN apt-get update \

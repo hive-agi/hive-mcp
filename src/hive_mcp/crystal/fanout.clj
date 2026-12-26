@@ -43,7 +43,7 @@
             [malli.util :as mu]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; =============================================================================
 ;; Scope tag constants (step 6) — declared up-front so downstream defs can

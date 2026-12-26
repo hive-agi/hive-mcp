@@ -8,7 +8,7 @@
             [hive-mcp.tools.migrate.kanban.state :as state]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- tmp-state-path []
   (let [dir (str (System/getProperty "java.io.tmpdir")

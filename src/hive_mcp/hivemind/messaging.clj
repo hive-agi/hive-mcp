@@ -31,7 +31,7 @@
   (:import [java.lang Exception]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; Value schemas for the contracts below. The message shapes transcribe the
 ;; docstrings of registry->messages, shout-with-verdict! and cap-message.

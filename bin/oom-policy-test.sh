@@ -6,7 +6,7 @@
 #   bin/oom-policy-test.sh            # prints one line per case, exits 1 on failure
 #
 # Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # Cases change PATH inside $(...) on purpose (fake systemd-run, local to the
 # case) and pass sh -c bodies whose $1 the inner sh expands.
 # shellcheck disable=SC2030,SC2031,SC2016

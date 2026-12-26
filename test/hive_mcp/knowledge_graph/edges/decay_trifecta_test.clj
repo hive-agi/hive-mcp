@@ -12,7 +12,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private d 'hive-mcp.knowledge-graph.edges.decay)
 (def ^:private day-ms (* 24 60 60 1000))

@@ -23,7 +23,7 @@
             [hive-spi.agent.spawn-route :as sr]
             [hive-spi.agent.spawn-route.registry :as slot]
             [hive-spi.agent.spawn-route.stub :as stub]))
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; The spawn path preflights a provider only when the resolved mode is a
 ;; REGISTERED headless backend. A dummy one lets the gate run without a real

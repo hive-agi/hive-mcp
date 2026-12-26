@@ -23,7 +23,7 @@
             [hive-mcp.tools.kanban.phase-agents :as pa]
             [hive-mcp.tools.kanban.triple-decl :as decl]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn move-fx
   "Pure handler. Given coeffects (entry + project-id) and an event, return

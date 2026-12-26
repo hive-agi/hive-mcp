@@ -20,7 +20,7 @@
             [hive-mcp.tools.memory.crud.edge-queue :as eq]
             [hive-mcp.tools.memory.crud.write :as wr]))
 
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- temp-queue-dir []
   (str (java.nio.file.Files/createTempDirectory

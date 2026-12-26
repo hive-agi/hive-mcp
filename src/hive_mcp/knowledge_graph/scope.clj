@@ -11,7 +11,7 @@
             [hive-mcp.project.scope :as ps]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn read-direct-project-config [directory] (ps/read-direct-project-config directory))
 (defn resolve-project-id [project-id] (ps/resolve-project-id project-id))
