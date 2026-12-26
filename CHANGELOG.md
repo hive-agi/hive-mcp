@@ -37,6 +37,12 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Added
 
+- `kanban release` (`task_id`, `expected_owner`) clears a card's claim, and
+  `kanban transfer` (plus `new_owner`) hands it over in one commit. Both leave
+  the status alone, read the holder under the per-card lock and refuse, naming
+  the present holder, when it is not the expected one. Releasing a card nobody
+  holds answers `released: false`. The lock is per process.
+  (kanban 20261222205215-401020e5)
 - `memory-search.query-template` in config.edn: the template the query of the
   `memory search` command is shaped with before it is embedded. Absent or
   `:raw` sends the query as given, as before; `:qwen3-retrieval-v1` puts the

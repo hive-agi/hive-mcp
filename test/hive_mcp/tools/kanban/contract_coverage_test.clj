@@ -26,7 +26,8 @@
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
     hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief
-    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments])
+    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments
+    hive-mcp.tools.kanban.handover])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -68,11 +69,13 @@
     ;; (phase-agents-param, reset-context-param) live on
     ;; hive-mcp.tools.memory-kanban, which this gate does not walk (it covers
     ;; src/hive_mcp/tools/kanban only); they carry m/=> contracts too.
-    ;; 224 = 221 + ATTEST-2: triple-attest caller-of, writer-record,
-    ;; live-lineage?.
-    ;; 225 = 224 + ATTEST-3: triple-attest verified-writer?.
-    (is (= 225 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 225 (count (:covered report))))))
+    ;; 227 = 221 + KANBAN-RELEASE-IF-OWNER: handover (release-fx,
+    ;; transfer-fx, register!, dispatch-release!, dispatch-transfer!) and
+    ;; claim strip-claim, public for it
+    ;; 231 = 227 + ATTEST-2 and ATTEST-3: triple-attest caller-of,
+    ;; writer-record, live-lineage?, verified-writer?
+    (is (= 231 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 231 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

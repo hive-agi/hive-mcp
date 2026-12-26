@@ -6,7 +6,8 @@
    card's content `:claim`. A second claim by an unrelated owner is refused,
    naming the holder and since, unless the caller passes steal_claim. A claim
    held by a dead owner is taken over silently. A move to `todo` or `done`
-   clears the claim. Moving the card does not by itself stop a second
+   clears the claim, whoever holds it; hive-mcp.tools.kanban.handover clears
+   or hands over the claim of a NAMED holder. Moving the card does not by itself stop a second
    coordinator from taking it (tool-friction 20261109113824-1b6c42b4: two
    coordinators spawned lings on one card).
 
@@ -187,7 +188,10 @@
        " and that owner is still live. Coordinate with it, or pass"
        " steal_claim=true to take the card over."))
 
-(defn- strip-claim [content] (dissoc content :claim "claim"))
+(defn strip-claim
+  "Pure: `content` with no claim, under either key spelling."
+  [content]
+  (dissoc content :claim "claim"))
 
 (defn apply-claim
   "Pure: `content` with the claim `verdict` applied for a move to `new-status`
@@ -396,6 +400,7 @@
 (m/=> decide [:=> [:cat :map] Verdict])
 (m/=> refused? [:=> [:cat :any] :boolean])
 (m/=> refusal-message [:=> [:cat :any :map] :string])
+(m/=> strip-claim [:=> [:cat [:maybe :map]] [:maybe :map]])
 (m/=> apply-claim [:=> [:cat [:maybe :map] [:maybe :string] :any [:maybe :string] [:maybe :string]] [:maybe :map]])
 (m/=> claims-on? [:=> [:cat [:maybe :string]] :boolean])
 (m/=> token-session-ids [:=> [:cat :any [:maybe [:sequential SessionRecord]]] [:set :string]])
