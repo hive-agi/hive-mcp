@@ -69,7 +69,12 @@
     [(str/replace (.getPath f) java.io.File/separatorChar \/) (slurp f)]))
 
 (defn- declared-licence []
-  (get-in (edn/read-string (slurp "version.edn")) [:license :name]))
+  (let [name (get-in (edn/read-string (slurp "version.edn")) [:license :name])]
+    ;; An SPDX identifier the headers use for a licence whose display name
+    ;; differs (MITNC-1.1 has no OSI SPDX id, so it is LicenseRef-MITNC-1.1).
+    (case name
+      "MIT + No Capture License 1.1" "LicenseRef-MITNC-1.1"
+      name)))
 
 (deftest spdx-ids-reads-comment-headers-only
   (is (= ["MIT"] (spdx-ids (str ";; Copyright\n;;\n;; SPDX-License-Identifier: MIT\n"))))
@@ -90,7 +95,7 @@
 (deftest repository-headers-match-version-edn
   (let [declared (declared-licence)
         sources  (repo-sources)]
-    (is (= "MIT + No Capture License 1.1" declared))
+    (is (= "LicenseRef-MITNC-1.1" declared))
     (is (< 1000 (count sources)) "the walk must actually see the repository")
     (is (= [] (drift declared known-exceptions sources))
         "SPDX headers that disagree with version.edn :license")))
