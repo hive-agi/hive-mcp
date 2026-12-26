@@ -991,14 +991,20 @@
            ;; :block/*, rendered by tag. The host names none of them, so a new
            ;; block is an addon plus a config entry rather than a commit here.
            blocks-cap (:allowance (spend-piggyback-budget remaining-memory blocks/max-response-chars 0))
-           extra-blocks (metrics/timed [:mcp/mw :piggyback :blocks]
-                          (blocks/render request-ctx blocks-cap))
+           extra-blocks (binding [blocks/*stage-attachments?* true]
+                          (metrics/timed [:mcp/mw :piggyback :blocks]
+                            (blocks/render request-ctx blocks-cap)))
+           ;; Budget all selected blocks, but commit staged blocks only after
+           ;; the rest of the response has been built successfully.
+           [staged ordinary] ((juxt filter remove) #(-> % meta :attach!) extra-blocks)
            blocks-content (reduce (fn [acc [tag body]] (id/wrap-delimited-block acc tag body))
-                                  memory-content extra-blocks)
+                                  memory-content ordinary)
+           staged-chars (reduce (fn [n [tag body]] (+ n (count body) (* 2 (count tag)) 17)) 0 staged)
            remaining-blocks (:remaining (spend-piggyback-budget remaining-memory
                                                blocks/max-response-chars
-                                               (- (piggyback-content-chars blocks-content)
-                                                  (piggyback-content-chars memory-content))))
+                                               (+ staged-chars
+                                                  (- (piggyback-content-chars blocks-content)
+                                                     (piggyback-content-chars memory-content)))))
            catchup-cap (:allowance (spend-piggyback-budget remaining-blocks 4000 0))
            catchup-blocks (when (> catchup-cap 100)
                             (metrics/timed [:mcp/mw :piggyback :catchup]
@@ -1023,7 +1029,11 @@
            hivemind-msgs (metrics/timed [:mcp/mw :piggyback :hivemind]
                            (get-piggyback-messages hm-agent-id hm-project-id
                                                    (ctx-id/caller-id-string caller)))]
-       (id/wrap-piggyback catchup-content hivemind-msgs)))))
+       (reduce (fn [content [tag body :as block]]
+                 (let [attached (id/wrap-delimited-block content tag body)]
+                   (if (blocks/attach! block) attached content)))
+               (id/wrap-piggyback catchup-content hivemind-msgs)
+               staged)))))
 
 (m/=> wrap-handler-piggybacks [:function [:=> [:cat Handler] Handler] [:=> [:cat Handler ToolName] Handler]])
 

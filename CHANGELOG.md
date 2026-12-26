@@ -67,6 +67,11 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- Inbox mail stays pending when its block does not fit a tool answer. An
+  oversized message is identified by sequence with instructions to recover
+  it whole using `swarm inbox read inbox=… seq=…`. Send receipts point to
+  `swarm inbox status inbox=… seq=…`, which reports this host's attachment
+  evidence, not whether the client displayed the answer.
 - A project scan (every `workflow catchup` of a stale tree runs one) replaced
   the cached project tree with the projects below its own root. Until the next
   scan, every parent project outside that root lost its children: `memory

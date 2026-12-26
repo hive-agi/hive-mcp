@@ -5,9 +5,8 @@
    time the host learns its identity (hive-mcp.spi.session observer :start,
    fired by the first tool call), with no `inbox arm` by the agent. The
    listener (hive-mcp.nats.inbox-consumer/consume!, a port here) moves every
-   message into this session's mailbox. Three readers take from the mailbox,
-   and only through `take!`, so each message is handed over EXACTLY ONCE
-   whichever reader comes first:
+   message into this session's mailbox. The first full hand-off wins across
+   three readers, with targeted replay available while the message is kept:
      - the ---INBOX--- piggyback block on the session's next tool call
        (`render-block`, registered as :block/inbox in hive-mcp.channel.blocks)
      - a parked `ss wait` (hive-agent), woken by `park!` the moment mail lands
@@ -21,12 +20,12 @@
    redelivered by the broker (after the durable's ack wait) to the listener
    of the next host. The price: a held message is redelivered once per ack
    wait while it waits (dropped here as a seq already seen, its handle
-   refreshed), and the inbox's ack-pending grows with its unread mail. From
-   the mailbox to the model it is AT-MOST-ONCE per hand-off: `take!` marks a
-   message delivered as it is put in a tool result. A result the client drops
-   does not lose the mail silently: the last `delivered-cap` delivered
-   messages stay readable (`recent`, `inbox read recent=true`), each flagged
-   delivered with the reader that took it.
+   refreshed), and the inbox's ack-pending grows with its unread mail.
+   Piggyback rendering stages without taking mail. Attaching the whole block
+   records the session and time, then acknowledges the whole messages. An
+   oversized message gets a notice and remains pending for explicit read.
+   These are server hand-offs, not proof of client display. The most recent
+   `delivered-cap` full hand-offs stay readable on this host.
 
    Strata (CPPB):
      Value objects  Mail, Binding, Reach
@@ -60,8 +59,8 @@
    [:meta {:optional true} [:maybe :map]] [:ts {:optional true} [:maybe :int]]])
 
 (def Reach
-  "What a sender can expect: :parked (a wait was woken now), :live (bound;
-   the next tool call carries it), :stored-only (no listener in this host)."
+  "Listener state at send time: :parked (a wait is registered), :live
+   (listener bound), or :stored-only (no listener in this host)."
   [:enum :parked :live :stored-only])
 
 (def Caller
@@ -116,6 +115,18 @@
    [:held {:optional true} [:int {:min 0}]]
    [:listener {:optional true} :keyword]
    [:caller {:optional true} :string]])
+
+(def DeliveryStatus
+  "What this host knows about one sequence (`delivery-status`), by :state."
+  (let [base [:map [:inbox InboxId] [:seq :int] [:id [:maybe :string]]
+              [:client-display-confirmed? [:= false]] [:note :string]]]
+    [:or
+     (into base [[:state [:= "attached-whole"]] [:session :string] [:attached-at :int]])
+     (into base [[:state [:= "attached-cut"]] [:session :string] [:attached-at :int]
+                 [:reader {:optional true} Reader] [:handed-at {:optional true} :int]])
+     (into base [[:state [:= "handed-to-reader"]] [:reader Reader] [:handed-at :int]])
+     (into base [[:state [:= "waiting"]]])
+     (into base [[:state [:= "unknown"]] [:reason :string]])]))
 
 (def Ports
   "The swappable effects: :consume (fn [inbox handler opts] -> stop-fn),
@@ -473,17 +484,125 @@
 ;; Piggyback block
 ;; =============================================================================
 
-(defn render-block
-  "The :block/inbox emitter: the ---INBOX--- body for the calling session,
-   taking (and so delivering) what fits `block-budget`; nil when none."
-  [{:keys [caller-id]}]
-  (when-let [id (inbox-of-caller caller-id)]
-    (when (seq (get-in @mailboxes* [id :pending]))
-      (let [{:keys [mail remaining]} (take! id :piggyback block-budget)]
-        (block-text id mail remaining)))))
+(defn- cut-notice [id mail]
+  (str "Message body omitted (too large for INBOX): seq=" (:seq mail)
+       (when (and (:id mail) (<= (count (:id mail)) 128))
+         (str " id=" (pr-str (:id mail))))
+       ". Read it whole: swarm inbox read inbox=" id " seq=" (:seq mail)))
 
-;; the ctx every block emitter is handed (only :caller-id is read)
-(m/=> render-block [:=> [:cat blocks/BlockCtx] [:maybe :string]])
+(defn- block-plan [id pending answer-budget]
+  (let [ceiling (min block-budget blocks/max-body-chars)
+        budget (min ceiling answer-budget)
+        eligible (into [] (remove :cut-at) pending)
+        header (fn [n remaining]
+                 (str n " inbox message(s) for " id
+                      (when (pos? remaining) (str " (" remaining " more waiting)"))
+                      ":\n"))
+        render (fn [n lines] (str (header n (- (count eligible) n)) (str/join "\n" lines)))]
+    (loop [[mail & more] eligible selected [] lines []]
+      (let [n (count selected)
+            plan (fn [] (when (pos? n) {:body (render n lines) :selected selected}))]
+        (if-not mail
+          (plan)
+          (let [whole (mail-text mail)
+                cut? (> (+ (count (header 1 0)) (count whole)) ceiling)
+                line (if cut? (cut-notice id mail) whole)
+                next-lines (conj lines line)
+                ;; At the boundary, keep a whole message rather than a count hint.
+                fits? (<= (count (render (inc n) next-lines)) budget)]
+            (cond
+              fits? (recur more (conj selected [mail cut?]) next-lines)
+              (and (zero? n) (<= (+ (count (header 1 0)) (count line)) budget))
+              {:body (str (header 1 0) line) :selected [[mail cut?]]}
+              :else (plan))))))))
+
+(defn- attach-mail! [id monitor caller selected]
+  (let [now ((:now-ms @ports*))
+        planned (into {} (map (fn [[mail cut?]] [(:seq mail) [mail cut?]])) selected)
+        whole (into #{} (keep (fn [[mail cut?]] (when-not cut? (:seq mail)))) selected)]
+    (loop []
+      (let [old @mailboxes*
+            box (get old id)
+            pending (:pending box)]
+        (if (and (identical? monitor (:monitor box))
+                 (= (mapv first selected) (filterv #(contains? planned (:seq %)) pending)))
+          (let [marked (mapv #(assoc % :delivered-by :piggyback :delivered-at now
+                                     :attached-session caller)
+                             (filter #(whole (:seq %)) pending))
+                retained (into [] (comp (remove #(whole (:seq %)))
+                                         (map #(if (contains? planned (:seq %))
+                                                 (assoc % :cut-at now :cut-session caller)
+                                                 %))) pending)
+                next (-> box
+                         (assoc :pending retained)
+                         (update :handles #(apply dissoc % whole))
+                         (update :delivered #(vec (take-last delivered-cap (into % marked)))))]
+            (if (compare-and-set! mailboxes* old (assoc old id next))
+              (do (doseq [s whole :let [ack! (get-in box [:handles s :ack!])] :when ack!]
+                    (try (ack!) (catch Throwable t
+                                  (log/debug "[session-mailbox] ack failed for" id (.getMessage t)))))
+                  true)
+              (recur)))
+          false)))))
+
+(defn- find-seq [messages s]
+  (some #(when (= s (:seq %)) %) messages))
+
+(defn read-by-seq!
+  "Take one pending message, or replay one recent full hand-off. Other mail
+   is not drained. A previously attached cut notice stays in the receipt."
+  [id s]
+  (let [now ((:now-ms @ports*))]
+    (loop []
+      (let [old @mailboxes*
+            {:keys [pending delivered handles] :as box} (get old id)]
+        (if-let [mail (find-seq pending s)]
+          (let [marked (assoc mail :delivered-by :read :delivered-at now)
+                next (assoc box
+                            :pending (filterv #(not= s (:seq %)) pending)
+                            :delivered (vec (take-last delivered-cap (conj delivered marked)))
+                            :handles (dissoc handles s))]
+            (if (compare-and-set! mailboxes* old (assoc old id next))
+              (do (when-let [ack! (get-in handles [s :ack!])]
+                    (try (ack!) (catch Throwable t
+                                  (log/debug "[session-mailbox] ack failed for" id (.getMessage t)))))
+                  marked)
+              (recur)))
+          (find-seq delivered s))))))
+
+(m/=> read-by-seq! [:=> [:cat InboxId :int] [:maybe DeliveredMail]])
+
+(defn delivery-status
+  "This host's evidence about a sequence. Never infers client display."
+  [id s]
+  (let [{:keys [pending delivered]} (get @mailboxes* id)
+        {:keys [cut-at cut-session delivered-at delivered-by attached-session] :as mail}
+        (or (find-seq pending s) (find-seq delivered s))]
+    (merge {:inbox id :seq s :id (:id mail)
+            :client-display-confirmed? false
+            :note "Client display is not confirmed by the server."}
+           (cond
+             attached-session {:state "attached-whole" :session attached-session :attached-at delivered-at}
+             cut-at (cond-> {:state "attached-cut" :session cut-session :attached-at cut-at}
+                      delivered-by (assoc :reader delivered-by :handed-at delivered-at))
+             delivered-by {:state "handed-to-reader" :reader delivered-by :handed-at delivered-at}
+             mail {:state "waiting"}
+             :else {:state "unknown" :reason "No receipt for this sequence in this host's mailbox."}))))
+
+(m/=> delivery-status [:=> [:cat InboxId :int] DeliveryStatus])
+
+(defn render-block
+  "Stage an intact INBOX block. The selected answer commits its snapshot;
+   a concurrent reader or another lane can make that snapshot stale."
+  [{:keys [caller-id block-char-budget]}]
+  (when-let [id (inbox-of-caller caller-id)]
+    (let [{:keys [pending monitor]} (get @mailboxes* id)
+          budget (if block-char-budget (- block-char-budget (* 2 (count "INBOX")) 17) block-budget)]
+      (when (pos? budget)
+        (when-let [{:keys [body selected]} (block-plan id pending budget)]
+          {:body body :attach! #(attach-mail! id monitor caller-id selected)})))))
+
+(m/=> render-block [:=> [:cat blocks/BlockCtx] [:maybe [:map [:body :string] [:attach! ifn?]]]])
 
 ;; =============================================================================
 ;; Idle sweep: the per-session end signal
@@ -553,8 +672,15 @@
    `hive-mcp.spi.session/record-session-end!` (:end): at host shutdown, and
    when the idle sweep (`sweep-idle!`, every `sweep-every-ms`) finds it idle."
   []
-  (session/add-session-observer! observer-key {:start #(bind! %)
-                                               :end   (fn [id _reason] (unbind! id))})
+  (session/add-session-observer!
+   observer-key
+   {:start #(bind! %)
+    :end (fn [caller _reason]
+           (when-let [id (inbox-of-caller caller)]
+             ;; A project-suffixed lane can end while another lane still
+             ;; uses the same session token and listener.
+             (when-not (some #(= id (inbox-of-caller %)) (session/known-sessions))
+               (unbind! caller))))})
   (ext/register! :block/inbox #'render-block)
   (start-sweeper!)
   (doseq [id (session/known-sessions)]
