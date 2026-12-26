@@ -44,7 +44,8 @@
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.presence.hooks :as presence-hooks]
             [hive-mcp.tools.kanban.phase-agents :as pa]
-            [hive-mcp.tools.kanban.triple-decl :as decl]))
+            [hive-mcp.tools.kanban.triple-decl :as decl]
+            [hive-mcp.tools.kanban.handover :as handover]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -899,6 +900,41 @@
    The replaced text joins the history, so a restore can itself be undone."
   [params]
   (safe-call :kanban/restore-failed #(with-store (restore* params))))
+
+(defn- release*
+  [{:keys [task_id id expected_owner]}]
+  (let [task-id (or task_id id)
+        res     (handover/dispatch-release! {:task-id task-id :expected-owner expected_owner})]
+    (if (r/ok? res)
+      (mcp-json {:id task-id :released (not (contains? (:ok res) :kanban/already-free))})
+      (mcp-error (or (:message res) (str "Release failed: " (:error res)))))))
+
+(defn- transfer*
+  [{:keys [task_id id expected_owner new_owner]}]
+  (let [task-id (or task_id id)
+        res     (handover/dispatch-transfer! {:task-id task-id :expected-owner expected_owner
+                                              :new-owner new_owner})]
+    (if (r/ok? res)
+      (mcp-json {:id    task-id
+                 :claim (claim/claim-of (get-in res [:ok :kanban/facade-update :payload :content]))})
+      (mcp-error (or (:message res) (str "Transfer failed: " (:error res)))))))
+
+(defn handle-mem-kanban-release
+  "Clear a task's claim if `expected_owner` holds it; the status stays.
+   Another holder refuses the call and is named. {:released false} says the
+   card had no claim."
+  [params]
+  (safe-call :kanban/release-failed #(with-store (release* params))))
+
+(defn handle-mem-kanban-transfer
+  "Hand a task's claim from `expected_owner` to `new_owner` in one commit;
+   the status stays. Another holder, or none, refuses the call and is named."
+  [params]
+  (safe-call :kanban/transfer-failed #(with-store (transfer* params))))
+
+(m/=> handle-mem-kanban-release [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-transfer [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (defn- attach*
   [params]
