@@ -189,20 +189,26 @@
        " steal_claim=true to take the card over."))
 
 (defn strip-claim
-  "Pure: `content` with no claim, under either key spelling."
+  "Pure: `content` with no claim, under either key spelling. Whoever held it
+   stays on the card's list of holders (`with-holders`)."
   [content]
-  (dissoc content :claim "claim"))
+  (let [owner (:owner (claim-of content))]
+    (-> (cond-> content owner (with-holders [{:id owner}]))
+        (dissoc :claim "claim"))))
 
 (defn apply-claim
   "Pure: `content` with the claim `verdict` applied for a move to `new-status`
    (nil for a claim with no status move). A move to todo or done clears the
    claim; :take/:steal/:reclaim record {:owner owner :since now}; every other
-   verdict leaves the content as it is."
+   verdict leaves the content as it is. The old and the new owner stay on the
+   card's list of holders (`with-holders`)."
   [content new-status verdict owner now]
   (cond
     (#{"todo" "done"} new-status) (strip-claim content)
     (#{:take :steal :reclaim} verdict)
-    (-> (strip-claim content) (assoc :claim {:owner owner :since now}))
+    (-> (strip-claim content)
+        (with-holders [{:id owner}])
+        (assoc :claim {:owner owner :since now}))
     :else content))
 
 (defn claims-on?
@@ -400,6 +406,7 @@
 (m/=> decide [:=> [:cat :map] Verdict])
 (m/=> refused? [:=> [:cat :any] :boolean])
 (m/=> refusal-message [:=> [:cat :any :map] :string])
+(m/=> holders-of [:=> [:cat [:maybe :map]] [:vector holders/Holder]])
 (m/=> strip-claim [:=> [:cat [:maybe :map]] [:maybe :map]])
 (m/=> apply-claim [:=> [:cat [:maybe :map] [:maybe :string] :any [:maybe :string] [:maybe :string]] [:maybe :map]])
 (m/=> claims-on? [:=> [:cat [:maybe :string]] :boolean])

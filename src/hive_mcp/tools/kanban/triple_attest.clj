@@ -1,36 +1,36 @@
 (ns hive-mcp.tools.kanban.triple-attest
-  "Who wrote a card's evidence tags (review nit N2 of card 20261210141039-6b6414ec).
+  "Who wrote a card's evidence, who has held the card, and who made it: the
+   facts `attest-policy/permits?` judges, read from the request, the swarm
+   registry and the card.
 
-   A card's content keeps `:evidence-by` {evidence-tag writer-record}. An
-   update that adds an evidence tag records its writer in the same commit;
-   one that removes the tag drops the record. A tag fact counts as evidence
-   only when a writer is on record for it and that writer is not the card's
-   claimant nor its lineage: a claimant cannot attest its own work.
+   A writer is on record only when the request's identity verified and its
+   lineage is readable up to a coordinator (`lineage`); any other writer is
+   unattributable and its evidence counts for nothing. The record is read AT
+   WRITE TIME, so a done move is judged on it after the ling has left the
+   registry.
 
-   The writer's lineage (writer, parent, spawned-by, kanban-task-id) is read
-   from the swarm registry AT WRITE TIME (`writer-record`) and stored in the
-   record, so the done move is judged on the recorded lineage (`lineage?`),
-   never on the live registry, which no longer holds a finished ling. A
-   writer without verified identity and attributable lineage counts for
-   nothing. A legacy string or pre-verification writer map in `:evidence-by`
-   is not proof. Evidence memories use a separate server-issued record."
+   A card's content keeps `:evidence-by` {evidence-tag token}: the record of
+   the tag's writer, signed by the server for that card and tag
+   (`evidence-seal`). An update that adds an evidence tag records its writer
+   in the same commit; one that removes the tag drops the record. `:creator`
+   is signed the same way when the card is created. Evidence memories carry
+   the same record in a tag (hive-mcp.tools.memory.evidence-provenance)."
   (:require [clojure.string :as str]
             [hive-mcp.context.request :as request]
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.kanban.attest-policy :as policy]
             [hive-mcp.tools.kanban.claim :as claim]
+            [hive-mcp.tools.kanban.evidence-seal :as seal]
+            [hive-mcp.tools.kanban.holders :as holders]
+            [hive-mcp.tools.kanban.predicates :as pred]
             [hive-mcp.tools.kanban.transitions :as kt]
-            [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
-(defn evidence-writers
-  "The content's record {evidence-tag writer-record}, string keys. A
-   writer-record is a map (see `writer-record`) or a legacy writer string."
-  [content]
-  (let [rec (kt/content-val content :evidence-by nil)]
-    (if (map? rec)
-      (into {} (map (fn [[k v]] [(if (keyword? k) (subs (str k) 1) (str k)) v])) rec)
-      {})))
+;; -----------------------------------------------------------------------------
+;; Who is asking
+;; -----------------------------------------------------------------------------
 
 (defn caller-of
   "Who the event speaks as for claim comparison: verified caller, then
@@ -42,6 +42,29 @@
          (request/current-caller-id)
          (:_caller_id payload)]))
 
+(defn verified-agent
+  "The agent the request in flight speaks as: the one its credential names,
+   else its verified caller id. nil when the identity did not verify."
+  []
+  (when-let [caller (request/current-verified-caller-id)]
+    (holders/agent-key (or (get-in (request/current-identity) [:claims :agent-id]) caller))))
+
+(defn- session-role
+  "The role the server set on the verified identity. The identity's :claimant
+   is a routing classification, not a role."
+  []
+  (when (request/current-verified-caller-id)
+    (:session-role (request/current-identity))))
+
+(defn operator?
+  "Is the request in flight the operator's own, by a server-set role?"
+  []
+  (= :operator (session-role)))
+
+;; -----------------------------------------------------------------------------
+;; Lineage
+;; -----------------------------------------------------------------------------
+
 (defn slave-row
   "The swarm registry row of `id` (the lineage read), or nil. Never throws.
    A test seam: with-redefs it to answer a lineage without a live registry."
@@ -51,146 +74,179 @@
      (when-let [f (requiring-resolve 'hive-mcp.swarm.datascript.queries/get-slave)]
        (f id)))))
 
-(defn- ok-id [x] (some-> x str str/trim not-empty))
+(def max-lineage-depth 32)
 
-(defn- row-lineage?
-  "Is registry row `row` the lineage of holder `h` (owner-key'd) for card
-   `task-id`? A nil card id never matches."
-  [row h task-id]
-  (let [t (ok-id task-id) rt (ok-id (:slave/kanban-task-id row))]
-    (boolean
-     (and (map? row) h
-          (or (= h (claim/owner-key (:slave/parent row)))
-              (= h (claim/owner-key (:slave/spawned-by row)))
-              (and t rt (= t rt)))))))
+(defn- row-facts
+  "One registry `row` as {:spawner :parent :card :readable?}. It is not
+   readable when it records no spawner, or was restored from a snapshot and
+   names no card: the snapshot does not say whether there was one."
+  [row]
+  (let [parent  (:slave/parent row)
+        spawner (holders/agent-key (:slave/spawned-by row))
+        card    (some-> (:slave/kanban-task-id row) str str/trim not-empty)]
+    {:spawner   spawner
+     :parent    (holders/agent-key (if (map? parent) (:slave/id parent) parent))
+     :card      card
+     :readable? (boolean (and spawner (or card (nil? (:slave/restored-at row)))))}))
+
+(defn lineage
+  "Everyone up agent `id`'s chain of spawners and the cards on the way:
+   {:ancestors [agent-key] :cards [card-id] :complete? bool}. A coordinator
+   ends the chain. :complete? is false when a row is missing or not readable
+   before that, or the chain loops."
+  [id]
+  (loop [k (holders/agent-key id) seen #{} up [] cards [] ok? true]
+    (let [row (when-not (or (nil? k) (holders/coordinator-id? k) (seen k)
+                            (>= (count seen) max-lineage-depth))
+                (slave-row k))]
+      (if (nil? row)
+        {:ancestors (into [] (distinct) up)
+         :cards     (into [] (distinct) cards)
+         :complete? (boolean (and ok? k (holders/coordinator-id? k)))}
+        (let [{:keys [spawner parent card readable?]} (row-facts row)]
+          (recur (or spawner parent)
+                 (conj seen k)
+                 (into up (remove nil?) [spawner parent])
+                 (cond-> cards card (conj card))
+                 (and ok? readable?)))))))
 
 (defn writer-record
-  "Snapshot the verified caller's lineage at write time. Only a server-set
-   :session-role on the verified identity can designate a coordinator. The
-   identity's :claimant field is a routing classification, not a role. No
-   current adapter supplies :session-role; coordinator writes without a
-   registry row therefore remain unattributable."
+  "The `attest-policy/Record` of `writer`, read now, or nil when it is
+   unattributable: it is not the verified caller of the request, it is a
+   coordinator without a server-set role, or its lineage is not complete."
   [writer]
-  (let [id (request/current-verified-caller-id)
-        w  (claim/owner-key writer)]
-    (when w
-      (if (and id (= w (claim/owner-key id)))
-        (let [{:keys [session-role claims]} (request/current-identity)]
-          (if (= :coordinator session-role)
-            {:writer w :verified? true :coordinator? true}
-            (if-let [row (slave-row (or (:agent-id claims) id))]
-              (cond-> {:writer w :verified? true}
-                (:agent-id claims)                 (assoc :agent-id (:agent-id claims))
-                (ok-id (:slave/parent row))         (assoc :parent (claim/owner-key (:slave/parent row)))
-                (ok-id (:slave/spawned-by row))     (assoc :spawned-by (claim/owner-key (:slave/spawned-by row)))
-                (ok-id (:slave/kanban-task-id row)) (assoc :kanban-task-id (str (:slave/kanban-task-id row))))
-              {:writer w :unattributable? true})))
-        {:writer w :unattributable? true}))))
+  (let [caller (holders/agent-key (request/current-verified-caller-id))
+        agent  (verified-agent)]
+    (when (and caller agent (= caller (holders/agent-key writer)))
+      (let [{:keys [ancestors cards complete?]}
+            (cond (#{:coordinator :operator} (session-role)) {:complete? true}
+                  (holders/coordinator-id? agent)            {:complete? false}
+                  :else                                      (lineage agent))]
+        (when complete?
+          (cond-> {:writer agent}
+            (not= caller agent) (assoc :caller caller)
+            (seq ancestors)     (assoc :ancestors ancestors)
+            (seq cards)         (assoc :cards cards)))))))
 
-(defn verified-writer?
-  "Is this a record from the verified writer path, with attributable lineage?"
-  [record]
-  (boolean (and (map? record) (true? (:verified? record))
-                (ok-id (:writer record)) (not (:unattributable? record)))))
+;; -----------------------------------------------------------------------------
+;; Holders
+;; -----------------------------------------------------------------------------
 
-(m/=> verified-writer? [:=> [:cat :any] :boolean])
+(defn- with-lineage
+  "Holder `h` with the ancestors its registry row names now added."
+  [{:keys [id ancestors]}]
+  (let [up (into [] (distinct) (concat ancestors (:ancestors (lineage id))))]
+    (cond-> {:id id} (seq up) (assoc :ancestors up))))
 
-(defn- record-for
-  "The writer-record of `writer` in `content`, with :holder-ancestor? true
-   when `writer` is the parent or spawner of the card's claim holder (the
-   coordinator that spawned a ling which came to hold the card). Read now."
-  [content writer]
-  (when-let [rec (writer-record writer)]
-    (let [h   (or (:owner (claim/claim-of content))
-                  (kt/content-val content :closed-by-claimant nil))
-          hs  (when h (slave-row h))
-          w   (claim/owner-key writer)]
-      (if (and hs w
-               (or (= w (claim/owner-key (:slave/parent hs)))
-                   (= w (claim/owner-key (:slave/spawned-by hs)))))
-        (assoc rec :holder-ancestor? true)
-        rec))))
+(defn holders-of
+  "Everyone who has held the card with this `content`, with their ancestors
+   as recorded and as the registry names them now."
+  [content]
+  (mapv with-lineage (claim/holders-of content)))
 
-(defn- rec-of
-  "A writer-record map or legacy name for identity comparison only."
-  [x]
-  (cond (map? x) x
-        (and (string? x) (ok-id x)) {:writer x}
-        :else nil))
+(defn claimants
+  "The holders kanban event `[id payload]` puts on the card: the owner and the
+   caller of a claim or a move into doing, the new owner of a transfer. The
+   caller counts beside the owner it names, and so does an agent that works
+   under another one's claim."
+  [[id {:keys [owner new-owner new-status] :as payload}]]
+  (let [takes? (or (= :kanban/claim id)
+                   (and (#{:kanban/move :kanban/update} id)
+                        (claim/claims-on? (pred/normalize-status new-status))))]
+    (into []
+          (comp (keep holders/agent-key) (distinct) (map #(with-lineage {:id %})))
+          (cond takes?                     [owner (verified-agent) (caller-of payload)]
+                (= :kanban/transfer id) [new-owner]))))
 
-(defn lineage?
-  "Is writer-record `rec` (a record map or a legacy writer string) the
-   claimant's lineage: the holder itself, a ling the holder spawned for the
-   card, a ling spawned on `task-id` (both non-blank and equal), or a writer
-   recorded as an ancestor of the holder. Judged on `rec` alone,
-   recorded at write time; no live registry read."
-  [rec holder task-id]
-  (let [r (rec-of rec)
-        h (claim/owner-key holder)
-        t (ok-id task-id)
-        rt (ok-id (:kanban-task-id r))]
-    (boolean
-     (and r
-          (or (and h (or (= h (claim/owner-key (:writer r)))
-                         (= h (claim/owner-key (:agent-id r)))
-                         (:holder-ancestor? r)
-                         (= h (claim/owner-key (:parent r)))
-                         (= h (claim/owner-key (:spawned-by r)))))
-              (and t rt (= t rt)))))))
+;; -----------------------------------------------------------------------------
+;; Signed card records
+;; -----------------------------------------------------------------------------
 
-(defn live-lineage?
-  "Compare the writer to the holder and their recorded registry lineage at
-   write time. Credentialled agents have both a transport and agent id."
-  [writer holder task-id]
-  (let [w (claim/owner-key writer)
-        h (claim/owner-key holder)
-        verified (writer-record writer)]
-    (boolean (and w h (or (= w h)
-                          (lineage? verified holder task-id)
-                          (row-lineage? (slave-row writer) h task-id))))))
+(defn sign-slot
+  "The token of `record` for `slot` of card `card-id`: an evidence tag, or
+   \"creator\"."
+  [card-id slot record]
+  (seal/seal seal/card-domain [(str card-id) slot] record))
+
+(defn- read-slot [card-id slot token]
+  (when-let [r (seal/unseal seal/card-domain [(str card-id) slot] token)]
+    (when (string? (:writer r)) r)))
+
+(defn- evidence-tokens
+  "The content's `:evidence-by` with string keys."
+  [content]
+  (let [rec (kt/content-val content :evidence-by nil)]
+    (if (map? rec)
+      (into {} (map (fn [[k v]] [(if (keyword? k) (subs (str k) 1) (str k)) v])) rec)
+      {})))
+
+(defn evidence-writers
+  "{evidence-tag writer-record} of card `card-id`: only records the server
+   signed for that card and tag."
+  [content card-id]
+  (into {}
+        (keep (fn [[tag token]] (when-let [r (read-slot card-id tag token)] [tag r])))
+        (evidence-tokens content)))
+
+(defn creator-of
+  "The agent on record as the creator of card `card-id`, or nil."
+  [content card-id]
+  (:writer (read-slot card-id "creator" (kt/content-val content :creator nil))))
 
 (defn attested
-  "Count only verified, attributable writers outside the claimant's lineage.
-   Legacy strings and older unverified writer maps need re-attestation."
-  ([facts content] (attested facts content nil))
-  ([facts content task-id]
-   (let [writers (evidence-writers content)
-         holder  (or (:owner (claim/claim-of content))
-                     (kt/content-val content :closed-by-claimant nil))
-         reject  (fn [{:keys [tag]}]
-                   (let [r (get writers tag)]
-                     (cond (not (verified-writer? r)) :unverified
-                           (lineage? r holder task-id) :self)))
-         {accepted nil self :self unverified :unverified} (group-by reject facts)]
-     {:facts (vec accepted)
-      :self-attested (vec (distinct (map :tag (concat self unverified))))
-      :unverified-writers (vec (distinct (map :tag unverified)))})))
+  "The tag `facts` of card `card-id` that count as evidence, and the tags that
+   do not: :unverified-writers have no signed record, :self-attested have none
+   or one of a writer that is not independent of the card's `holders`."
+  [facts content card-id]
+  (let [writers (evidence-writers content card-id)
+        holders (holders-of content)
+        judge   (fn [{:keys [tag]}]
+                  (let [r (get writers tag)]
+                    (cond (nil? r) :unverified
+                          (policy/permits? {:act :attest-close :record r :holders holders
+                                            :card-id (some-> card-id str)}) :accepted
+                          :else :self)))
+        {:keys [accepted self unverified]} (group-by judge facts)]
+    {:facts (vec accepted)
+     :self-attested (vec (distinct (map :tag (concat self unverified))))
+     :unverified-writers (vec (distinct (map :tag unverified)))}))
 
 (defn record-writer
-  "`content` with the writer-record of `writer` (`record-for`, read NOW at
-   write time) on record for every tag of `added` that `evidence-tag?`
-   accepts, and the record of every such tag of `removed` dropped. A blank
-   writer adds no record. Unchanged when nothing moves."
-  [content added removed writer evidence-tag?]
-  (let [rec  (evidence-writers content)
-        rec' (cond-> (apply dissoc rec (filter evidence-tag? removed))
-               (not (str/blank? (str writer)))
-               (into (map (fn [t] [t (record-for content writer)]))
-                     (remove (set removed) (filter evidence-tag? added))))]
-    (if (= rec rec')
+  "`content` of card `card-id` as a write leaves its evidence records: every
+   tag of `:added` that `evidence-tag?` accepts carries the signed record of
+   `:writer`, and the record of every such tag of `:removed` is dropped. An
+   unattributable writer adds no record. Unchanged when nothing moves."
+  [content card-id {:keys [added removed writer]} evidence-tag?]
+  (let [gone    (filter evidence-tag? removed)
+        fresh   (remove (set gone) (filter evidence-tag? added))
+        record  (when (and (seq fresh) (not (str/blank? (str writer)))) (writer-record writer))
+        tokens  (evidence-tokens content)
+        tokens' (into (apply dissoc tokens gone)
+                      (when record
+                        (keep (fn [t] (when-let [s (sign-slot card-id t record)] [t s])) fresh)))]
+    (if (= tokens tokens')
       content
-      (-> content (dissoc "evidence-by") (assoc :evidence-by rec')))))
+      (-> content (dissoc "evidence-by") (assoc :evidence-by tokens')))))
 
-(m/=> evidence-writers [:=> [:cat [:maybe :map]] [:map-of :string :any]])
-(m/=> attested [:function
-                [:=> [:cat [:sequential :map] [:maybe :map]]
-                 [:map [:facts [:vector :map]] [:self-attested [:vector :string]]]]
-                [:=> [:cat [:sequential :map] [:maybe :map] :any]
-                 [:map [:facts [:vector :map]] [:self-attested [:vector :string]]]]])
-(m/=> slave-row [:=> [:cat :any] [:maybe :map]])
 (m/=> caller-of [:=> [:cat :any] [:maybe :string]])
-(m/=> writer-record [:=> [:cat :any] [:maybe :map]])
-(m/=> lineage? [:=> [:cat :any :any :any] :boolean])
-(m/=> live-lineage? [:=> [:cat :any :any :any] :boolean])
-(m/=> record-writer [:=> [:cat [:maybe :map] [:maybe [:sequential :string]] [:maybe [:sequential :string]] :any ifn?]
+(m/=> verified-agent [:=> [:cat] [:maybe :string]])
+(m/=> operator? [:=> [:cat] :boolean])
+(m/=> slave-row [:=> [:cat :any] [:maybe :map]])
+(m/=> lineage [:=> [:cat :any] [:map [:ancestors [:vector :string]] [:cards [:vector :string]]
+                                [:complete? :boolean]]])
+(m/=> writer-record [:=> [:cat :any] [:maybe policy/Record]])
+(m/=> holders-of [:=> [:cat [:maybe :map]] [:vector holders/Holder]])
+(m/=> claimants [:=> [:cat [:tuple :keyword [:maybe :map]]] [:vector holders/Holder]])
+(m/=> sign-slot [:=> [:cat :any :string policy/Record] [:maybe :string]])
+(m/=> evidence-writers [:=> [:cat [:maybe :map] :any] [:map-of :string policy/Record]])
+(m/=> creator-of [:=> [:cat [:maybe :map] :any] [:maybe :string]])
+(m/=> attested [:=> [:cat [:sequential :map] [:maybe :map] :any]
+                [:map [:facts [:vector :map]] [:self-attested [:vector :string]]
+                 [:unverified-writers [:vector :string]]]])
+(m/=> record-writer [:=> [:cat [:maybe :map] :any
+                          [:map
+                           [:added {:optional true} [:maybe [:sequential :string]]]
+                           [:removed {:optional true} [:maybe [:sequential :string]]]
+                           [:writer {:optional true} :any]]
+                          ifn?]
                      [:maybe :map]])
