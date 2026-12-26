@@ -27,7 +27,7 @@
   (mapv #(str "src/hive_mcp/tools/memory/" % ".clj")
         ["analytics" "batch" "classify" "core" "crud" "decay" "duration" "format"
          "gaps" "lifecycle" "migration" "promotion" "reconcile" "review" "schema"
-         "scope" "search"]))
+         "scope" "search" "superseded_filter" "supersession"]))
 
 (def ^:private contracted-nss
   '[hive-mcp.tools.memory.analytics hive-mcp.tools.memory.batch
@@ -36,15 +36,16 @@
     hive-mcp.tools.memory.gaps hive-mcp.tools.memory.lifecycle
     hive-mcp.tools.memory.promotion hive-mcp.tools.memory.reconcile
     hive-mcp.tools.memory.review hive-mcp.tools.memory.schema
-    hive-mcp.tools.memory.scope hive-mcp.tools.memory.search])
+    hive-mcp.tools.memory.scope hive-mcp.tools.memory.search
+    hive-mcp.tools.memory.superseded-filter hive-mcp.tools.memory.supersession])
 
 (coverage/deftest-contract-coverage tools-memory-top-level-contracts
   {:paths batch-files})
 
 (deftest tools-memory-gate-is-not-vacuous
   (let [report (coverage/coverage {:paths batch-files})]
-    (is (= 65 (count (:universe report))) "every public defn of the top-level files")
-    (is (= 65 (count (:covered report))))))
+    (is (= 73 (count (:universe report))) "every public defn of the top-level files")
+    (is (= 73 (count (:covered report))))))
 
 (deftest every-tools-memory-contract-generates-both-sides
   (doseq [ns-sym contracted-nss

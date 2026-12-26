@@ -13,7 +13,10 @@
             [hive-mcp.tools.memory.batch :as memory-batch]
             [hive-mcp.batch.cli-adapter :as bca]
             [malli.core :as m]
-            [hive-spi.tool.contract :as tool-contract]))
+            [hive-spi.tool.contract :as tool-contract]
+            [hive-mcp.config.core :as config]
+            [hive-mcp.tools.memory.search :as mem-search]
+            [hive-mcp.embeddings.query :as query]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -62,9 +65,21 @@
   (dispatch-memory-read :memory/get params))
 
 (defn- read-search
-  "`search`: the semantic retrieval path."
+  "`search`: the semantic retrieval path. The one caller that asks for the
+   configured query template and for superseded entries to be left out; every
+   other search embeds its query as given and shows them. A template the store
+   never asked for is logged (`query/note-unasked!`)."
   [params]
-  (dispatch-memory-read :memory/search params))
+  (let [template (config/get-memory-search-template)
+        shaped?  (not= :raw template)
+        response (dispatch-memory-read
+                  :memory/search
+                  (cond-> params
+                    shaped?                   (assoc ::mem-search/query-template template)
+                    (config/hide-superseded?) (assoc ::mem-search/hide-superseded? true)))]
+    (when (and shaped? (map? response) (not (:isError response)))
+      (query/note-unasked! template))
+    response))
 
 (def handlers
   "The `memory` verbs, stored as VARS so a reload of `hive-mcp.tools.memory`
@@ -417,6 +432,8 @@
                                       :description "[expiring] Days to look ahead (default: 7)"}
                               "include_descendants" {:type "boolean"
                                                      :description "[query/search] Include child project memories (HCR). Default true — pass false to restrict to current project only."}
+                              "include_superseded" {:type "boolean"
+                                                    :description "[search] true also returns entries that a newer entry supersedes. They are left out only when config memory-search.hide-superseded is on; the answer's `superseded` says how many were."}
                               "force" {:type "boolean"
                                        :description "[reembed] Force re-embed even if content-hash unchanged (currently no-op; reserved)"}
                               "purge" {:type "boolean"

@@ -135,23 +135,42 @@
 (m/=> tag-of [:=> [:cat [:or :keyword :string :symbol]] :string])
 
 (defn- emit-one
-  "[tag body] for one emitter, or nil.
-
-   Truncation is marked rather than silent: a body cut without a mark reads as
-   a complete answer that happens to end oddly."
+  "[tag body] or nil. An emitter can return {:body string :attach! thunk}
+   to commit only an intact, selected block. `attach!` returns false if the
+   staged body is stale; that block must not be sent."
   [k ctx]
   (try
     (when-let [f (ext/get-extension k)]
       (when-let [body (f ctx)]
-        (let [s (if (string? body) body (pr-str body))]
+        (let [attach! (when (map? body) (:attach! body))
+              s (if attach! (:body body) (if (string? body) body (pr-str body)))
+              tag (tag-of k)]
           (when-not (str/blank? s)
-            [(tag-of k)
-             (if (> (count s) max-body-chars)
-               (str (subs s 0 max-body-chars) " ...[truncated]")
-               s)]))))
+            (if attach!
+              (when (<= (count s) max-body-chars)
+                (with-meta [tag s] {:attach! attach!}))
+              [tag (if (> (count s) max-body-chars)
+                     (str (subs s 0 max-body-chars) " ...[truncated]")
+                     s)])))))
     (catch Throwable t
       (log/debug t "blocks: emitter" k "failed; its block is skipped")
       nil)))
+
+(def ^:dynamic *stage-attachments?*
+  "When true, leave staged blocks for the caller to commit on attachment."
+  false)
+
+(defn attach!
+  "Commit a selected block to an answer. False means omit this block."
+  [block]
+  (if-let [commit! (:attach! (meta block))]
+    (try (boolean (commit!))
+         (catch Exception e
+           (log/debug e "blocks: attachment failed for" (first block))
+           false))
+    true))
+
+(m/=> attach! [:=> [:cat [:tuple :string :string]] :boolean])
 
 (defn- cue-hits
   "How many of `cues` appear in `body`. The relevance signal for ordering."
@@ -168,7 +187,8 @@
   [:maybe [:map
            [:tool-name {:optional true} :any]
            [:cues {:optional true} [:maybe [:or [:set :any] [:sequential :any]]]]
-           [:caller-id {:optional true} :any]]])
+           [:caller-id {:optional true} :any]
+           [:block-char-budget {:optional true} [:int {:min 1}]]]])
 
 (def Blocks
   "Rendered blocks: [tag body] pairs."
@@ -202,6 +222,7 @@
        (let [caller (:caller-id ctx)
              keys (emitter-keys)
              saved (when (and strict? caller) (get @pending-blocks caller))
+             ctx (assoc ctx :block-char-budget (min budget max-response-chars))
              emitted (into [] (comp (keep (fn [k]
                                         (when-let [blk (or (get saved k) (emit-one k ctx))]
                                           [k blk])))
@@ -225,10 +246,14 @@
            (swap! pending-blocks (fn [m]
                                    (let [still (into {} (concat (remove (fn [[k _]]
                                                                         (some #(= k (first %)) included)) saved)
-                                                                 deferred))]
-                                     (if (seq still) (assoc m caller still) (dissoc m caller)))))
-           (record-delivered! caller (mapv second included)))
-         (mapv second included))
+                                                                 ;; A staged emitter still owns its mail; rebuild from it next time.
+                                                                 (remove (comp :attach! meta second) deferred)))]
+                                     (if (seq still) (assoc m caller still) (dissoc m caller))))))
+         (let [out (mapv second included)
+               out (if *stage-attachments?* out (filterv attach! out))]
+           (when (and strict? caller)
+             (record-delivered! caller (filterv #(not (:attach! (meta %))) out)))
+           out))
        [])
      (catch Throwable t
        (log/debug t "blocks: render failed; response carries no blocks")
@@ -258,29 +283,19 @@
   in-flight (atom #{}))
 
 (defn- deliver-on-lane
-  "`blks` minus the [tag body] pairs another lane already delivered to
-   `caller` (`elsewhere`), recorded as what `lane` delivered."
+  "Skip cross-lane repeats. Commit staged blocks only on the returning lane."
   [lane caller blks elsewhere]
-  (let [out (filterv (fn [[tag body]] (not (contains? elsewhere [tag (hash body)]))) blks)]
-    (binding [*lane* lane] (record-delivered! caller out))
+  (let [staged? #(:attach! (meta %))
+        out (filterv (fn [[tag body :as blk]]
+                       (if (staged? blk)
+                         (or *stage-attachments?* (attach! blk))
+                         (not (contains? elsewhere [tag (hash body)])))) blks)]
+    (binding [*lane* lane] (record-delivered! caller (remove staged? out)))
     out))
 
 (defn render-on-lane
-  "`render` for a lane other than the MCP middleware: strict, under `budget`
-   (default `max-response-chars`), keyed by `(:caller-id ctx)`.
-
-   Same render, same budget rule: a block that does not fit is retained per
-   caller by `render` for the caller's next answer. Two things are added:
-
-   - Time: the render runs on a future and the answer waits at most
-     `lane-deadline-ms`. A render that finishes later is kept for the caller
-     and delivered on its next call; while one is running for a caller, no
-     second one starts.
-   - No repeat: a [tag body] the MCP lane delivered to the same caller since
-     this lane's own last delivery is dropped here.
-
-   With no emitter registered, or no caller, answers [] at once and starts
-   nothing. Never throws."
+  "Strict render for another lane. Late ordinary blocks are retained; staged
+   blocks are rebuilt from their source on the next call. Never throws."
   ([lane ctx] (render-on-lane lane ctx max-response-chars))
   ([lane ctx budget]
    (try
@@ -294,12 +309,12 @@
              (let [[running _] (swap-vals! in-flight conj caller)]
                (if (contains? running caller)
                  []
-                 (let [fut (binding [*lane* lane]
+                 (let [fut (binding [*lane* lane *stage-attachments?* true]
                              (future (try (render ctx budget true)
                                           (finally (swap! in-flight disj caller)))))
                        blks (deref fut lane-deadline-ms ::late)]
                    (if (= ::late blks)
-                     (do (future (let [b @fut]
+                     (do (future (let [b (filterv #(not (:attach! (meta %))) @fut)]
                                    (when (seq b)
                                      (swap! late-blocks update caller (fnil into []) b))))
                          [])

@@ -26,6 +26,7 @@
             [clojure.java.io :as io]
             [clojure.set :as set]
             [clojure.string :as str]
+            [hive-dsl.context.identity :as identity]
             [hive-mcp.channel.audience :as audience]
             [malli.core :as m]
             [hive-mcp.resilience.swallow :as swallow]))
@@ -45,9 +46,10 @@
 (m/=> present [:=> [:cat :any] [:maybe :string]])
 
 (defn owner-key
-  "The identity an owner id is compared by. A coordinator lane that names a
-   session reads as `coordinator:<session>`, so `coordinator:7-hive` and
-   `coordinator:7` are one owner; every other id is itself."
+  "The identity an owner id is compared by. Coordinator identity is normalized
+   by `audience/coordinator-session`: a PID or eight-hex session may have a
+   project suffix, a UUID matches its eight-hex prefix, and a named
+   coordinator keeps its whole name. Every other id is itself."
   [id]
   (when-let [s (present (some-> id str))]
     (if-let [session (audience/coordinator-session s)]
@@ -278,8 +280,10 @@
     (boolean
      (and ta tb
           (or (= ta tb)
-              (seq (set/intersection (token-session-ids ta records)
-                                     (token-session-ids tb records))))))))
+              (and (identity/session-id-shape? ta)
+                   (identity/session-id-shape? tb)
+                   (seq (set/intersection (token-session-ids ta records)
+                                          (token-session-ids tb records)))))))))
 
 (def sessions-dir
   "Where Claude Code keeps one record per live session process."
@@ -324,7 +328,7 @@
    (if-let [slave (get-slave owner)]
      (not (contains? dead-statuses (:slave/status slave)))
      (let [token (audience/coordinator-session (str owner))
-           live  (when token
+           live  (when (identity/session-id-shape? token)
                    (token-live? token (when session-records (session-records)) pid-alive?))]
        (if (nil? live) true live)))))
 

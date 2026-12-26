@@ -919,21 +919,22 @@
 (defn wrap-handler-grant
   "Refuse a call the caller's effective grant does not permit.
 
-   The caller is the transport's `:_caller_id` (else the resolved agent id);
-   its effective grant is the nearest one recorded on its lineage, walked
-   through the swarm registry the same way enclaves walk it. No grant on the
-   lineage, which is every session today, means unrestricted and the call
-   proceeds untouched. The refusal names the missing capability and the
-   `hivemind ask` path. The caller id is self-asserted until spawn
-   credentials are verified, so this stops mistakes, not a hostile child.
-   The check is recorded as [:mcp/mw :grant]."
+   The caller is the verified caller id, else the transport's `:_caller_id`;
+   its effective grant is the nearest one recorded along its spawners
+   (`hive-mcp.agent.grant/authority`), never along a `parent` a spawn named. A
+   coordinator, or a chain that ends at one with no grant, is unrestricted and
+   the call proceeds untouched. A ling whose chain cannot be read is refused.
+   The refusal names the missing capability and the `hivemind ask` path. The
+   caller id is self-asserted until spawn credentials are verified, so this
+   stops mistakes, not a hostile child. The check is recorded as
+   [:mcp/mw :grant]."
   [handler tool-name]
   (fn [args]
     (let [t0 (System/nanoTime)
           caller (some-> (or (ctx/current-verified-caller-id) (:_caller_id args)) str not-empty)
-          get-slave *grant-get-slave*
-          no (when (and caller (grant/recorded-grant get-slave caller))
-               (grant/call-refusal (*grant-domain*) get-slave caller tool-name (:command args)))
+          no (when caller
+               (grant/call-refusal (*grant-domain*) *grant-get-slave* caller tool-name (:command args)
+                                   (some? (:claims (ctx/current-identity)))))
           _ (metrics/record! [:mcp/mw :grant] (- (System/nanoTime) t0) :ok)]
       (if no
         (do (log/warn "grant: refused a tool call" {:tool tool-name :command (:command args) :caller caller})
@@ -990,14 +991,20 @@
            ;; :block/*, rendered by tag. The host names none of them, so a new
            ;; block is an addon plus a config entry rather than a commit here.
            blocks-cap (:allowance (spend-piggyback-budget remaining-memory blocks/max-response-chars 0))
-           extra-blocks (metrics/timed [:mcp/mw :piggyback :blocks]
-                          (blocks/render request-ctx blocks-cap))
+           extra-blocks (binding [blocks/*stage-attachments?* true]
+                          (metrics/timed [:mcp/mw :piggyback :blocks]
+                            (blocks/render request-ctx blocks-cap)))
+           ;; Budget all selected blocks, but commit staged blocks only after
+           ;; the rest of the response has been built successfully.
+           [staged ordinary] ((juxt filter remove) #(-> % meta :attach!) extra-blocks)
            blocks-content (reduce (fn [acc [tag body]] (id/wrap-delimited-block acc tag body))
-                                  memory-content extra-blocks)
+                                  memory-content ordinary)
+           staged-chars (reduce (fn [n [tag body]] (+ n (count body) (* 2 (count tag)) 17)) 0 staged)
            remaining-blocks (:remaining (spend-piggyback-budget remaining-memory
                                                blocks/max-response-chars
-                                               (- (piggyback-content-chars blocks-content)
-                                                  (piggyback-content-chars memory-content))))
+                                               (+ staged-chars
+                                                  (- (piggyback-content-chars blocks-content)
+                                                     (piggyback-content-chars memory-content)))))
            catchup-cap (:allowance (spend-piggyback-budget remaining-blocks 4000 0))
            catchup-blocks (when (> catchup-cap 100)
                             (metrics/timed [:mcp/mw :piggyback :catchup]
@@ -1022,7 +1029,11 @@
            hivemind-msgs (metrics/timed [:mcp/mw :piggyback :hivemind]
                            (get-piggyback-messages hm-agent-id hm-project-id
                                                    (ctx-id/caller-id-string caller)))]
-       (id/wrap-piggyback catchup-content hivemind-msgs)))))
+       (reduce (fn [content [tag body :as block]]
+                 (let [attached (id/wrap-delimited-block content tag body)]
+                   (if (blocks/attach! block) attached content)))
+               (id/wrap-piggyback catchup-content hivemind-msgs)
+               staged)))))
 
 (m/=> wrap-handler-piggybacks [:function [:=> [:cat Handler] Handler] [:=> [:cat Handler ToolName] Handler]])
 

@@ -107,6 +107,26 @@
   "test/golden/project/tree-scan.edn"
   scenario)
 
+(deftest a-scan-of-one-root-keeps-the-children-of-the-others
+  (let [one (temp-dir)
+        two (temp-dir)]
+    (try
+      (project! one "." {:project-id "f08-one"})
+      (project! one "kid" {:project-id "f08-one-kid" :parent "f08-one"})
+      (project! two "." {:project-id "f08-two"})
+      (project! two "kid" {:project-id "f08-two-kid" :parent "f08-two"})
+      (with-isolated-state
+        (fn []
+          (tree/scan-project-tree! (.getPath one))
+          (is (= #{"f08-one-kid"} (tree/get-descendant-ids "f08-one")))
+          (tree/scan-project-tree! (.getPath two))
+          (is (= #{"f08-one-kid"} (tree/get-descendant-ids "f08-one")))
+          (is (= #{"f08-two-kid"} (tree/get-descendant-ids "f08-two")))
+          (tree/scan-project-tree! "/no-such-root-f08")
+          (is (= #{"f08-one-kid"} (tree/get-descendant-ids "f08-one"))
+              "a root that is not there takes nothing away")))
+      (finally (rm-rf one) (rm-rf two)))))
+
 (deftest reset-index-empties-everything
   (with-isolated-state
     (fn []

@@ -55,6 +55,18 @@
       (is (contains? failed ::boom))
       (is (instance? Throwable (get failed ::boom))))))
 
+(deftest a-contribution-after-the-events-started-is-installed-at-once
+  (let [ran (atom 0)]
+    (contrib/register-all! :handlers)
+    (is (= ::late (contrib/contribute! :handlers ::late {:install! #(swap! ran inc)})))
+    (is (= 1 @ran))
+    (testing "one that throws does not reach the contributor"
+      (is (= ::boom (contrib/contribute! :handlers ::boom
+                                         {:install! #(throw (ex-info "boom" {}))}))))
+    (testing "the other kind has not started and still waits"
+      (contrib/contribute! :effects ::waits {:install! #(swap! ran inc)})
+      (is (= 1 @ran)))))
+
 (deftest a-domain-that-left-with-its-addon-is-absent-not-fatal
   (binding [soft/*resolve* (constantly nil)]
     (let [{:keys [handlers effects]} (contrib/load-manifest!)]

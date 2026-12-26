@@ -278,7 +278,8 @@
   ;; grant's max_depth never refused anything.
   (let [rows {"coordinator:s1" {:slave/id "coordinator:s1" :slave/depth 0}
               "ling-a" {:slave/id "ling-a" :slave/depth 1
-                        :slave/parent {:slave/id "coordinator:s1"}}}]
+                        :slave/parent {:slave/id "coordinator:s1"}
+                        :slave/spawned-by "coordinator:s1"}}]
     (testing "a child of a coordinator is recorded at depth 1"
       (let [{:keys [res opts]} (spawn-with rows {:_caller_id "coordinator:s1"})]
         (body res)
@@ -294,3 +295,177 @@
       (is (nil? opts) "nothing is spawned")
       (is (:isError res))
       (is (str/includes? (:text res) "max-depth")))))
+
+(def ^:private spawner-rows
+  "One swarm: two coordinators, a restricted ling of each kind, and an
+   unrestricted lead."
+  {"coordinator:s1" {:slave/id "coordinator:s1" :slave/depth 0}
+   "coordinator:s2" {:slave/id "coordinator:s2" :slave/depth 0}
+   "limited" {:slave/id "limited" :slave/depth 1 :slave/parent "coordinator:s1"
+              :slave/spawned-by "coordinator:s1" :slave/grant {:tools ["agent" "memory:search"]}}
+   "shallow" {:slave/id "shallow" :slave/depth 1 :slave/parent "coordinator:s1"
+              :slave/spawned-by "coordinator:s1" :slave/grant {"max_depth" 1}}
+   "barren"  {:slave/id "barren" :slave/depth 1 :slave/parent "coordinator:s1"
+              :slave/spawned-by "coordinator:s1" :slave/grant {"may_spawn" false}}
+   "lead"    {:slave/id "lead" :slave/depth 1 :slave/parent "coordinator:s1"
+              :slave/spawned-by "coordinator:s1"}})
+
+(deftest dispatch-follows-the-spawner
+  (let [rows (assoc spawner-rows
+                    "routed" {:slave/id "routed" :slave/depth 1 :slave/parent "coordinator:s2"
+                              :slave/spawned-by "limited"})
+        no   (fn [tool command] (grant/call-refusal (domain) (registry rows) "routed:bb" tool command))]
+    (testing "a child whose named chain is unrestricted is held to its spawner's grant"
+      (is (string? (no "bash" nil)))
+      (is (string? (no "memory" "add"))))
+    (testing "what the spawner holds stays permitted, and so does the ask path"
+      (is (nil? (no "memory" "search")))
+      (is (nil? (no "hivemind" "ask"))))))
+
+(deftest spawn-grant-follows-the-spawner
+  ;; Card 20261222210523-7aaf290e: the grant was read off the lineage of the
+  ;; `parent` ARGUMENT, so a restricted ling that named a coordinator there got
+  ;; an unrestricted child.
+  (testing "a restricted ling naming a coordinator as parent does not free its child"
+    (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "limited:bb" :parent "coordinator:s2"})]
+      (is (= ["agent" "memory:search"] (get-in opts [:grant :tools])))
+      (is (= ["agent" "memory:search"] (get-in (body res) [:grant :tools])))
+      (is (= "coordinator:s2" (:parent opts)) "routing still follows the named parent")
+      (is (= 2 (:depth opts)) "depth is counted from the spawner")))
+  (testing "nor does it let the ling ask for more than it holds"
+    (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "limited:bb" :parent "coordinator:s2"
+                                                       :grant {"tools" ["bash"]}})]
+      (is (nil? opts) "nothing is spawned")
+      (is (:isError res))))
+  (testing "max_depth holds when a coordinator is named"
+    (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "shallow:bb" :parent "coordinator:s2"})]
+      (is (nil? opts) "nothing is spawned")
+      (is (str/includes? (:text res) "max-depth"))))
+  (testing "may_spawn false holds when a coordinator is named"
+    (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "barren:bb" :parent "coordinator:s2"})]
+      (is (nil? opts) "nothing is spawned")
+      (is (:isError res)))))
+
+(def ^:private unreadable-rows
+  "Lings whose authority cannot be read off the registry, and ones that look
+   alike but can."
+  (assoc spawner-rows
+         ;; the spawner's row is gone and nothing was decided on this row
+         "orphan"  {:slave/id "orphan" :slave/depth 2 :slave/parent "coordinator:s1"
+                    :slave/spawned-by "gone:bb"}
+         ;; same, but its spawn recorded that it decided on no grant
+         "decided" {:slave/id "decided" :slave/depth 2 :slave/parent "coordinator:s1"
+                    :slave/spawned-by "gone:bb" :slave/unrestricted? true}
+         "loop-a"  {:slave/id "loop-a" :slave/depth 1 :slave/spawned-by "loop-b"}
+         "loop-b"  {:slave/id "loop-b" :slave/depth 1 :slave/spawned-by "loop-a"}
+         "rooted"  {:slave/id "rooted" :slave/depth 1 :slave/spawned-by ""}
+         ;; rows with no recorded spawner: older, restored or Emacs-made
+         "legacy"  {:slave/id "legacy" :slave/depth 1 :slave/parent "coordinator:s1"}
+         "legacy-limited" {:slave/id "legacy-limited" :slave/depth 2 :slave/parent "limited"}))
+
+(defn- throwing-registry [_] (throw (ex-info "registry down" {})))
+
+(deftest unreadable-authority-fails-closed
+  (let [no (fn [caller tool command]
+             (grant/call-refusal (domain) (registry unreadable-rows) caller tool command))]
+    (testing "dispatch: a broken or looping chain of spawners is refused, with the reason"
+      (doseq [ling ["orphan:bb" "loop-a:bb"]]
+        (is (str/includes? (str (no ling "memory" "search")) "cannot be read") ling)
+        (is (nil? (no ling "hivemind" "ask")) (str ling " can still ask")))
+      (is (str/includes? (no "orphan:bb" "bash" nil) "gone:bb") "the refusal names the break"))
+    (testing "dispatch: a registry that throws refuses a ling, not a coordinator"
+      (is (string? (grant/call-refusal (domain) throwing-registry "lead:bb" "memory" "search")))
+      (is (nil? (grant/call-refusal (domain) throwing-registry "coordinator:s1" "memory" "search"))))
+    (testing "dispatch: a proven ling with no row is refused; an unproven caller passes, as before"
+      (is (string? (grant/call-refusal (domain) (registry {}) "ghost:bb" "bash" nil true)))
+      (is (nil? (grant/call-refusal (domain) (registry {}) "ghost:bb" "bash" nil))))
+    (testing "dispatch: chains that end at a coordinator, a root caller or a recorded decision pass"
+      (doseq [ling ["lead:bb" "rooted:bb" "decided:bb" "coordinator:s1" "coordinator"]]
+        (is (nil? (no ling "bash" nil)) ling)))
+    (testing "dispatch: a row with no recorded spawner is read through its parent"
+      (is (nil? (no "legacy:bb" "bash" nil)))
+      (is (string? (no "legacy-limited:bb" "bash" nil))))
+    (testing "a reader that only takes a grant gets the narrowest one"
+      (is (= grant/no-authority (grant/recorded-grant (registry unreadable-rows) "orphan:bb")))))
+  (testing "spawn: refused with a reason, and naming a coordinator does not help"
+    (doseq [ling ["orphan:bb" "loop-a:bb" "nobody:bb"]
+            parent [nil "coordinator:s2"]]
+      (let [{:keys [res opts]} (spawn-with unreadable-rows {:_caller_id ling :parent parent})]
+        (is (nil? opts) (str ling " naming " parent " spawns nothing"))
+        (is (str/includes? (str (:text res)) "cannot be read") ling))))
+  (testing "spawn: a caller whose row records no spawner hands on what its own row reads as"
+    (doseq [parent [nil "coordinator:s2"]]
+      (is (nil? (:grant (:opts (spawn-with unreadable-rows {:_caller_id "legacy:bb" :parent parent})))))
+      (is (= ["agent" "memory:search"]
+             (get-in (:opts (spawn-with unreadable-rows {:_caller_id "legacy-limited:bb" :parent parent}))
+                     [:grant :tools]))
+          (str "naming " parent " does not free it"))))
+  (testing "spawn: a readable chain with no grant spawns an unrestricted child"
+    (doseq [ling ["lead:bb" "rooted:bb" "decided:bb"]]
+      (let [{:keys [res opts]} (spawn-with unreadable-rows {:_caller_id ling})]
+        (body res)
+        (is (nil? (:grant opts)) ling)
+        (is (true? (:unrestricted? opts)) (str ling "'s child records the decision"))))))
+
+(deftest naming-a-parent-never-moves-the-grant
+  (testing "a coordinator naming a restricted ling as parent: the child is the coordinator's"
+    (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "coordinator:s1" :parent "limited"})]
+      (body res)
+      (is (= "limited" (:parent opts)))
+      (is (nil? (:grant opts)))
+      (is (= 1 (:depth opts)))))
+  (testing "a coordinator naming another coordinator, or its own lead, spawns as before"
+    (doseq [parent ["coordinator:s2" "lead"]]
+      (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "coordinator:s1" :parent parent})]
+        (body res)
+        (is (= parent (:parent opts)))
+        (is (= "coordinator:s1" (:spawned-by opts)))
+        (is (nil? (:grant opts))))))
+  (testing "a ling naming itself gets what it would get naming nobody"
+    (doseq [[caller parent] [["lead:bb" "lead"] ["limited:bb" "limited"]]]
+      (let [pick #(select-keys (:opts %) [:grant :depth :unrestricted?])]
+        (is (= (pick (spawn-with spawner-rows {:_caller_id caller}))
+               (pick (spawn-with spawner-rows {:_caller_id caller :parent parent})))
+            caller))))
+  (testing "with no known caller the named parent still decides"
+    (is (= ["agent" "memory:search"]
+           (get-in (:opts (spawn-with spawner-rows {:parent "limited"})) [:grant :tools])))))
+
+(deftest a-child-name-must-lead-back-to-its-row
+  (testing "a name the gate cannot map from the child's session id to its row is refused"
+    (doseq [child ["a:b" "lead:x" "coordinator-x" "coordinator"]
+            caller ["limited:bb" "coordinator:s1"]]
+      (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id caller :name child})]
+        (is (nil? opts) (str caller " naming a child " child " spawns nothing"))
+        (is (str/includes? (str (:text res)) "name") child))))
+  (testing "ordinary names spawn"
+    (doseq [child ["worker" "ag1222-grant-rv-2" "my-coordinator"]]
+      (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "limited:bb" :name child})]
+        (body res)
+        (is (some? opts) child)))))
+
+(deftest both-gates-follow-the-spawner
+  (let [rows (assoc unreadable-rows
+                    "routed" {:slave/id "routed" :slave/depth 1 :slave/parent "coordinator:s2"
+                              :slave/spawned-by "limited"})
+        dom  (domain)
+        ran  (atom 0)]
+    (testing "the route middleware"
+      (let [h (mw/wrap-handler-grant (fn [_] (swap! ran inc) [{:type "text" :text "ran"}]) "memory")]
+        (binding [mw/*grant-get-slave* (registry rows) mw/*grant-domain* (constantly dom)]
+          (doseq [ling ["routed:bb" "orphan:bb"]]
+            (is (:isError (first (h {:_caller_id ling :command "add"}))) ling))
+          (is (= "ran" (:text (first (h {:_caller_id "routed:bb" :command "search"})))))
+          (is (:isError (first (proto-ctx/with-request-context
+                                 {:identity {:caller-id "ghost:bb" :verified? true :claims {:agent-id "ghost"}}}
+                                 (h {:_caller_id "ghost:bb" :command "add"}))))
+              "a verified spawn credential with no registry row"))))
+    (testing "the delegation path, for the caller the runner names"
+      (with-redefs [hive-mcp.agent.registry/get-tool
+                    (fn [_] {:handler (fn [_] (swap! ran inc) "ran")})
+                    grant/registry-get-slave (registry rows)
+                    grant/domain (constantly dom)]
+        (doseq [ling ["routed" "orphan"]]
+          (is (false? (:success (executor/execute-tool "memory" {:command "add"} ling))) ling))
+        (is (:success (executor/execute-tool "memory" {:command "search"} "routed")))))
+    (is (= 2 @ran) "only the two permitted calls ran")))
