@@ -3,7 +3,7 @@
    the stored content and tags of kanban create, claim, move, steal, release,
    transfer and of memory add with `check:` and `sha:` tags are the entries
    origin/staging wrote. One test per verb, comparing the whole stored entry,
-   timestamps aside (defect D of the 2026-12-27 review)."
+   timestamps aside."
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]

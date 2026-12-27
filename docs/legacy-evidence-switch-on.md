@@ -1,8 +1,8 @@
 # Legacy evidence at the card-triple switch-on
 
-Card `20261221232513-6f60bb83` (CBC-CARD-TRIPLE-ATTEST-4). The switch
-`[:services :kanban :card-triple-guards]` stays OFF on this branch. This is the
-plan for what happens to evidence written before it goes ON.
+The switch `[:services :kanban :card-triple-guards]` stays OFF on this
+branch. This is the plan for what happens to evidence written before it goes
+ON.
 
 ## What stops counting
 
@@ -24,6 +24,25 @@ earlier has no creator on record: under ruling 1 only the operator can then
 remove or weaken its `:establishes` (a verified ling creator cannot, since it
 is not on record).
 
+## This plan holds for EVERY switch-on
+
+Not only the first flip. While the guards are off, everything that is claimed,
+released or attested writes **no record the guards trust**:
+
+- `claim/strip-claim` and `claim/apply-claim` write no `:holders` entry, so a
+  card claimed, released or taken over with the guards off has no holder on
+  record;
+- `attest/record-writer` and the signed `:creator` of a create are written
+  only with the guards on, and `memory add` mints the signed
+  `hive-evidence-writer` tag only then; with the guards off every claim,
+  release and attestation therefore leaves no signed writer and no holder.
+
+So the inventory and the re-attest steps below are required on **every**
+switch-on: also after the guards were switched off for a while and turned back
+on. Evidence signed while the guards were on earlier stays valid (the
+signature does not depend on the switch); evidence and claims made while they
+were off count as legacy, exactly like evidence from before this branch.
+
 ## What that means for the board
 
 - A **done** card whose `:establishes` rests on legacy evidence reads as
@@ -34,12 +53,14 @@ is not on record).
 - The refusal message already names the remedy (`re-attest through a verified
   kanban update`).
 
-## Plan before the flip
+## Plan before every flip
 
 1. **Inventory** (read-only): count done cards with `:establishes` and no
    verifiable `:evidence-by`, and memory entries with `check:`/`sha:` tags and
    no valid `hive-evidence-writer` tag. Name the open `:requires` dependents of
-   the first set.
+   the first set. Include cards whose signed holder record predates the last
+   switch-off: they stay readable when complete, but a holder read while the
+   guards were off was never recorded.
 2. **Quarantine window**: announce the flip date; nothing is rewritten
    silently.
 3. **Re-attest** the cards that matter: a verified reviewer ling (never a
@@ -62,5 +83,5 @@ is not on record).
   lineage were never authenticated for them, and signing them would assert a
   fact the server cannot stand behind.
 - Do not relax `verified-writer?` / `evidence-writers` to accept unsigned
-  records: that is the B5 hole the review found (a record planted while the
-  guards were OFF counted after the switch).
+  records: a record planted while the guards were OFF counted after the switch
+  is exactly the hole this branch closes.

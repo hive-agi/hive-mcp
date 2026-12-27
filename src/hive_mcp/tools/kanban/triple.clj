@@ -286,7 +286,7 @@
   "{:evidence :missing :basis :self-attested} of a card `entry` on the sha
    `move-sha` (nil: the card's own basis, `evidence-basis`). A holder whose
    lineage cannot be read is reported under :unreadable-holders: no evidence
-   counts then (review defect C)."
+   counts then."
   [entry move-sha ports]
   (let [content (kt/entry-content entry)
         est     (establishes-of content)
@@ -330,7 +330,7 @@
    No requirement is met. `card-id` names the card a `{:check :sha}`
    requirement's independence judgment is made against (ruling 2): without
    it that judgment cannot be made, and such a requirement is not met
-   (review defect F)."
+   without a card id."
   ([content ports] (requires-state content ports nil))
   ([content ports card-id]
    (let [unmet (vec (keep #(when-let [why (unmet-reason % ports content card-id)]

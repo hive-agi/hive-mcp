@@ -139,7 +139,7 @@
                 (is (nil? (provenance/verified-writer (lookup "evidence-2"))))
                 (is (not (:isError (crud/handle-update-tags {:id "evidence-1" :remove_tags ["stamp:proven"]}))))
                 (is (empty? (triple/entry-facts [(lookup "evidence-1")])))))
-            (testing "off, a new add mints no writer record (review defect D)"
+            (testing "off, a new add mints no writer record"
               (binding [triple/*enabled?* false]
                 (is (not (:isError (with-writer "reviewer" #(put "evidence-3" "an off report" check-tags)))))
                 (is (nil? (provenance/verified-writer (lookup "evidence-3"))))))))))))

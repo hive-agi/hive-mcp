@@ -195,8 +195,7 @@
   "Are the card-triple guards on? Read through the one switch
    (`hive-mcp.tools.kanban.triple/enabled?`), soft-resolved because that
    namespace requires this one. Off, no `:holders` list is written: the
-   stored content and tags stay what they were before the guards existed
-   (review defect D)."
+   stored content and tags stay what they were before the guards existed."
   []
   (boolean
    (swallow/attempt
@@ -206,7 +205,7 @@
 (defn strip-claim
   "Pure: `content` with no claim, under either key spelling. With the guards
    on, whoever held it stays on the card's list of holders
-   (`holders/with-holders`); off, nothing else is written (review defect D)."
+   (`holders/with-holders`); off, nothing else is written."
   [content]
   (let [owner (:owner (claim-of content))]
     (-> (cond-> content (and owner (guards-on?)) (holders/with-holders [{:id owner}]))
@@ -218,7 +217,7 @@
    claim; :take/:steal/:reclaim record {:owner owner :since now}; every other
    verdict leaves the content as it is. With the guards on, the old and the
    new owner stay on the card's list of holders (`holders/with-holders`); off,
-   nothing else is written (review defect D)."
+   nothing else is written."
   [content new-status verdict owner now]
   (cond
     (#{"todo" "done"} new-status) (strip-claim content)

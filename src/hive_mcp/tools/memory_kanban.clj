@@ -291,7 +291,7 @@
 
    The guard judges the card under `:card-id` of `cctx`, or \"(new card)\"
    when none is given: a card that does not exist yet was named by no spawn,
-   so no writer's record can carry its id (review defect F)."
+   so no writer's record can carry its id."
   ([params cctx] (create-triple-refusal params cctx nil))
   ([{:keys [requires establishes sha]} {:keys [status card-id]} ports]
    (let [entry {:id     (or card-id "(new card)")
@@ -370,8 +370,8 @@
    landed: the stored card's receipt, as the first create answered it, with
    nothing written. The stored entry is answered ONLY when it is a kanban card
    with the same `title`: anything else under that id is another entry, and a
-   retry of a create must not report it as the card it never wrote (review
-   defect E). nil when there is nothing stored under the id."
+   retry of a create must not report it as the card it never wrote. nil
+   when there is nothing stored under the id."
   [entry title]
   (when entry
     (when (= (some-> title str) (card-title entry))
@@ -381,7 +381,7 @@
   "The refusal of a create whose `reserved_id` is already stored as something
    that is NOT the card this call would write: an entry under that id with
    another title, or an entry that is no kanban card. It names the id and
-   writes nothing (review defect E)."
+   writes nothing."
   [params entry]
   (when entry
     (when-not (stored-create-answer entry (:title params))
@@ -399,7 +399,7 @@
    named fn; this is the pipeline. A create retried with a `:reserved_id` the
    store already holds answers the stored card, and writes nothing, ONLY when
    that entry is a card with the same title; anything else under that id is
-   refused, naming the id (review defect E). A card created straight into
+   refused, naming the id. A card created straight into
    doing or done passes the same guard as a move there
    (`create-triple-refusal`). With the guards on the card's `:creator` is
    signed for the id it is written under (reserved before the write)."

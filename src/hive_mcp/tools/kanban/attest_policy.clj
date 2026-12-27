@@ -41,10 +41,10 @@
    a coordinator gets its own card reviewed (ruling 3).
 
    No card id, no judgment: without it the \"spawned for this card\" test
-   cannot be made, so the answer is no (review defect F). A holder whose
+   cannot be made, so the answer is no. A holder whose
    lineage could not be read when it was recorded makes the answer no too,
    and says so: its ancestry is unknown, so nothing can be shown independent
-   of it (review defect C)."
+   of it."
   [{:keys [record holders card-id]}]
   (let [{:keys [writer caller ancestors cards]} record
         writer?   (into #{} (keep holders/agent-key) [writer caller])
@@ -66,7 +66,7 @@
   "The holders of `holders` whose lineage could not be read when they were
    recorded, as [{:holder id :reason text}]. While the list is not empty no
    evidence can count for the card: an ancestor of such a holder is unknown,
-   so no writer can be shown independent of it (review defect C)."
+   so no writer can be shown independent of it."
   [holders]
   (into []
         (keep (fn [{:keys [id unreadable]}]
