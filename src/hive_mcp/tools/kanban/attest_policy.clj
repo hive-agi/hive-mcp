@@ -3,8 +3,8 @@
    only place these rules live (operator rulings of 2026-12-22, card
    20261221232513-6f60bb83); a new ruling changes this function and nothing
    else. Pure: the callers read the registry, the signatures and the request."
-  (:require [hive-mcp.tools.kanban.claim :as claim]
-            [malli.core :as m]))
+  (:require [malli.core :as m]
+            [hive-mcp.tools.kanban.holders :as holders]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -26,7 +26,7 @@
   [:map
    [:act [:enum :attest-close :attest-requirement :remove-check]]
    [:record {:optional true} [:maybe Record]]
-   [:holders {:optional true} [:maybe [:sequential claim/Holder]]]
+   [:holders {:optional true} [:maybe [:sequential holders/Holder]]]
    [:card-id {:optional true} [:maybe :string]]
    [:actor {:optional true} [:maybe :string]]
    [:creator {:optional true} [:maybe :string]]
@@ -40,16 +40,16 @@
    a coordinator gets its own card reviewed (ruling 3)."
   [{:keys [record holders card-id]}]
   (let [{:keys [writer caller ancestors cards]} record
-        writer?   (into #{} (keep claim/agent-key) [writer caller])
-        ancestor? (into #{} (keep claim/agent-key) ancestors)]
+        writer?   (into #{} (keep holders/agent-key) [writer caller])
+        ancestor? (into #{} (keep holders/agent-key) ancestors)]
     (boolean
      (and (seq writer?)
           (not (and card-id (some #{card-id} cards)))
           (not-any? (fn [{:keys [id ancestors]}]
-                      (let [h (claim/agent-key id)]
+                      (let [h (holders/agent-key id)]
                         (or (writer? h)
-                            (and (ancestor? h) (not (claim/coordinator-id? h)))
-                            (some writer? (keep claim/agent-key ancestors)))))
+                            (and (ancestor? h) (not (holders/coordinator-id? h)))
+                            (some writer? (keep holders/agent-key ancestors)))))
                     holders)))))
 
 (defn permits?
@@ -66,6 +66,6 @@
     (:attest-close :attest-requirement) (independent? question)
     :remove-check (boolean (or operator?
                                (and actor creator
-                                    (= (claim/agent-key actor) (claim/agent-key creator)))))))
+                                    (= (holders/agent-key actor) (holders/agent-key creator)))))))
 
 (m/=> permits? [:=> [:cat Question] :boolean])

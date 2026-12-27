@@ -19,7 +19,8 @@
             [malli.core :as m]
             [hive-mcp.tools.kanban.triple-attest :as attest]
             [hive-mcp.tools.kanban.claim :as claim]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.kanban.attest-policy :as policy]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -115,13 +116,15 @@
 (defn with-triple-edit
   "Content an edit or update event `payload` writes, beyond its title,
    description and tags, when the guards are on: its triple edit applied and
-   the writer-record of its evidence tags recorded (`attest/record-writer`).
-   Off, `content` unchanged."
+   the writer record of its evidence tags recorded (`attest/record-writer`),
+   signed for the card `:task-id`. Off, `content` unchanged."
   [content payload]
   (if (triple/enabled?)
     (-> (if-let [e (triple-edit payload)] (apply-triple-edit content e) content)
-        (attest/record-writer (:add-tags payload) (:remove-tags payload)
-                              (triple/writer-of payload) triple/evidence-tag?))
+        (attest/record-writer (:task-id payload)
+                              {:added (:add-tags payload) :removed (:remove-tags payload)
+                               :writer (triple/writer-of payload)}
+                              triple/evidence-tag?))
     content))
 
 (defn triple-audit
@@ -161,49 +164,43 @@
                    (:id e))))
              entries)))
 
-(defn- check-levels
-  "Map check-name -> level keyword of an establishes vector, normalized."
+(defn- check-shape
+  "Map check-name -> {:level :kind} of an establishes vector, normalized."
   [content]
-  (into {} (map (juxt :check :level)) (triple/establishes-of content)))
+  (into {} (map (juxt :check (fn [{:keys [level kind]}] {:level level :kind kind})))
+        (triple/establishes-of content)))
 
 (defn weakens-establishes?
   "Does editing a card from content `old` to content `new` remove an
-   establishes check or lower its level?"
+   establishes check, lower its level, or change its kind?"
   [old new]
-  (let [o (check-levels old) n (check-levels new)]
+  (let [o (check-shape old)
+        n (check-shape new)]
     (boolean
-     (some (fn [[c l]]
-             (let [l' (get n c)]
-               (or (nil? l') (< (get triple/levels l' 0) (get triple/levels l 0)))))
+     (some (fn [[c {:keys [level kind]}]]
+             (let [{l' :level k' :kind} (get n c)]
+               (or (nil? l')
+                   (< (get triple/levels l' 0) (get triple/levels level 0))
+                   (not= kind k'))))
            o))))
-
-(defn- claimant?
-  "Is the write's caller the card's claim holder or its lineage?"
-  [content payload]
-  (let [holder (some-> (claim/claim-of content) :owner)]
-    (boolean
-     (when holder
-       (let [w (attest/caller-of payload)]
-         (and w (attest/live-lineage? w holder (kt/content-val content :task-id nil))))))))
 
 (defn weaken-refusal
   "nil, or the refusal of an edit that removes or weakens `establishes` on a
-   card in doing or review written by its own claimant, unless steal_claim
-   (F2). A non-claimant, or a card in todo or done, is allowed. steal_claim
-   lets the claimant itself bypass the refusal; it is allowed and audited
-   (the edit writes its temporal record as any edit does)."
+   card, in ANY status: only the operator or the card's creator on record may
+   remove, lower or re-kind a required check (ruling 1, judged by
+   `policy/permits?`). `steal_claim` does not bypass it."
   [entry payload content-new]
   (when (triple/enabled?)
     (let [content (or (kt/entry-content entry) {})
-          status  (pred/normalize-status (kt/content-val content :status "todo"))]
-      (when (and (#{"doing" "review"} status)
-                 (weakens-establishes? content content-new)
-                 (claimant? content payload)
-                 (not (#{true "true"} (:steal-claim? payload))))
+          card-id (:id entry)
+          actor   (attest/verified-agent)
+          creator (attest/creator-of content card-id)]
+      (when (and (weakens-establishes? content content-new)
+                 (not (policy/permits? {:act :remove-check :actor actor :creator creator
+                                        :operator? (attest/operator?)})))
         {:refused true :rule :establishes-weakened :task-id (:task-id payload) :path :declare
-         :message (str "Card " (:task-id payload) " is " status " and its claimant may not remove or weaken"
-                       " establishes (it would bypass the done guard); a non-claimant reviewer must write it,"
-                       " or pass steal_claim=true")}))))
+         :message (str "Card " (:task-id payload) " may not remove, lower or re-kind an establishes"
+                       " check: only the operator or the card's creator removes one")}))))
 
 (defn- declaration-cofx
   "Coeffect `:kanban/declaration`: when the guards are on and the event

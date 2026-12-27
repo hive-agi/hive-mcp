@@ -21,7 +21,9 @@
             [hive-mcp.tools.kanban.schema :as ks]
             [malli.core :as m]
             [hive-mcp.tools.kanban.phase-agents :as pa]
-            [hive-mcp.tools.kanban.triple-decl :as decl]))
+            [hive-mcp.tools.kanban.triple-decl :as decl]
+            [hive-mcp.tools.kanban.triple-attest :as attest]
+            [hive-mcp.tools.kanban.holders :as holders]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -59,9 +61,12 @@
        card owns. `:clear-reset-context?` is the USER-move signal: only an
        explicit status move with no flag clears an earlier stamp; every
        internal move (a requires withdrawal, the port's transition!) leaves
-       it standing."
+       it standing.
+     * with the guards on, the agent taking the card (the owner named and the
+       verified caller, `attest/claimants`) joins the card's permanent
+       `:holders` list, so a released or renamed claim stays held."
   [{:keys [:kanban/entry :kanban/project-id :kanban/claim-ctx :kanban/triple-ctx]}
-   [_ {:keys [task-id new-status owner steal-claim? reset-context clear-reset-context?]}]]
+   [id {:keys [task-id new-status owner steal-claim? reset-context clear-reset-context?] :as payload}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [reset-ctx (cond
                       (some? reset-context) reset-context
@@ -87,6 +92,8 @@
         :else
         (let [new-content (cond-> (claim/apply-claim new-content new-status verdict
                                                      (claim/owner-key owner) (kt/kanban-timestamp))
+                            (triple/enabled?)
+                            (holders/with-holders (attest/claimants [id payload]))
                             (pred/done? new-status) (triple/close-content (or triple-ctx triple/off-ctx)))
               moved?      (not= (pred/normalize-status old-status) new-status)
               done?       (and moved? (pred/done? new-status))
@@ -113,8 +120,11 @@
    `:steal-claim?`. A done card is never claimed. A claim that writes a
    holder on a card whose requires are not met answers only
    `:kanban/triple-refused` when the card-triple guards are on
-   (`triple/claim-gated?`). Returns nil for a missing or non-kanban entry."
-  [{:keys [:kanban/entry :kanban/claim-ctx :kanban/triple-ctx]} [_ {:keys [task-id owner steal-claim?]}]]
+   (`triple/claim-gated?`). With the guards on, the agent taking the card
+   (`attest/claimants`) joins the card's `:holders`. Returns nil for a
+   missing or non-kanban entry."
+  [{:keys [:kanban/entry :kanban/claim-ctx :kanban/triple-ctx]}
+   [id {:keys [task-id owner steal-claim?] :as payload}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [content (or (:content entry) {})
           verdict (if (pred/done? (kt/current-status entry))
@@ -136,9 +146,11 @@
         :else
         {:kanban/facade-update
          {:task-id task-id
-          :payload {:content (claim/apply-claim content nil verdict
-                                                (claim/owner-key owner)
-                                                (kt/kanban-timestamp))}}}))))
+          :payload {:content (cond-> (claim/apply-claim content nil verdict
+                                                        (claim/owner-key owner)
+                                                        (kt/kanban-timestamp))
+                                 (triple/enabled?)
+                                 (holders/with-holders (attest/claimants [id payload])))}}}))))
 
 (defn requires-check-fx
   "Pure handler of `:kanban/requires-check`: a held card or a card in doing

@@ -30,7 +30,8 @@
             [hive-dsl.context.identity :as identity]
             [hive-mcp.channel.audience :as audience]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.kanban.holders :as holders]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -190,10 +191,10 @@
 
 (defn strip-claim
   "Pure: `content` with no claim, under either key spelling. Whoever held it
-   stays on the card's list of holders (`with-holders`)."
+   stays on the card's list of holders (`holders/with-holders`)."
   [content]
   (let [owner (:owner (claim-of content))]
-    (-> (cond-> content owner (with-holders [{:id owner}]))
+    (-> (cond-> content owner (holders/with-holders [{:id owner}]))
         (dissoc :claim "claim"))))
 
 (defn apply-claim
@@ -201,13 +202,13 @@
    (nil for a claim with no status move). A move to todo or done clears the
    claim; :take/:steal/:reclaim record {:owner owner :since now}; every other
    verdict leaves the content as it is. The old and the new owner stay on the
-   card's list of holders (`with-holders`)."
+   card's list of holders (`holders/with-holders`)."
   [content new-status verdict owner now]
   (cond
     (#{"todo" "done"} new-status) (strip-claim content)
     (#{:take :steal :reclaim} verdict)
     (-> (strip-claim content)
-        (with-holders [{:id owner}])
+        (holders/with-holders [{:id owner}])
         (assoc :claim {:owner owner :since now}))
     :else content))
 
@@ -215,6 +216,17 @@
   "True when a move to `new-status` is a claim attempt."
   [new-status]
   (= "doing" new-status))
+
+(defn holders-of
+  "Everyone who has held the card with this `content`: the holders on record
+   (`:holders`, never cleared) plus the present claim owner while it holds
+   the card. Each with the ancestors on record."
+  [content]
+  (let [rec (holders/recorded content)
+        k   (when-let [o (:owner (claim-of content))] (holders/agent-key o))]
+    (if (and k (not-any? #(= k (:id %)) rec))
+      (conj rec {:id k})
+      rec)))
 
 ;; -----------------------------------------------------------------------------
 ;; Boundary reads (the :kanban/claim-ctx coeffect)

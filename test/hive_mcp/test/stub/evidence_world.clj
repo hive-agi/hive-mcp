@@ -10,8 +10,8 @@
             [hive-mcp.tools.kanban.triple-attest :as lineage]
             [hive-mcp.tools.memory-kanban :as mk]
             [hive-mcp.tools.memory.crud :as crud]
-            [hive-mcp.tools.memory.evidence-provenance :as seal]
-            [hive-system.crypto.ed25519-der :as ed]))
+            [hive-system.crypto.ed25519-der :as ed]
+            [hive-mcp.tools.kanban.evidence-seal :as seal]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -35,9 +35,9 @@
       (f))))
 
 (defn with-rows
-  "Run `f` with the swarm registry answering `rows` ({id row}, or a fn of id)."
+  "Run `f` with the swarm registry answering `rows` ({id row} map, or a fn of id)."
   [rows f]
-  (with-redefs [lineage/slave-row (fn [id] (rows id))]
+  (with-redefs [lineage/slave-row (if (map? rows) (fn [id] (get rows id)) rows)]
     (f)))
 
 (defn with-world
