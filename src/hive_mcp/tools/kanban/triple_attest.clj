@@ -95,12 +95,14 @@
    walked: the spawner (`:slave/spawned-by`) and the parent
    (`:slave/parent`). When they name different agents the chain is the union
    of the two, each read to its own end, so no ancestors and no cards are
-   skipped (review defect B). A coordinator ends a chain and reaches it
-   completely; `:complete?` is false when a row on the way is missing or not
-   readable before a coordinator, when a chain loops, or when the walk runs
-   past `max-lineage-depth`."
+   skipped. A loop is an agent on its OWN path: two branches that meet at one
+   agent are not a loop, and an agent already read on another branch is not
+   read twice. A coordinator ends a chain and reaches it completely;
+   `:complete?` is false when a row on the way is missing or not readable
+   before a coordinator, when a chain loops, or when the walk runs past
+   `max-lineage-depth`."
   [id]
-  (loop [pending (into [] (comp (remove nil?) (distinct)) [(holders/agent-key id)])
+  (loop [pending (into [] (comp (remove nil?) (distinct)) [[(holders/agent-key id) #{}]])
          seen    #{}
          up      []
          cards   []
@@ -110,14 +112,17 @@
       {:ancestors (into [] (distinct) up)
        :cards     (into [] (distinct) cards)
        :complete? (boolean (and ok? ended?))}
-      (let [k       (first pending)
-            pending (subvec pending 1)]
+      (let [[k path] (first pending)
+            pending  (subvec pending 1)]
         (cond
           (holders/coordinator-id? k)
           (recur pending seen up cards ok? true)
 
-          (contains? seen k)
+          (contains? path k)
           (recur pending seen up cards false ended?)
+
+          (contains? seen k)
+          (recur pending seen up cards ok? ended?)
 
           (>= (count seen) max-lineage-depth)
           (recur pending seen up cards false ended?)
@@ -125,8 +130,9 @@
           :else
           (if-let [row (slave-row k)]
             (let [{:keys [spawner parent card readable?]} (row-facts row)
-                  nexts (into [] (comp (remove nil?) (distinct)) [spawner parent])]
-              (recur (into pending nexts)
+                  nexts (into [] (comp (remove nil?) (distinct)) [spawner parent])
+                  path' (conj path k)]
+              (recur (into pending (map (fn [n] [n path'])) nexts)
                      (conj seen k)
                      (into up (remove nil?) [spawner parent])
                      (cond-> cards card (conj card))
@@ -157,22 +163,25 @@
 ;; -----------------------------------------------------------------------------
 
 (defn- with-lineage
-  "Holder `h` with the ancestors its registry row names now added. When its
-   lineage cannot be read now and the record on the card carries no complete
-   chain of its own, the holder is marked `:unreadable` with the reason, so
-   `attest-policy/permits?` answers no and the refusal can name it (review
-   defect C). A holder that left the registry after a normal claim keeps the
-   ancestors its record already carries, and stays readable."
+  "Holder `h` with the ancestors its registry row names now added. An
+   `:ancestors` list without `:unreadable` means the whole chain was read: a
+   holder with such a complete record stays readable even after it left the
+   registry. A partial read keeps the ancestors it found AND the mark: `h` is
+   marked `:unreadable` with the reason (the stored one when there is one),
+   so `attest-policy/permits?` answers no and the refusal can name it. Only a
+   complete read clears the mark."
   [{:keys [id ancestors unreadable]}]
-  (let [l      (lineage id)
-        up     (into [] (distinct) (concat ancestors (:ancestors l)))
-        needed (boolean (or (seq up) (holders/coordinator-id? id)))]
+  (let [{l-up :ancestors complete? :complete?} (lineage id)
+        stored-up (into [] (distinct) (keep holders/agent-key ancestors))
+        up        (into [] (distinct) (concat stored-up l-up))
+        readable? (or complete? (and (seq stored-up) (nil? unreadable)))
+        mark      (when-not readable?
+                    (or (some-> unreadable str not-empty)
+                        (str "its lineage cannot be read: no complete chain of"
+                             " spawners was found up to a coordinator")))]
     (cond-> {:id id}
       (seq up) (assoc :ancestors up)
-      (and unreadable (not needed)) (assoc :unreadable (str unreadable))
-      (and (not needed) (not (:complete? l)) (not unreadable))
-      (assoc :unreadable (str "its lineage cannot be read: no complete chain of spawners"
-                              " was found up to a coordinator")))))
+      mark     (assoc :unreadable mark))))
 
 (defn holders-of
   "Everyone who has held the card with this `content`, with their ancestors
@@ -234,7 +243,7 @@
    do not: :unverified-writers have no signed record, :self-attested have none
    or one of a writer that is not independent of the card's `holders`.
    :unreadable-holders are the holders whose lineage could not be read: while
-   there is one, no evidence counts (review defect C)."
+   there is one, no evidence counts."
   [facts content card-id]
   (let [writers (evidence-writers content card-id)
         holders (holders-of content)

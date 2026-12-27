@@ -12,10 +12,13 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
 (def Holder
-  "An agent that has held a card, and everyone up its chain of spawners as
-   far as the registry could tell. `:unreadable` is set when that chain cannot
-   be read and the record carries no complete chain of its own: an ancestor of
-   such a holder is unknown, so no writer can be shown independent of it."
+  "An agent that has held a card, and the chain of spawners read when it was
+   recorded. A record that carries `:ancestors` and no `:unreadable` mark is
+   a complete read: the whole chain was followed up to a coordinator. A read
+   that stops before a coordinator keeps the ancestors it did find AND the
+   `:unreadable` mark with the reason; only a complete read clears the mark,
+   so an ancestor of such a holder is known to be unknown and no writer can
+   be shown independent of it."
   [:map [:id :string] [:ancestors {:optional true} [:maybe [:sequential :string]]]
    [:unreadable {:optional true} [:maybe :string]]])
 
@@ -25,18 +28,16 @@
   (first (str/split (str/trim (str id)) #":" 2)))
 
 (defn coordinator-id?
-  "Does `id` name a coordinator lane? Exactly the two spellings in use: the
-   bare role `coordinator` and a session lane `coordinator:<session>` (the
-   one `audience/coordinator-session` reads). A ling may not be named so
+  "Does `id` name a coordinator lane? Every id whose part before the first
+   colon is `coordinator` counts, after trimming: the bare role `coordinator`
+   and a session lane `coordinator:<session>` (the spelling
+   `audience/coordinator-session` reads). A ling may not be named so
    (`hive-mcp.agent.grant/name-refusal`, checked on the real spawn path), and
    an id that merely begins with those letters, such as the
    `coordinator-<project>` reader lane or a name that slipped through, is NOT
    a coordinator: it is an agent whose lineage has to be read."
   [id]
-  (let [s (str/trim (str id))]
-    (or (= (agent-part s) "coordinator")
-        (and (str/starts-with? s "coordinator:")
-             (some? (audience/coordinator-session s))))))
+  (= (agent-part id) "coordinator"))
 
 (defn agent-key
   "The identity an agent is compared by, or nil for a blank id. Ids are
@@ -70,25 +71,32 @@
             (when (sequential? hs) hs)))))
 
 (defn- add-holder
-  "`holders` with `h` added (or its record grown). An agent is listed once;
-   its ancestors only grow, and an `:unreadable` reason it carries is kept
-   until an ancestor chain replaces it: a holder whose lineage IS readable
-   now is no longer unreadable."
+  "`holders` with `h` added, or its record grown. An agent is listed once and
+   its ancestors only grow. A bare `{:id owner}`, as a claim adds it, changes
+   nothing on a record that exists. A `:unreadable` mark is the reason a read
+   of the chain was not complete: a partial read keeps it (with any ancestors
+   it also found), and only a complete read, one naming ancestors and no
+   mark, clears it."
   [holders {:keys [id ancestors unreadable]}]
   (if-let [k (agent-key id)]
     (let [i     (or (first (keep-indexed (fn [i h] (when (= k (:id h)) i)) holders))
                     (count holders))
           prev  (get holders i)
-          up    (into [] (distinct) (concat (:ancestors prev) (keep agent-key ancestors)))
-          why   (when-not (seq up) (or (some-> (or (:unreadable prev) unreadable) str not-empty)))]
-      (assoc holders i (cond-> {:id k}
-                         (seq up) (assoc :ancestors up)
-                         why      (assoc :unreadable why))))
+          fresh (keep agent-key ancestors)
+          up    (into [] (distinct) (concat (:ancestors prev) fresh))
+          why   (some-> unreadable str not-empty)]
+      (if (and prev (nil? unreadable) (empty? fresh))
+        holders
+        (assoc holders i (cond-> {:id k}
+                           (seq up) (assoc :ancestors up)
+                           why      (assoc :unreadable why)))))
     holders))
 
 (defn with-holders
-  "`content` with `holders` added to its list. An agent is listed once and its
-   ancestors only grow. Unchanged when nothing is new."
+  "`content` with `holders` added to its list. An agent is listed once, its
+   ancestors only grow, and a bare `{:id owner}` changes nothing on a record
+   that exists. A partial read keeps its ancestors and the `:unreadable`
+   mark; a complete read clears the mark. Unchanged when nothing is new."
   [content holders]
   (let [before (recorded content)
         after  (reduce add-holder before holders)]
