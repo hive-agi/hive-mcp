@@ -24,7 +24,7 @@
             [hive-mcp.tools.kanban.phase-agents :as pa]
             [hive-mcp.tools.kanban.triple-decl :as decl]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn update-fx
   "Pure handler: the effect map of a move to `new-status` plus an edit of

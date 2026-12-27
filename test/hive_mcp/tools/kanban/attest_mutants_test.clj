@@ -13,7 +13,7 @@
             [hive-mcp.tools.memory.evidence-provenance :as provenance]
             [hive-mcp.tools.memory-kanban :as mk]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (deftest the-closed-by-claimant-pin-is-written-on-a-guarded-close
   (let [entry {:id "card-m1" :tags ["kanban" "review"] :content {:task-type "kanban"}

@@ -7,7 +7,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [hive-mcp.tools.kanban.claim :as claim]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- handwritten-decide
   "claim/decide as written by hand before it was generated (claim.clj:67-85

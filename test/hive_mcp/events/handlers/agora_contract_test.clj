@@ -8,7 +8,7 @@
             [hive-mcp.events.handlers.agora :as agora]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- contract-out [sym]
   (-> (m/function-schemas) (get-in ['hive-mcp.events.handlers.agora sym :schema]) m/children second))

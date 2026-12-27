@@ -16,7 +16,7 @@
            (java.nio.file Files LinkOption Path Paths)))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def max-bytes
   "Largest file `content_path` reads."

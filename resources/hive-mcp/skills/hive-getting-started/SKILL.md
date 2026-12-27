@@ -1,7 +1,7 @@
 ---
 name: hive-getting-started
 description: A first hour with hive for a person and their AI agent who have never used it. Explains what hive is in five lines, the first three commands to run (workflow catchup, memory search and add, kanban), and which skill to read next. Use when someone is new to hive, asks "what is hive" or "where do I start", opens a fresh hive session, or when an agent sees hive tools for the first time.
-license: AGPL-3.0-or-later
+license: LicenseRef-MITNC-1.1
 metadata:
   hive-primer: "New to hive: run workflow catchup, search memory before guessing, keep each task on a kanban card"
 ---

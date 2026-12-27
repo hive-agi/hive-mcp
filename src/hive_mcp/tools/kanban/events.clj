@@ -25,7 +25,7 @@
             [hive-mcp.tools.kanban.triple-attest :as attest]
             [hive-mcp.tools.kanban.holders :as holders]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn move-fx
   "Pure handler. Given coeffects (entry + project-id) and an event, return

@@ -9,7 +9,7 @@
             [hive-test.golden :refer [deftest-golden-fn]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private BackupName
   ;; Half well-formed names, half near misses (bad stamp, bad extension),

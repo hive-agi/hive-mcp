@@ -9,7 +9,7 @@
             [hive-schemas.test :as hst]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- ent [id git-root]
   {:project/id id :project/path (str "/p/" id) :project/git-root git-root})

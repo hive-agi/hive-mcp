@@ -24,7 +24,7 @@
             [hive-mcp.swarm.bootstrap.protocol :as bp]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn addon-present?
   "True when the durable bootstrap backend is on the classpath: the datahike

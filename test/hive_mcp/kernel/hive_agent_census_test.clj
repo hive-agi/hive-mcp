@@ -18,7 +18,7 @@
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.kernel.census :as census]
             [hive-test.golden :as golden]))
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private needle "hive-agent")
 
