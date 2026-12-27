@@ -22,7 +22,9 @@
             [hive-mcp.tools.kanban.schema :as ks]
             [hive-mcp.tools.kanban.transitions :as kt]
             [hive-mcp.tools.kanban.triple :as triple]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.tools.kanban.holders :as holders]
+            [hive-mcp.tools.kanban.triple-attest :as attest]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
@@ -60,8 +62,10 @@
    `:expected-owner` holds it. Any other holder, or none, and a done card
    answer only `:kanban/handover-refused`. It writes a holder, so the
    card-triple guard judges it as it judges a claim. A transfer to the
-   present holder keeps its :since. nil for a missing or non-kanban entry."
-  [{:keys [:kanban/entry :kanban/triple-ctx]} [_ {:keys [task-id expected-owner new-owner]}]]
+   present holder keeps its :since. With the guards on, the new owner joins
+   the card's `:holders` (`attest/claimants`). nil for a missing or
+   non-kanban entry."
+  [{:keys [:kanban/entry :kanban/triple-ctx]} [id {:keys [task-id expected-owner new-owner]}]]
   (when (and entry (pred/kanban-entry? entry))
     (let [content (or (kt/entry-content entry) {})
           held    (claim/claim-of content)
@@ -75,7 +79,9 @@
           (not-holder task-id held expected-owner)
           (when guard {:kanban/triple-refused guard})
           (fxb/with-facade-update {} task-id
-            {:content (claim/apply-claim content nil verdict owner (kt/kanban-timestamp))})))))
+            {:content (cond-> (claim/apply-claim content nil verdict owner (kt/kanban-timestamp))
+                        (triple/enabled?)
+                        (holders/with-holders (attest/claimants [id {:new-owner new-owner}])))})))))
 
 (defn register!
   "Register both events, after the kanban events they build on, and the
