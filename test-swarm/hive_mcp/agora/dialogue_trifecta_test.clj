@@ -11,7 +11,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private fixture-turns
   {"dlg-agree" [["w-1" "c-2" :propose] ["c-2" "w-1" :approve] ["w-1" "c-2" :no-change]]

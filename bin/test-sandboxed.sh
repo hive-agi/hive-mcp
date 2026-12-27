@@ -39,7 +39,7 @@
 # A -n/-r selector REPLACES the whole-suite regex; it no longer adds to it.
 #
 # Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
 # ============================================================================
 set -euo pipefail
 

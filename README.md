@@ -5,7 +5,7 @@
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.hive-agi/hive-mcp.svg)](https://clojars.org/io.github.hive-agi/hive-mcp)
 [![cljdoc](https://cljdoc.org/badge/io.github.hive-agi/hive-mcp)](https://cljdoc.org/d/io.github.hive-agi/hive-mcp/CURRENT)
 [![CI](https://github.com/hive-agi/hive-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/hive-agi/hive-mcp/actions/workflows/ci.yml)
-[![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.txt)
+[![License: MIT + No Capture License 1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 <!-- /hive-badges -->
 
@@ -70,7 +70,7 @@ brings by itself, so you can see what hive adds and what it leaves to your harne
 |---|---|---|---|---|---|---|
 | **What it is** | Addon host, used from your harness | Coding harness | Coding harness | Coding harness | General agent | General agent |
 | **Own chat interface** | No | Yes | Yes | Yes | Yes | Yes |
-| **Licence** | AGPL-3.0-or-later, addons MIT or EPL-2.0 | Proprietary | Apache-2.0 | MIT | Apache-2.0 | MIT |
+| **Licence** | [MITNC 1.1](LICENSE), source-available; most addons MIT | Proprietary | Apache-2.0 | MIT | Apache-2.0 | MIT |
 | **Models** | Those of the harnesses it starts † | Claude | OpenAI, custom providers | Many providers | Many providers | Many providers |
 | **Memory across sessions** | Typed entries in a database, scoped by project | [Notes in files][cc-memory], per repository | [Generated files][cx-memory], off by default | Instruction files you write | [Files by category and tag][goose-memory] | [Two size-limited files][hm-memory], text search over past sessions |
 | **Search memory by meaning** | Yes, with a local embedding model | - | - | - | - | With an external provider |
@@ -157,9 +157,9 @@ check when a step fails), start Claude Code and say what you want:
 
 > help me set up the hive-mcp harness locally, I have a key
 
-> help me set up a FOSS build of the hive-mcp harness
+> help me set up a free build of the hive-mcp harness
 
-**Option B: Batteries included, fully FOSS, by hand**
+**Option B: Batteries included, the free stack, by hand**
 
 Clone both repositories. `bin/hive-mcp-foss` starts the open-source services (Chroma
 for memory, the clojure-lsp sidecar), waits until each is actually reachable, merges
@@ -200,7 +200,7 @@ For a client without variable expansion, write the expanded anchor path
 (`/home/<you>/.local/share/hive-mcp/bb-mcp/start-bb-mcp.sh`), never the path of the real
 checkout.
 
-The **starter pack** is [`starter.deps.edn`](starter.deps.edn): the FOSS addons that
+The **starter pack** is [`starter.deps.edn`](starter.deps.edn): the free addons that
 turn the bare core into a working harness, merged over `deps.edn` at boot
 (`HIVE_STARTER=0` boots the bare core instead).
 
@@ -328,7 +328,7 @@ The rule that shapes everything else:
 
 Core owns protocols, registries, orchestrators, the server, memory CRUD, KG edges, swarm
 coordination, the session ritual — and a **working noop default for every extension point**.
-Everything else is an addon. That boundary is what makes the FOSS stack a complete system
+Everything else is an addon. That boundary is what makes the free stack a complete system
 rather than a demo, and what keeps the open core clean as the product layer grows.
 
 ---
@@ -377,7 +377,7 @@ just leave `tools/list`.
 └─────────────────────────┬────────────────────────────────┘
                           │ MCP protocol
 ┌─────────────────────────▼────────────────────────────────┐
-│  hive-mcp — THE HOST (AGPL-3.0)                          │
+│  hive-mcp — THE HOST (MITNC-1.1)                          │
 │                                                          │
 │   Memory  ──►  Chroma vectors + scoped entries           │
 │   KG      ──►  DataScript / Datalevin / Datahike         │
@@ -536,7 +536,7 @@ Everything else:
 |---|---|
 | [Installation](https://github.com/hive-agi/hive-mcp/wiki/Installation) | Detailed setup |
 | [Infrastructure Setup](https://github.com/hive-agi/hive-mcp/wiki/Infrastructure-Setup) | Docker, Ollama, Chroma |
-| [Ecosystem](https://github.com/hive-agi/hive-mcp/wiki/Ecosystem) | Architecture and open-source strategy |
+| [Ecosystem](https://github.com/hive-agi/hive-mcp/wiki/Ecosystem) | Architecture, open and closed parts |
 | [Interfaces and Protocols](https://github.com/hive-agi/hive-mcp/wiki/Interfaces-and-Protocols) | All ~49 protocols with signatures |
 | [ADR-0007](https://github.com/hive-agi/hive-mcp/wiki/ADR-0007-hive-addons-architecture) | Why the addon architecture looks like this |
 | [Addon Classpath Discovery](https://github.com/hive-agi/hive-mcp/wiki/Addon-Classpath-Discovery) | How manifests are found and loaded |
@@ -562,4 +562,4 @@ Everything else:
 
 ---
 
-[AGPL-3.0-or-later](LICENSE)
+[MIT + No Capture License 1.1](LICENSE)

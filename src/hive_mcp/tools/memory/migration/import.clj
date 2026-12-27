@@ -14,7 +14,7 @@
             [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn import-entry!
   "Import a single entry to memory store with content-hash deduplication."

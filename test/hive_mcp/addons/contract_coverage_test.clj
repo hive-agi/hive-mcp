@@ -6,7 +6,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; headless.clj defines the aliases `headless-id` ... by `(def x spi/x)`. The
 ;; defn-reading universe does not list a bare `def`, so those aliases carry

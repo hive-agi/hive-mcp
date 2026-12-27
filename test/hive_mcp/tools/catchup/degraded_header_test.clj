@@ -6,7 +6,7 @@
             [hive-mcp.tools.catchup.format :as fmt]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- header [in]
   (json/read-str (:text (first (fmt/build-catchup-response in))) :key-fn keyword))

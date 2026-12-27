@@ -39,7 +39,7 @@
             [hive-mcp.plan.status :as plan-status]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- resolve-project-scope
   "Resolve effective project-id for a spawned agent via hierarchy."

@@ -10,7 +10,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private now (java.time.Instant/parse "2026-12-23T00:00:00Z"))
 (def ^:private past "2026-12-22T20:00:00-03:00[America/Bahia]")

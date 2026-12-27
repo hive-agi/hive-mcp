@@ -10,7 +10,7 @@
             [hive-test.trifecta :refer [deftrifecta]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private usage {:prompt_tokens 3 :completion_tokens 5 :total_tokens 8})
 

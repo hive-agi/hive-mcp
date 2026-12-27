@@ -6,7 +6,7 @@
             [hive-mcp.tools.agent.spawn :as spawn]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def deepseek-chain
   ["venice:deepseek-v4-flash" "openrouter:deepseek/deepseek-v4-flash" "haiku"])

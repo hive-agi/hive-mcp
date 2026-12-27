@@ -14,7 +14,7 @@
             [hive-mcp.tools.memory.crud.deferred :as deferred]
             [malli.core :as m]))
 
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:dynamic *queue-dir*
   (str (System/getProperty "user.home") "/.local/share/hive/pending-kg-edges"))

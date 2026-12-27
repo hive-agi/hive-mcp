@@ -7,7 +7,7 @@
             [hive-mcp.tools.kanban.holders :as holders]
             [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def Record
   "Who wrote a piece of evidence, as signed at write time: the agent, the

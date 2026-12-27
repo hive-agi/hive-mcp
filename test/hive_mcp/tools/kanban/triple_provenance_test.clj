@@ -13,7 +13,7 @@
             [hive-mcp.tools.kanban.events :as events]
             [hive-mcp.tools.kanban.evidence-seal :as seal]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private check-tags ["check:unit" "sha:s1" "stamp:proven"])
 (def ^:private verdict-tag "verdict:pass@s1")

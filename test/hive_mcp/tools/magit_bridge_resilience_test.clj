@@ -17,7 +17,7 @@
             [hive-mcp.test.stub.swarm-host :as swarm]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- repo
   "A world with one commit holding a.txt and b.txt; extra keys go to gw/world."

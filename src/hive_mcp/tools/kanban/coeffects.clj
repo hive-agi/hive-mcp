@@ -12,7 +12,7 @@
             [hive-mcp.tools.kanban.schema :as ks]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- event-payload
   "Pull the payload map out of the dispatched event tuple `[id payload]`."

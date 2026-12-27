@@ -19,7 +19,7 @@
             [hive-mcp.tools.memory.card-boundary :as card]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- edge->json-map
   "Convert KG edge to JSON-safe map format."
