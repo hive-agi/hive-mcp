@@ -11,7 +11,11 @@
             [hive-mcp.tools.kanban.triple :as triple]
             [hive-mcp.tools.memory-kanban :as mk]
             [hive-mcp.tools.memory.crud :as crud]
-            [hive-mcp.tools.kanban.attest-policy :as policy]))
+            [hive-mcp.tools.kanban.attest-policy :as policy]
+            [hive-mcp.tools.kanban.holders :as holders]
+            [hive-mcp.tools.kanban.triple-attest :as attest]
+            [hive-mcp.agent.grant :as grant]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -397,3 +401,161 @@
       (is (true? (policy/permits? {:act :remove-check :actor "ling-a" :creator "ling-a"})))
       (is (false? (policy/permits? {:act :remove-check :actor "ling-b" :creator "ling-a"})))
       (is (false? (policy/permits? {:act :remove-check :actor "ling-b" :creator nil}))))))
+
+(deftest coordinator-id-is-exactly-the-coordinator-lanes
+  (testing "the two spellings a coordinator lane has, and nothing that merely starts so"
+    (doseq [id ["coordinator" "coordinator:c" "coordinator:1269206" "coordinator:1269206-hive-assay"
+                "coordinator:a1b2c3d4-hive" "coordinator:4fc0ff75-f9c0-4185-8fe4-371c0d1c8ba7"
+                "coordinator:618b88f3-413f-4e0a-9c55-0123456789ab" "coordinator:build-west"]]
+      (is (true? (holders/coordinator-id? id)) id))
+    (doseq [id ["coordinator-builder" "coordinator-hive" "coordinator-hive-mcp"
+                "ling-a" "ling-a:12345" "coordinatorx" "" nil " coord-b"]]
+      (is (false? (holders/coordinator-id? id)) (pr-str id))))
+  (testing "the real spawn path refuses such a name"
+    (is (some? (grant/name-refusal "coordinator-builder")))
+    (is (some? (grant/name-refusal "coordinator:12345")))
+    (is (nil? (grant/name-refusal "ling-a")))
+    (let [out  (spawn/handle-spawn {:type "ling" :name "coordinator-builder" :task "x"
+                                    :dry_run true :spawn_mode "headless" :cwd "/tmp"})
+          text (str (:text out))]
+      (is (true? (:isError out)))
+      (is (re-find #"start with `coordinator`" text)))))
+
+(deftest a-ling-named-like-a-coordinator-is-still-a-ling
+  (w/with-world (merge (w/ling "coordinator-builder")
+                       (w/ling "ling-k" "coordinator-builder"))
+    (fn [store]
+      (w/seed-card! store "card-a1")
+      (w/as "coordinator-builder" #(w/take! "card-a1"))
+      (is (= "coordinator-builder" (w/owner store "card-a1")))
+      (testing "the holder itself cannot attest"
+        (w/as "coordinator-builder" #(w/close-with-tag! "card-a1"))
+        (is (= "doing" (w/status store "card-a1"))))
+      (testing "nor a ling it spawned: its lineage is read past it"
+        (w/as "ling-k" #(w/close-with-tag! "card-a1"))
+        (is (= "doing" (w/status store "card-a1"))))
+      (testing "its ancestors are its spawner's, not nothing"
+        (is (= ["coordinator:c"] (:ancestors (attest/lineage "coordinator-builder"))))
+        (is (true? (:complete? (attest/lineage "coordinator-builder"))))))))
+
+(deftest both-chains-are-walked-when-spawner-and-parent-differ
+  (let [rows {"ling-x"   {:slave/id "ling-x" :slave/spawned-by "ling-s" :slave/parent "ling-p"}
+              "ling-s"   {:slave/id "ling-s" :slave/spawned-by w/coordinator :slave/kanban-task-id "card-b1"}
+              "ling-p"   {:slave/id "ling-p" :slave/spawned-by "ling-top" :slave/kanban-task-id "card-b2"}
+              "ling-top" {:slave/id "ling-top" :slave/spawned-by w/coordinator}}]
+    (testing "both chains are read, and each shows in the ancestors and cards"
+      (with-redefs [attest/slave-row (fn [id] (get rows id))]
+        (let [l (attest/lineage "ling-x")]
+          (is (= ["ling-s" "ling-p" w/coordinator "ling-top"] (:ancestors l)))
+          (is (= #{"card-b1" "card-b2"} (set (:cards l))))
+          (is (true? (:complete? l))))))
+    (testing "a broken parent chain makes the whole chain incomplete, even when the spawner's is sound"
+      (with-redefs [attest/slave-row (fn [id]
+                                       (when (not= id "ling-p")
+                                         (get rows id)))]
+        (let [l (attest/lineage "ling-x")]
+          (is (some #{"ling-p"} (:ancestors l)) "the parent is still named")
+          (is (false? (:complete? l))))))
+    (testing "a loop and a too-deep chain stay incomplete and terminate"
+      (with-redefs [attest/slave-row (fn [id] (get {"ling-c1" {:slave/id "ling-c1" :slave/spawned-by "ling-c2"}
+                                                    "ling-c2" {:slave/id "ling-c2" :slave/spawned-by "ling-c1"}}
+                                                   id))]
+        (let [l (attest/lineage "ling-c1")]
+          (is (false? (:complete? l)))
+          (is (<= (count (:ancestors l)) 2))))
+      (with-redefs [attest/slave-row (fn [id] {:slave/id id :slave/spawned-by (str id "-up")})]
+        (let [l (attest/lineage "ling-d0")]
+          (is (false? (:complete? l)))
+          (is (<= (count (:ancestors l)) (* 2 attest/max-lineage-depth))))))))
+
+(deftest a-holder-whose-lineage-cannot-be-read-makes-the-answer-no
+  (let [rows {"ling-h" {:slave/id "ling-h"}
+              "ling-r" (w/ling "ling-r")}]
+    (testing "by tag, and the refusal names the holder and the reason"
+      (w/with-world rows
+        (fn [store]
+          (w/seed-card! store "card-c1" :status "review" :claim {:owner "ling-h" :since "t"})
+          (let [resp (w/as "ling-r" #(w/close-with-tag! "card-c1"))]
+            (is (= "review" (w/status store "card-c1")))
+            (is (str/includes? (str (:text resp)) "ling-h"))
+            (is (str/includes? (str (:text resp)) "lineage"))))))
+    (testing "by signed memory"
+      (w/with-world rows
+        (fn [store]
+          (w/seed-card! store "card-c2" :status "review" :claim {:owner "ling-h" :since "t"})
+          (w/as "ling-r" #(w/remember! "evid-c1" "an independent report"))
+          (w/as "ling-r" #(w/close! "card-c2"))
+          (is (= "review" (w/status store "card-c2"))))))))
+
+(deftest a-card-whose-ling-holder-left-the-registry-is-closable
+  (let [rows (atom (merge (w/ling "ling-a") (w/ling "ling-r")))]
+    (w/with-world (fn [id] (get @rows id))
+      (fn [store]
+        (w/seed-card! store "card-c3")
+        (w/as "ling-a" #(w/take! "card-c3"))
+        (is (= [{:id "ling-a" :ancestors ["coordinator:c"]}]
+               (:holders (w/content store "card-c3")))
+            "the claim records the holder with the ancestors it had then")
+        (swap! rows dissoc "ling-a")
+        (w/as "ling-r" #(w/close-with-tag! "card-c3"))
+        (is (= "done" (w/status store "card-c3")))))))
+
+(deftest a-requires-check-without-a-card-id-is-unattributable
+  (testing "no card id, no independence judgment"
+    (is (false? (policy/permits? {:act :attest-close :record {:writer "ling-r"}
+                                  :holders [{:id "ling-a"}] :card-id nil})))
+    (is (false? (policy/permits? {:act :attest-requirement :record {:writer "ling-r"}
+                                  :holders [{:id "ling-a"}] :card-id "  "})))
+    (is (false? (policy/permits? {:act :attest-close :record {:writer "ling-r"}
+                                  :holders [{:id "ling-a"}]}))))
+  (testing "requires-state without a card id does not meet a {:check :sha} requirement"
+    (let [ports {:get-entry (constantly nil)
+                 :evidence-entries (fn [_ _] [{:tags ["check:k" "sha:s"]}])}]
+      (is (not (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]}
+                                                     ports nil))))
+      (is (= :not-established
+             (:reason (first (:unmet (triple/requires-state {:requires [{:check "k" :sha "s"}]}
+                                                             ports nil)))))))))
+
+(deftest agent-key-trims-the-id
+  (is (= "ling-a" (holders/agent-key " ling-a ")))
+  (is (= (holders/agent-key "ling-a") (holders/agent-key "  ling-a\t")))
+  (is (= "ling-a" (holders/agent-key " ling-a:12345 ")))
+  (is (= "coordinator:c" (holders/agent-key " coordinator:c ")))
+  (is (nil? (holders/agent-key "   ")))
+  (w/with-world (merge (w/ling "ling-a") (w/ling "ling-r"))
+    (fn [store]
+      (w/seed-card! store "card-f1")
+      (w/as "ling-a" #(w/update! {:task_id "card-f1" :new_status "inprogress" :owner " ling-a "}))
+      (is (= "ling-a" (w/owner store "card-f1")))
+      (is (= [{:id "ling-a" :ancestors ["coordinator:c"]}]
+             (:holders (w/content store "card-f1")))
+          "\" ling-a \" is recorded as ling-a, with its ancestors")
+      (w/as "ling-a" #(w/close-with-tag! "card-f1"))
+      (is (= "doing" (w/status store "card-f1"))
+          "\" ling-a \" and \"ling-a\" are one holder"))))
+
+(deftest a-create-refuses-a-reserved-id-that-is-not-that-card
+  (w/with-world (w/ling "ling-c")
+    (fn [store]
+      (let [create #(w/as "ling-c" (fn [] (mk/handle-mem-kanban-create
+                                          {:title % :directory "/tmp" :project_id "p"
+                                           :reserved_id "20261222000000-0a0b0c0d"})))
+            first-answer (create "made")
+            stored       (ms/entries store)]
+        (is (not (:isError first-answer)))
+        (testing "another title under the same id is refused, names the id, writes nothing"
+          (let [res (create "other")]
+            (is (true? (:isError res)) (str (:text res)))
+            (is (str/includes? (str (:text res)) "20261222000000-0a0b0c0d"))
+            (is (= stored (ms/entries store)))))
+        (testing "an entry that is no card is refused too"
+          (ms/seed! store [{:id "evid-note-1" :type "note" :content "a report"
+                            :tags ["check:unit" "sha:s1"] :project-id "p"}])
+          (let [before (ms/entries store)
+                res    (w/as "ling-c" (fn [] (mk/handle-mem-kanban-create
+                                              {:title "made" :directory "/tmp" :project_id "p"
+                                               :reserved_id "evid-note-1"})))]
+            (is (true? (:isError res)) (str (:text res)))
+            (is (str/includes? (str (:text res)) "evid-note-1"))
+            (is (= before (ms/entries store)))))))))
