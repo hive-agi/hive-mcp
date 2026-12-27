@@ -80,8 +80,9 @@
           (let [resp (release! "ling-a")]
             (is (not (:isError resp)) (pr-str resp))
             (is (true? (:released (body resp)))))
-          (is (= (:content (card status nil)) ((:content db)))
-              "only the claim is gone: status and text stay"))))))
+          (is (= (assoc (:content (card status nil)) :holders [{:id "ling-a"}])
+                 ((:content db)))
+              "only the claim is gone: status and text stay, and the releaser stays on record as a holder"))))))
 
 (deftest the-holder-transfers-its-card
   (with-card (card "doing" "ling-a")
