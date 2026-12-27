@@ -444,6 +444,18 @@
         (body res)
         (is (some? opts) child)))))
 
+(deftest a-child-name-with-a-leading-space-is-refused
+  (testing "the name check trims, as the holder check does"
+    (doseq [n [" coordinator" "  coordinator  " " coordinator:12345" "\tcoordinator\t"]]
+      (is (some? (grant/name-refusal n)) (pr-str n)))
+    (is (nil? (grant/name-refusal " ling-a "))))
+  (testing "handle-spawn refuses it and nothing is spawned"
+    (let [{:keys [res opts]} (spawn-with spawner-rows {:_caller_id "coordinator:s1"
+                                                       :name " coordinator"})]
+      (is (nil? opts))
+      (is (:isError res))
+      (is (re-find #"start with `coordinator`" (str (:text res)))))))
+
 (deftest both-gates-follow-the-spawner
   (let [rows (assoc unreadable-rows
                     "routed" {:slave/id "routed" :slave/depth 1 :slave/parent "coordinator:s2"

@@ -9,7 +9,9 @@
             [hive-mcp.vectordb.resilience :refer [with-resilience]]
             [clojure.java.io :as io]
             [hive-spi.memory.contract :as contract]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.tools.memory.card-boundary :as card]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -22,6 +24,8 @@
                        (mem-proto/content-hash (:content entry)))
         entry-type (or (:type entry) "note")]
     (cond
+      (card/refusal entry) :failed
+
       (with-resilience
         (mem-proto/find-duplicate store entry-type entry-hash {:project-id project-id}))
       :skipped-hash
@@ -36,8 +40,8 @@
                                            {:id (:id entry)
                                             :type entry-type
                                             :content (:content entry)
-                                            :tags (if (vector? (:tags entry))
-                                                    (vec (:tags entry))
+                                            :tags (if (sequential? (:tags entry))
+                                                    (vec (provenance/strip-records (:tags entry)))
                                                     (:tags entry))
                                             :content-hash entry-hash
                                             :created (:created entry)

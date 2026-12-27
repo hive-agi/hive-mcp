@@ -54,5 +54,6 @@
    [:spawn-mode {:optional true} [:maybe :keyword]]
    [:process-pid {:optional true} [:maybe :int]]
    [:spawned-by {:optional true} [:maybe :string]]
+   [:kanban-task-id {:optional true} [:maybe :string]]
    [:grant {:optional true} [:maybe :map]]
    [:unrestricted? {:optional true} [:maybe :boolean]]])

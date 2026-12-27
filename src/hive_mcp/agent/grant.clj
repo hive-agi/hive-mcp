@@ -137,7 +137,7 @@
   (ling-depth? (:slave/depth row)))
 
 (defn- coordinator-id? [id]
-  (str/starts-with? (first (str/split (str id) #":" 2)) "coordinator"))
+  (str/starts-with? (first (str/split (str/trim (str id)) #":" 2)) "coordinator"))
 
 (defn- decided?
   "Does the row itself say what its session holds: a grant, or none?"
@@ -327,12 +327,14 @@
             {:grant (->wire (:ok res))}))))))
 
 (defn name-refusal
-  "Why a ling may not be called NAME, or nil. A ling calls as
-   `<name>:<instance>` and `slave-ids` finds its row by what precedes the first
-   colon, never for a coordinator lane; under any other name its row, and the
-   grant on it, would not be found. Blank is no name (one is generated)."
+  "Why a ling may not be called NAME, or nil. The name is trimmed first, so
+   `\" coordinator\"` is the coordinator lane it would become once stored. A
+   ling calls as `<name>:<instance>` and `slave-ids` finds its row by what
+   precedes the first colon, never for a coordinator lane; under any other
+   name its row, and the grant on it, would not be found. Blank is no name
+   (one is generated)."
   [name]
-  (let [n (str name)]
+  (let [n (str/trim (str name))]
     (when (or (str/includes? n ":") (coordinator-id? n))
       (str "SPAWN DENIED: the name " (pr-str n) " cannot be used: a ling's name may not "
            "contain `:` or start with `coordinator`, because its grant is found by its "

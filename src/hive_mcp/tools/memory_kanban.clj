@@ -44,7 +44,10 @@
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.presence.hooks :as presence-hooks]
             [hive-mcp.tools.kanban.phase-agents :as pa]
-            [hive-mcp.tools.kanban.triple-decl :as decl]))
+            [hive-mcp.tools.kanban.triple-decl :as decl]
+            [hive-mcp.tools.memory.card-boundary :as card-boundary]
+            [hive-mcp.tools.kanban.handover :as handover]
+            [hive-mcp.tools.kanban.triple-attest :as attest]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -284,10 +287,15 @@
    doing needs its :requires met, one created into done needs evidence for
    every check it :establishes, exactly as a move there would. nil when
    allowed (always when the guards are off). `ports` defaults to the live
-   reads."
+   reads.
+
+   The guard judges the card under `:card-id` of `cctx`, or \"(new card)\"
+   when none is given: a card that does not exist yet was named by no spawn,
+   so no writer's record can carry its id."
   ([params cctx] (create-triple-refusal params cctx nil))
-  ([{:keys [requires establishes sha]} {:keys [status]} ports]
-   (let [entry {:content (cond-> {:task-type "kanban" :status "todo"}
+  ([{:keys [requires establishes sha]} {:keys [status card-id]} ports]
+   (let [entry {:id     (or card-id "(new card)")
+                :content (cond-> {:task-type "kanban" :status "todo"}
                            (seq requires)    (assoc :requires (vec requires))
                            (seq establishes) (assoc :establishes (vec establishes))
                            sha               (assoc :sha sha))
@@ -298,51 +306,103 @@
          (triple/refusal {:task-id "(new card)" :path :create :new-status status :ctx ctx})))))
 
 (defn- persist-card!
-  "Boundary stage: write the card through the generic memory-add pipeline
-   (embedding + duplicate detection + KG edges stay on `mem-crud/handle-add`;
-   only the IMemoryStore slot changes — :default in legacy mode, :kanban after
-   the cutover flag flips), then record the movement for wrap harvest. The
-   card triple (:requires, :establishes, :sha) is stored only while the
-   card-triple guards are on (`triple/enabled?`); off, a create writes the
-   same content as before the guards existed. `:phase-agents` is card data
-   and is stored whenever it is valid."
+  "Persist a validated card through the memory write pipeline. The internal
+   binding is not a tool argument; only the kanban path may create cards.
+   With the guards on, the card's `:creator` is signed for `:card-id` from the
+   verified caller (`attest/sign-slot`, `attest/writer-record`), when that
+   caller is attributable."
   [{:keys [title] :as params}
-   {:keys [eff-dir eff-agent priority status project-id idem-key]}]
-  (let [triple?     (triple/enabled?)
-        content     (create-card-content
-                     {:title title :status status :priority priority
-                      :context (:context params)
-                      :description (create-description params)
-                      :requires (when triple? (:requires params))
-                      :establishes (when triple? (:establishes params))
-                      :sha (when triple? (:sha params))
-                      :phase-agents (phase-agents-param params)
-                      :now (kt/kanban-timestamp)})
-        tags        (create-card-tags status priority project-id
-                                      (create-extra-tags (:tags params))
-                                      (idempotency-tag idem-key))
-        crud-result (mem-crud/handle-add {:type "note"
-                                          :content (json/write-str content)
-                                          :tags tags :directory eff-dir
-                                          :agent_id eff-agent :duration "permanent"
-                                          :knowledge_gaps []
-                                          ;; a retry of a timed-out create names the id the
-                                          ;; timeout error reserved; see handle-add
-                                          :reserved_id (:reserved_id params)
-                                          :store-key (kanban-facade/active-key)})]
+   {:keys [eff-dir eff-agent priority status project-id idem-key card-id]}]
+  (let [triple? (triple/enabled?)
+        creator (when (and triple? card-id)
+                  (when-let [r (attest/writer-record (attest/verified-agent))]
+                    (attest/sign-slot card-id "creator" r)))
+        content (cond-> (create-card-content
+                         {:title title :status status :priority priority
+                          :context (:context params) :description (create-description params)
+                          :requires (when triple? (:requires params))
+                          :establishes (when triple? (:establishes params))
+                          :sha (when triple? (:sha params))
+                          :phase-agents (phase-agents-param params) :now (kt/kanban-timestamp)})
+                  creator (assoc :creator creator))
+        tags (create-card-tags status priority project-id
+                               (create-extra-tags (:tags params))
+                               (idempotency-tag idem-key))
+        crud-result (binding [card-boundary/*kanban-create?* true]
+                      (mem-crud/handle-add {:type "note"
+                                            :content (json/write-str content)
+                                            :tags tags :directory eff-dir
+                                            :agent_id eff-agent :duration "permanent"
+                                            :knowledge_gaps []
+                                            :reserved_id (:reserved_id params)
+                                            :store-key (kanban-facade/active-key)}))]
     (log/info "kanban-create result:" crud-result)
     (if (:isError crud-result)
       crud-result
       (do (track-movement! {:task-id (or (:text crud-result) "unknown")
-                            :title title :from nil :to status
-                            :project-id project-id})
+                            :title title :from nil :to status :project-id project-id})
           {:type "text" :text (:text crud-result)}))))
+
+(defn- retry-create-hit?
+  "The stored card a `kanban create` carrying `:reserved_id` would duplicate:
+   the id's entry when the store already holds it. nil when no reserved_id is
+   given or nothing is stored under it."
+  [{:keys [reserved_id]}]
+  (when (and (string? reserved_id) (not (str/blank? reserved_id)))
+    (or (swallow/attempt (kanban-facade/get-entry-by-id reserved_id))
+        (swallow/attempt (proto/get-entry (proto/get-store (kanban-facade/active-key)) reserved_id))
+        (swallow/attempt (proto/get-entry (proto/get-store) reserved_id)))))
+
+(defn- card-title
+  "The title a stored entry declares when it IS a kanban card (`:task-type`
+   \"kanban\" in its decoded content, or the `kanban` tag), or nil for an
+   entry that is no card. Tolerates JSON-roundtripped string keys."
+  [entry]
+  (when entry
+    (let [content (kt/entry-content entry)
+          card?   (or (kp/kanban-task-type? content)
+                      (some #{"kanban"} (:tags entry)))]
+      (when card?
+        (some-> (kt/content-val content :title nil) str)))))
+
+(defn- stored-create-answer
+  "The answer of a create retried with its `reserved_id` whose card already
+   landed: the stored card's receipt, as the first create answered it, with
+   nothing written. The stored entry is answered ONLY when it is a kanban card
+   with the same `title`: anything else under that id is another entry, and a
+   retry of a create must not report it as the card it never wrote. nil
+   when there is nothing stored under the id."
+  [entry title]
+  (when entry
+    (when (= (some-> title str) (card-title entry))
+      (core/mcp-json (fmt/entry->receipt entry)))))
+
+(defn- refused-reserved-id
+  "The refusal of a create whose `reserved_id` is already stored as something
+   that is NOT the card this call would write: an entry under that id with
+   another title, or an entry that is no kanban card. It names the id and
+   writes nothing."
+  [params entry]
+  (when entry
+    (when-not (stored-create-answer entry (:title params))
+      (mcp-error (str "kanban create: reserved_id " (:reserved_id params)
+                      " is already taken by an entry that is not this card ("
+                      (if-let [t (card-title entry)]
+                        (str "a kanban card titled " (pr-str t))
+                        "not a kanban card")
+                      "). Nothing was written; pass another reserved_id, or read that entry"
+                      " with `kanban get task_id=" (:reserved_id params) "`.")))))
 
 (defn- create*
   "Create a kanban card: validate -> collect context -> (idempotency hit |
-   card-triple guard | persist). Each stage is a small named fn; this is the
-   pipeline. A card created straight into doing or done passes the same
-   guard as a move there (`create-triple-refusal`)."
+   stored reserved_id | card-triple guard | persist). Each stage is a small
+   named fn; this is the pipeline. A create retried with a `:reserved_id` the
+   store already holds answers the stored card, and writes nothing, ONLY when
+   that entry is a card with the same title; anything else under that id is
+   refused, naming the id. A card created straight into
+   doing or done passes the same guard as a move there
+   (`create-triple-refusal`). With the guards on the card's `:creator` is
+   signed for the id it is written under (reserved before the write)."
   [params]
   (validate-create-params! params)
   (let [{:keys [existing-id idem-key] :as cctx} (resolve-create-context params)]
@@ -351,9 +411,19 @@
         (log/info "kanban-create idempotency hit — returning existing id"
                   {:idempotency-key idem-key :id existing-id})
         {:type "text" :text existing-id})
-      (if-let [refused (create-triple-refusal params cctx)]
-        (mcp-error (:message refused))
-        (persist-card! params cctx)))))
+      (let [stored (retry-create-hit? params)]
+        (if-let [hit (stored-create-answer stored (:title params))]
+          hit
+          (if-let [refusal (refused-reserved-id params stored)]
+            refusal
+            (if-let [refused (create-triple-refusal params cctx)]
+              (mcp-error (:message refused))
+              (let [id (or (when (and (string? (:reserved_id params))
+                                      (not (str/blank? (:reserved_id params))))
+                             (:reserved_id params))
+                           (swallow/attempt (proto/generate-id)))]
+                (persist-card! (cond-> params id (assoc :reserved_id id))
+                               (assoc cctx :card-id id))))))))))
 
 (defn- live-child-deps
   "Production reads for `children/open-children`: the KG edge queries and a
@@ -398,7 +468,10 @@
    `coordinator:<session>`); `steal_claim` true takes a card a live foreign
    owner holds. See hive-mcp.tools.kanban.claim."
   [params]
-  {:owner        (swallow/attempt (ctx/current-session-agent-id params))
+  {:owner        (or (when (triple/enabled?)
+                      (when-let [id (ctx/current-verified-caller-id)]
+                        (or (get-in (ctx/current-identity) [:claims :agent-id]) id)))
+                    (swallow/attempt (ctx/current-session-agent-id params)))
    :steal-claim? (contains? #{true "true"} (:steal_claim params))})
 
 (m/=> claim-params [:=> [:cat [:maybe :map]] [:map [:owner [:maybe :string]] [:steal-claim? :boolean]]])
@@ -899,6 +972,41 @@
    The replaced text joins the history, so a restore can itself be undone."
   [params]
   (safe-call :kanban/restore-failed #(with-store (restore* params))))
+
+(defn- release*
+  [{:keys [task_id id expected_owner]}]
+  (let [task-id (or task_id id)
+        res     (handover/dispatch-release! {:task-id task-id :expected-owner expected_owner})]
+    (if (r/ok? res)
+      (mcp-json {:id task-id :released (not (contains? (:ok res) :kanban/already-free))})
+      (mcp-error (or (:message res) (str "Release failed: " (:error res)))))))
+
+(defn- transfer*
+  [{:keys [task_id id expected_owner new_owner]}]
+  (let [task-id (or task_id id)
+        res     (handover/dispatch-transfer! {:task-id task-id :expected-owner expected_owner
+                                              :new-owner new_owner})]
+    (if (r/ok? res)
+      (mcp-json {:id    task-id
+                 :claim (claim/claim-of (get-in res [:ok :kanban/facade-update :payload :content]))})
+      (mcp-error (or (:message res) (str "Transfer failed: " (:error res)))))))
+
+(defn handle-mem-kanban-release
+  "Clear a task's claim if `expected_owner` holds it; the status stays.
+   Another holder refuses the call and is named. {:released false} says the
+   card had no claim."
+  [params]
+  (safe-call :kanban/release-failed #(with-store (release* params))))
+
+(defn handle-mem-kanban-transfer
+  "Hand a task's claim from `expected_owner` to `new_owner` in one commit;
+   the status stays. Another holder, or none, refuses the call and is named."
+  [params]
+  (safe-call :kanban/transfer-failed #(with-store (transfer* params))))
+
+(m/=> handle-mem-kanban-release [:=> [:cat [:maybe :map]] core/McpResponse])
+
+(m/=> handle-mem-kanban-transfer [:=> [:cat [:maybe :map]] core/McpResponse])
 
 (defn- attach*
   [params]

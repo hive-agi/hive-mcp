@@ -37,6 +37,12 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Added
 
+- `kanban release` (`task_id`, `expected_owner`) clears a card's claim, and
+  `kanban transfer` (plus `new_owner`) hands it over in one commit. Both leave
+  the status alone, read the holder under the per-card lock and refuse, naming
+  the present holder, when it is not the expected one. Releasing a card nobody
+  holds answers `released: false`. The lock is per process.
+  (kanban 20261222205215-401020e5)
 - `memory-search.query-template` in config.edn: the template the query of the
   `memory search` command is shaped with before it is embedded. Absent or
   `:raw` sends the query as given, as before; `:qwen3-retrieval-v1` puts the
@@ -67,6 +73,18 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- Inbox mail stays pending when its block does not fit a tool answer. An
+  oversized message is identified by sequence with instructions to recover
+  it whole using `swarm inbox read inbox=… seq=…`. Send receipts point to
+  `swarm inbox status inbox=… seq=…`, which reports this host's attachment
+  evidence, not whether the client displayed the answer.
+- A project scan (every `workflow catchup` of a stale tree runs one) replaced
+  the cached project tree with the projects below its own root. Until the next
+  scan, every parent project outside that root lost its children: `memory
+  query`, a card's workspace and the hivemind messages of child projects were
+  filtered as if the children did not exist. The cached tree is now built from
+  the whole project index and dropped by every write to it.
+  (kanban 20261225210646-6196fc73)
 - A ling with a limited grant could spawn an unrestricted child by naming
   another agent as `parent`. The child's grant, `max_depth` and `may_spawn`
   now follow the agent that asked for the spawn (`:slave/spawned-by`), at spawn
