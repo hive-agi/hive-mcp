@@ -10,7 +10,8 @@
             [hive-mcp.tools.memory.crud :as crud]
             [hive-mcp.tools.memory.evidence-provenance :as provenance]
             [hive-system.crypto.ed25519-der :as ed]
-            [hive-mcp.tools.kanban.events :as events]))
+            [hive-mcp.tools.kanban.events :as events]
+            [hive-mcp.tools.kanban.evidence-seal :as seal]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -27,8 +28,9 @@
 
 (defn- with-test-signer [f]
   (let [signer (identity/->signer (ed/generate-keypair))]
-    (binding [provenance/*signer* (constantly signer)]
-      (with-redefs [attest/slave-row (fn [id] {:slave/id id})]
+    (binding [seal/*signer* (constantly signer)]
+      (with-redefs [attest/slave-row (fn [id] {:slave/id id :slave/spawned-by "coordinator:c"
+                                               :slave/parent "coordinator:c"})]
         (f)))))
 
 (defn- close-refusal [entry memories & [writer]]
@@ -47,21 +49,25 @@
         refused (close-refusal entry [])]
     (is (= [verdict-tag] (:unverified-writers refused)))
     (is (re-find #"unverified writer.*re-attest" (:message refused)))
-    (with-redefs [attest/slave-row (constantly {:slave/id "reviewer"})]
+    (with-redefs [attest/slave-row (constantly {:slave/id "reviewer"
+                                               :slave/spawned-by "coordinator:c"
+                                               :slave/parent "coordinator:c"})]
       (is (nil? (with-writer "reviewer" #(close-refusal entry [] true)))))))
 
 (deftest coordinator-lane-needs-server-session-role
   (let [c "coordinator:sample"
         entry (assoc-in card [:content :establishes] [{:check "review" :kind :verdict}])]
-    (with-redefs [attest/slave-row (constantly nil)]
-      (req/with-request-context {:identity {:verified? true :caller-id c :claimant :coordinator}}
-        (is (nil? (:coordinator? (attest/writer-record c))))
-        (is (= :establishes-evidence (:rule (close-refusal entry [] true)))))
-      (req/with-request-context {:identity {:verified? false :caller-id c :session-role :coordinator}}
-        (is (nil? (:coordinator? (attest/writer-record c)))))
-      (req/with-request-context {:identity {:verified? true :caller-id c :session-role :coordinator}}
-        (is (true? (:coordinator? (attest/writer-record c))))
-        (is (nil? (close-refusal entry [] true)))))))
+    (with-test-signer
+      (fn []
+        (with-redefs [attest/slave-row (constantly nil)]
+          (req/with-request-context {:identity {:verified? true :caller-id c :claimant :coordinator}}
+            (is (nil? (attest/writer-record c)))
+            (is (= :establishes-evidence (:rule (close-refusal entry [] true)))))
+          (req/with-request-context {:identity {:verified? false :caller-id c :session-role :coordinator}}
+            (is (nil? (attest/writer-record c))))
+          (req/with-request-context {:identity {:verified? true :caller-id c :session-role :coordinator}}
+            (is (= {:writer c} (attest/writer-record c)))
+            (is (nil? (close-refusal entry [] true)))))))))
 
 (deftest signed-memory-binds-writer-and-basis
   (with-test-signer

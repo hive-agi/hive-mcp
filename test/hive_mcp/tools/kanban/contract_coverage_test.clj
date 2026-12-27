@@ -74,8 +74,15 @@
     ;; claim strip-claim, public for it
     ;; 231 = 227 + ATTEST-2 and ATTEST-3: triple-attest caller-of,
     ;; writer-record, live-lineage?, verified-writer?
-    (is (= 231 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 231 (count (:covered report))))))
+    ;; 243 = 231 + CBC-CARD-TRIPLE-ATTEST-4: holders (Holder, coordinator-id?,
+    ;; agent-key, recorded, with-holders), attest-policy (Record, Question,
+    ;; permits?), evidence-seal (card-domain, memory-domain, max-token-length,
+    ;; seal, unseal), triple-attest rewritten (verified-agent, operator?,
+    ;; lineage, holders-of, claimants, sign-slot, creator-of, evidence-writers,
+    ;; attested, record-writer, writer-record, caller-of, slave-row),
+    ;; triple holders-of/requirement-facts (private) and claim holders-of.
+    (is (= 243 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 243 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)
