@@ -81,7 +81,19 @@
             (is (not (:isError resp)) (pr-str resp))
             (is (true? (:released (body resp)))))
           (is (= (:content (card status nil)) ((:content db)))
-              "only the claim is gone: status and text stay"))))))
+              "only the claim is gone: status and text stay; off, no holders list is written")))))
+  (testing "with the guards on the releaser stays on record as a holder"
+    (doseq [status ["todo" "doing" "review"]]
+      (testing status
+        (with-card (card status "ling-a")
+          (fn [db]
+            (binding [triple/*enabled?* true]
+              (let [resp (release! "ling-a")]
+                (is (not (:isError resp)) (pr-str resp))
+                (is (true? (:released (body resp))))))
+            (is (= (assoc (:content (card status nil)) :holders [{:id "ling-a"}])
+                   ((:content db)))
+                "the releaser stays on record as a holder")))))))
 
 (deftest the-holder-transfers-its-card
   (with-card (card "doing" "ling-a")

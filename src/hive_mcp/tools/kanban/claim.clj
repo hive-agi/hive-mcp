@@ -30,7 +30,9 @@
             [hive-dsl.context.identity :as identity]
             [hive-mcp.channel.audience :as audience]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.tools.kanban.holders :as holders]
+            [hive-mcp.tools.kanban.transitions :as kt]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -47,12 +49,13 @@
 (m/=> present [:=> [:cat :any] [:maybe :string]])
 
 (defn owner-key
-  "The identity an owner id is compared by. Coordinator identity is normalized
+  "The identity an owner id is compared by. The id is trimmed first, so
+   \" ling-a \" and \"ling-a\" are one owner. Coordinator identity is normalized
    by `audience/coordinator-session`: a PID or eight-hex session may have a
    project suffix, a UUID matches its eight-hex prefix, and a named
    coordinator keeps its whole name. Every other id is itself."
   [id]
-  (when-let [s (present (some-> id str))]
+  (when-let [s (present (some-> id str str/trim))]
     (if-let [session (audience/coordinator-session s)]
       (str "coordinator:" session)
       s)))
@@ -188,27 +191,59 @@
        " and that owner is still live. Coordinate with it, or pass"
        " steal_claim=true to take the card over."))
 
+(defn- guards-on?
+  "Are the card-triple guards on? Read through the one switch
+   (`hive-mcp.tools.kanban.triple/enabled?`), soft-resolved because that
+   namespace requires this one. Off, no `:holders` list is written: the
+   stored content and tags stay what they were before the guards existed."
+  []
+  (boolean
+   (swallow/attempt
+    (when-let [f (requiring-resolve 'hive-mcp.tools.kanban.triple/enabled?)]
+      (f)))))
+
 (defn strip-claim
-  "Pure: `content` with no claim, under either key spelling."
+  "Pure: `content` with no claim, under either key spelling. With the guards
+   on, whoever held it stays on the card's list of holders
+   (`holders/with-holders`); off, nothing else is written."
   [content]
-  (dissoc content :claim "claim"))
+  (let [owner (:owner (claim-of content))]
+    (-> (cond-> content (and owner (guards-on?)) (holders/with-holders [{:id owner}]))
+        (dissoc :claim "claim"))))
 
 (defn apply-claim
   "Pure: `content` with the claim `verdict` applied for a move to `new-status`
    (nil for a claim with no status move). A move to todo or done clears the
    claim; :take/:steal/:reclaim record {:owner owner :since now}; every other
-   verdict leaves the content as it is."
+   verdict leaves the content as it is. With the guards on, the old and the
+   new owner stay on the card's list of holders (`holders/with-holders`); off,
+   nothing else is written."
   [content new-status verdict owner now]
   (cond
     (#{"todo" "done"} new-status) (strip-claim content)
     (#{:take :steal :reclaim} verdict)
-    (-> (strip-claim content) (assoc :claim {:owner owner :since now}))
+    (-> (strip-claim content)
+        (cond-> (guards-on?) (holders/with-holders [{:id owner}]))
+        (assoc :claim {:owner owner :since now}))
     :else content))
 
 (defn claims-on?
   "True when a move to `new-status` is a claim attempt."
   [new-status]
   (= "doing" new-status))
+
+(defn holders-of
+  "Everyone who has held the card with this `content`: the holders on record
+   (`:holders`, never cleared), the present claim owner while it holds the
+   card, and the legacy `:closed-by-claimant` pin of a card closed before the
+   holders list existed. Each with the ancestors on record."
+  [content]
+  (let [rec  (holders/recorded content)
+        ks   (keep identity [(when-let [o (:owner (claim-of content))] (holders/agent-key o))
+                             (when-let [c (kt/content-val content :closed-by-claimant nil)]
+                               (holders/agent-key c))])
+        have (into #{} (map :id) rec)]
+    (into rec (comp (remove have) (distinct) (map (fn [k] {:id k}))) ks)))
 
 ;; -----------------------------------------------------------------------------
 ;; Boundary reads (the :kanban/claim-ctx coeffect)
@@ -400,6 +435,7 @@
 (m/=> decide [:=> [:cat :map] Verdict])
 (m/=> refused? [:=> [:cat :any] :boolean])
 (m/=> refusal-message [:=> [:cat :any :map] :string])
+(m/=> holders-of [:=> [:cat [:maybe :map]] [:vector holders/Holder]])
 (m/=> strip-claim [:=> [:cat [:maybe :map]] [:maybe :map]])
 (m/=> apply-claim [:=> [:cat [:maybe :map] [:maybe :string] :any [:maybe :string] [:maybe :string]] [:maybe :map]])
 (m/=> claims-on? [:=> [:cat [:maybe :string]] :boolean])
