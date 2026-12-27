@@ -81,8 +81,10 @@
     ;; lineage, holders-of, claimants, sign-slot, creator-of, evidence-writers,
     ;; attested, record-writer, writer-record, caller-of, slave-row),
     ;; triple holders-of/requirement-facts (private) and claim holders-of.
-    (is (= 243 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 243 (count (:covered report))))))
+    ;; 244 = 243 + CBC-CARD-TRIPLE-ATTEST-4 review repairs: attest-policy
+    ;; unreadable-holders (the holders whose lineage cannot be read).
+    (is (= 244 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 244 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

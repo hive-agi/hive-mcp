@@ -120,14 +120,17 @@
   (let [done-dep (card "done" :establishes ["a"] :sha "s9" :tags ["evidence:a@s9"])
         bare-dep (card "done" :establishes ["a"] :sha "s9")
         open-dep (card "doing")]
-    (is (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" done-dep} #{}))))
-    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" bare-dep} #{}))))
+    (is (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" done-dep} #{}) tid)))
+    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" bare-dep} #{}) tid)))
         "a done card without its own evidence does not meet a requirement")
-    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" open-dep} #{})))))
-    (is (not (:requires-met (triple/requires-state {:requires ["missing"]} no-ports))))
-    (is (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "s" :tested]}))))
-    (is (not (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "t" :tested]})))))
-    (is (= {:requires-met true :unmet []} (triple/requires-state {} no-ports)) "no requirement is met")))
+    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" open-dep} #{}) tid))))
+    (is (not (:requires-met (triple/requires-state {:requires ["missing"]} no-ports tid))))
+    (is (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "s" :tested]}) tid)))
+    (is (not (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "t" :tested]}) tid))))
+    (is (not (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]}
+                                                   (ports {} #{["k" "s" :tested]}) nil)))
+        "no card id: the independence judgment cannot be made, so the requirement is not met")
+    (is (= {:requires-met true :unmet []} (triple/requires-state {} no-ports tid)) "no requirement is met")))
 
 (deftest the-switch-is-off-by-default-and-read-from-config
   (let [cfg (fn [v] (fn [svc k & {:keys [default]}]
@@ -297,9 +300,11 @@
                                 :kanban/triple-ctx (triple/ctx-for e ev no-ports)} ev))
           off (events/move-fx {:kanban/entry e :kanban/project-id "hive-mcp" :kanban/claim-ctx {}} ev)
           scrub (fn [fx] (update-in fx [:kanban/facade-update :payload :content]
-                                    dissoc :started :completed :claim))]
+                                    dissoc :started :completed :claim :holders))]
       (is (= (keys off) (keys on)) status)
-      (is (= (scrub off) (scrub on)) status))))
+      (is (= (scrub off) (scrub on)) status)
+      (is (nil? (:holders (get-in off [:kanban/facade-update :payload :content])))
+          "off, no holders list is written"))))
 
 (deftest refusal-reaches-the-boundary-as-an-error
   (let [res (#'events/result-from-fx {:kanban/triple-refused {:refused true :rule :establishes-evidence

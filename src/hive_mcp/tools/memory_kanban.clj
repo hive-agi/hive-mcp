@@ -287,10 +287,15 @@
    doing needs its :requires met, one created into done needs evidence for
    every check it :establishes, exactly as a move there would. nil when
    allowed (always when the guards are off). `ports` defaults to the live
-   reads."
+   reads.
+
+   The guard judges the card under `:card-id` of `cctx`, or \"(new card)\"
+   when none is given: a card that does not exist yet was named by no spawn,
+   so no writer's record can carry its id (review defect F)."
   ([params cctx] (create-triple-refusal params cctx nil))
-  ([{:keys [requires establishes sha]} {:keys [status]} ports]
-   (let [entry {:content (cond-> {:task-type "kanban" :status "todo"}
+  ([{:keys [requires establishes sha]} {:keys [status card-id]} ports]
+   (let [entry {:id     (or card-id "(new card)")
+                :content (cond-> {:task-type "kanban" :status "todo"}
                            (seq requires)    (assoc :requires (vec requires))
                            (seq establishes) (assoc :establishes (vec establishes))
                            sha               (assoc :sha sha))

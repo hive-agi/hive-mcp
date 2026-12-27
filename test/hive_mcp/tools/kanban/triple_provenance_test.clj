@@ -1,6 +1,6 @@
 (ns hive-mcp.tools.kanban.triple-provenance-test
   (:require [clojure.data.json :as json]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [hive-mcp.agent.identity :as identity]
             [hive-mcp.context.request :as req]
             [hive-mcp.protocols.memory :as mem]
@@ -56,7 +56,9 @@
 
 (deftest coordinator-lane-needs-server-session-role
   (let [c "coordinator:sample"
-        entry (assoc-in card [:content :establishes] [{:check "review" :kind :verdict}])]
+        entry (-> card
+                  (assoc-in [:content :establishes] [{:check "review" :kind :verdict}])
+                  (assoc-in [:content :claim] {:owner "coordinator:holder"}))]
     (with-test-signer
       (fn []
         (with-redefs [attest/slave-row (constantly nil)]
@@ -127,12 +129,17 @@
                                         :directory "/tmp" :agent_id "asserted" :tags tags}))
                 lookup #(mem/get-entry store %)]
             (ms/install! store)
-            (is (not (:isError (with-writer "reviewer" #(put "evidence-1" "unique report" check-tags)))))
-            (let [signed (lookup "evidence-1")]
-              (is (= "reviewer" (:writer (provenance/verified-writer signed))))
-              (is (not (:isError (put "evidence-2" "unverified report" (:tags signed)))))
-              (is (nil? (provenance/verified-writer (lookup "evidence-2"))))
-              (is (not (:isError (with-writer "reviewer" #(put "evidence-2" "unverified report" check-tags)))))
-              (is (nil? (provenance/verified-writer (lookup "evidence-2"))))
-              (is (not (:isError (crud/handle-update-tags {:id "evidence-1" :remove_tags ["stamp:proven"]}))))
-              (is (empty? (triple/entry-facts [(lookup "evidence-1")]))))))))))
+            (binding [triple/*enabled?* true]
+              (is (not (:isError (with-writer "reviewer" #(put "evidence-1" "unique report" check-tags)))))
+              (let [signed (lookup "evidence-1")]
+                (is (= "reviewer" (:writer (provenance/verified-writer signed))))
+                (is (not (:isError (put "evidence-2" "unverified report" (:tags signed)))))
+                (is (nil? (provenance/verified-writer (lookup "evidence-2"))))
+                (is (not (:isError (with-writer "reviewer" #(put "evidence-2" "unverified report" check-tags)))))
+                (is (nil? (provenance/verified-writer (lookup "evidence-2"))))
+                (is (not (:isError (crud/handle-update-tags {:id "evidence-1" :remove_tags ["stamp:proven"]}))))
+                (is (empty? (triple/entry-facts [(lookup "evidence-1")])))))
+            (testing "off, a new add mints no writer record (review defect D)"
+              (binding [triple/*enabled?* false]
+                (is (not (:isError (with-writer "reviewer" #(put "evidence-3" "an off report" check-tags)))))
+                (is (nil? (provenance/verified-writer (lookup "evidence-3"))))))))))))
