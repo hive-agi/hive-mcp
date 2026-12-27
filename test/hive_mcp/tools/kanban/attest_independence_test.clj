@@ -10,7 +10,8 @@
             [hive-mcp.tools.agent.spawn :as spawn]
             [hive-mcp.tools.kanban.triple :as triple]
             [hive-mcp.tools.memory-kanban :as mk]
-            [hive-mcp.tools.memory.crud :as crud]))
+            [hive-mcp.tools.memory.crud :as crud]
+            [hive-mcp.tools.kanban.attest-policy :as policy]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -372,3 +373,27 @@
       (w/as "ling-a" #(w/close-with-tag! "card-0040"))
       (is (= "done" (w/status store "card-0040")))
       (is (nil? (:evidence-by (w/content store "card-0040")))))))
+
+(deftest the-three-rulings-live-in-one-policy-function
+  (let [holders [{:id "ling-a" :ancestors [w/coordinator]}
+                 {:id w/coordinator}]]
+    (testing "ruling 2: a required check is attested only by someone that never held the card"
+      (is (true? (policy/permits? {:act :attest-requirement
+                                   :record {:writer "ling-r"}
+                                   :holders holders :card-id "card-0041"})))
+      (is (false? (policy/permits? {:act :attest-requirement
+                                    :record {:writer "ling-a"}
+                                    :holders holders :card-id "card-0041"}))))
+    (testing "ruling 3: a coordinator's reviewer is independent unless spawned for the card"
+      (is (true? (policy/permits? {:act :attest-close
+                                   :record {:writer "ling-r" :ancestors [w/coordinator]}
+                                   :holders holders :card-id "card-0041"})))
+      (is (false? (policy/permits? {:act :attest-close
+                                    :record {:writer "ling-r" :cards ["card-0041"]}
+                                    :holders holders :card-id "card-0041"}))))
+    (testing "ruling 1: only the operator or the creator removes a check"
+      (is (true? (policy/permits? {:act :remove-check :actor "pedro" :creator "ling-a"
+                                   :operator? true})))
+      (is (true? (policy/permits? {:act :remove-check :actor "ling-a" :creator "ling-a"})))
+      (is (false? (policy/permits? {:act :remove-check :actor "ling-b" :creator "ling-a"})))
+      (is (false? (policy/permits? {:act :remove-check :actor "ling-b" :creator nil}))))))
