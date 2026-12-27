@@ -270,7 +270,7 @@
    operator rulings)."
   [entry checks sha {:keys [evidence-entries]}]
   (let [content    (kt/entry-content entry)
-        holders    (holders+actor content)
+        holders    (attest/holders-of content)
         task-id    (some-> (:id entry) str)
         tag-result (attest/attested (tag-facts (:tags entry)) content task-id)
         independent? (fn [{:keys [writer-record]}]

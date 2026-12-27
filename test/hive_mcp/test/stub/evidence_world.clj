@@ -11,7 +11,8 @@
             [hive-mcp.tools.memory-kanban :as mk]
             [hive-mcp.tools.memory.crud :as crud]
             [hive-system.crypto.ed25519-der :as ed]
-            [hive-mcp.tools.kanban.evidence-seal :as seal]))
+            [hive-mcp.tools.kanban.evidence-seal :as seal]
+            [hive-mcp.tools.kanban.claim :as claim]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -35,10 +36,14 @@
       (f))))
 
 (defn with-rows
-  "Run `f` with the swarm registry answering `rows` ({id row} map, or a fn of id)."
+  "Run `f` with the swarm registry answering `rows` ({id row} map, or a fn of
+   id) for both the attestation lineage (`triple-attest/slave-row`) and the
+   claim lineage (`claim`'s registry read)."
   [rows f]
-  (with-redefs [lineage/slave-row (if (map? rows) (fn [id] (get rows id)) rows)]
-    (f)))
+  (let [get-row (if (map? rows) (fn [id] (get rows id)) rows)]
+    (with-redefs-fn {#'lineage/slave-row get-row
+                     #'claim/get-slave get-row}
+      f)))
 
 (defn with-world
   "Run `(f store)` with the guards on (`:on?` false switches them off)."

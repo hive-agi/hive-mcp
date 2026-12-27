@@ -46,7 +46,8 @@
             [hive-mcp.tools.kanban.phase-agents :as pa]
             [hive-mcp.tools.kanban.triple-decl :as decl]
             [hive-mcp.tools.memory.card-boundary :as card-boundary]
-            [hive-mcp.tools.kanban.handover :as handover]))
+            [hive-mcp.tools.kanban.handover :as handover]
+            [hive-mcp.tools.kanban.triple-attest :as attest]))
 
 (declare query-kanban-entries resolve-project-ids-with-descendants effective-dir stats* filter-kanban-by-tags list-slim*)
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -301,17 +302,24 @@
 
 (defn- persist-card!
   "Persist a validated card through the memory write pipeline. The internal
-   binding is not a tool argument; only the kanban path may create cards."
+   binding is not a tool argument; only the kanban path may create cards.
+   With the guards on, the card's `:creator` is signed for `:card-id` from the
+   verified caller (`attest/sign-slot`, `attest/writer-record`), when that
+   caller is attributable."
   [{:keys [title] :as params}
-   {:keys [eff-dir eff-agent priority status project-id idem-key]}]
+   {:keys [eff-dir eff-agent priority status project-id idem-key card-id]}]
   (let [triple? (triple/enabled?)
-        content (create-card-content
-                 {:title title :status status :priority priority
-                  :context (:context params) :description (create-description params)
-                  :requires (when triple? (:requires params))
-                  :establishes (when triple? (:establishes params))
-                  :sha (when triple? (:sha params))
-                  :phase-agents (phase-agents-param params) :now (kt/kanban-timestamp)})
+        creator (when (and triple? card-id)
+                  (when-let [r (attest/writer-record (attest/verified-agent))]
+                    (attest/sign-slot card-id "creator" r)))
+        content (cond-> (create-card-content
+                         {:title title :status status :priority priority
+                          :context (:context params) :description (create-description params)
+                          :requires (when triple? (:requires params))
+                          :establishes (when triple? (:establishes params))
+                          :sha (when triple? (:sha params))
+                          :phase-agents (phase-agents-param params) :now (kt/kanban-timestamp)})
+                  creator (assoc :creator creator))
         tags (create-card-tags status priority project-id
                                (create-extra-tags (:tags params))
                                (idempotency-tag idem-key))
@@ -330,11 +338,32 @@
                             :title title :from nil :to status :project-id project-id})
           {:type "text" :text (:text crud-result)}))))
 
+(defn- retry-create-hit?
+  "The stored card a `kanban create` carrying `:reserved_id` would duplicate:
+   the id's entry when the store already holds it. nil when no reserved_id is
+   given or nothing is stored under it."
+  [{:keys [reserved_id]}]
+  (when (and (string? reserved_id) (not (str/blank? reserved_id)))
+    (or (swallow/attempt (kanban-facade/get-entry-by-id reserved_id))
+        (swallow/attempt (proto/get-entry (proto/get-store (kanban-facade/active-key)) reserved_id))
+        (swallow/attempt (proto/get-entry (proto/get-store) reserved_id)))))
+
+(defn- stored-create-answer
+  "The answer of a create retried with its reserved_id whose card already
+   landed: the stored card's receipt, as the first create answered it, with
+   nothing written."
+  [entry]
+  (when entry
+    (core/mcp-json (fmt/entry->receipt entry))))
+
 (defn- create*
   "Create a kanban card: validate -> collect context -> (idempotency hit |
-   card-triple guard | persist). Each stage is a small named fn; this is the
-   pipeline. A card created straight into doing or done passes the same
-   guard as a move there (`create-triple-refusal`)."
+   stored reserved_id | card-triple guard | persist). Each stage is a small
+   named fn; this is the pipeline. A create retried with a `:reserved_id` the
+   store already holds answers the stored card and writes nothing. A card
+   created straight into doing or done passes the same guard as a move there
+   (`create-triple-refusal`). With the guards on the card's `:creator` is
+   signed for the id it is written under (reserved before the write)."
   [params]
   (validate-create-params! params)
   (let [{:keys [existing-id idem-key] :as cctx} (resolve-create-context params)]
@@ -343,9 +372,15 @@
         (log/info "kanban-create idempotency hit — returning existing id"
                   {:idempotency-key idem-key :id existing-id})
         {:type "text" :text existing-id})
-      (if-let [refused (create-triple-refusal params cctx)]
-        (mcp-error (:message refused))
-        (persist-card! params cctx)))))
+      (if-let [hit (stored-create-answer (retry-create-hit? params))]
+        hit
+        (if-let [refused (create-triple-refusal params cctx)]
+          (mcp-error (:message refused))
+          (let [id (or (when (and (string? (:reserved_id params))
+                                  (not (str/blank? (:reserved_id params))))
+                         (:reserved_id params))
+                       (swallow/attempt (proto/generate-id)))]
+            (persist-card! (cond-> params id (assoc :reserved_id id)) (assoc cctx :card-id id))))))))
 
 (defn- live-child-deps
   "Production reads for `children/open-children`: the KG edge queries and a

@@ -289,6 +289,7 @@
 
 (deftest the-operator-and-the-creator-remove-a-required-check
   (w/with-world (merge (w/ling "ling-c") (w/ling "ling-r"))
+    {:store-opts {:decode-content? true}}
     (fn [store]
       (testing "the operator, by the role the server sets on a verified identity"
         (w/seed-card! store "card-0031")
@@ -298,11 +299,13 @@
         (w/as "pedro" {:session-role :operator} #(w/update! {:task_id "card-0031" :establishes []}))
         (is (empty? (:establishes (w/content store "card-0031")))))
       (testing "the creator on record"
-        (let [id   (:text (w/as "ling-c" #(mk/handle-mem-kanban-create
-                                           {:title "made" :establishes ["unit"] :sha "s1"
-                                            :directory "/tmp"})))
-              read (fn [] (let [c (w/content store id)]
-                            (if (string? c) (json/read-str c :key-fn keyword) c)))]
+        (let [answer (w/as "ling-c" #(mk/handle-mem-kanban-create
+                                      {:title "made" :establishes ["unit"] :sha "s1"
+                                       :directory "/tmp"}))
+              id     (:id (json/read-str (:text answer) :key-fn keyword))
+              read   (fn [] (let [c (w/content store id)]
+                              (if (string? c) (json/read-str c :key-fn keyword) c)))]
+          (is (string? id))
           (is (= ["unit"] (:establishes (read))))
           (w/as "ling-r" #(w/update! {:task_id id :establishes []}))
           (is (= ["unit"] (:establishes (read))) "another agent")

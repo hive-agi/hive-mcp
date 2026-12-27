@@ -904,16 +904,21 @@
                                         (mem-proto/find-duplicate store type content-hash
                                                                   {:project-id project-id}))))]
         (if existing
-          (let [_ (when-let [refusal (card/refusal existing)]
-                    (throw (ex-info refusal {:type :card-write-refused})))
+          (let [stored-retry? (and kanban-create? reserved_id (= (:id existing) reserved_id))
+                _ (when-not stored-retry?
+                    (when-let [refusal (card/refusal existing)]
+                      (throw (ex-info refusal {:type :card-write-refused}))))
                 merged-tags (dedup-merged-tags (:tags existing) tags-with-scope)
-                updated (run-stage! progress :dedup-update
-                                    #(with-stage-resilience
-                                       (mem-proto/update-entry! store (:id existing) {:tags merged-tags})))]
-            (log/info "Duplicate found, merged tags:" (:id existing))
-            (write-events/notify! :updated {:id (:id existing) :memory-type type
-                                            :tags merged-tags :project-id project-id
-                                            :fields [:tags]})
+                updated (if stored-retry?
+                          existing
+                          (run-stage! progress :dedup-update
+                                      #(with-stage-resilience
+                                         (mem-proto/update-entry! store (:id existing) {:tags merged-tags}))))]
+            (when-not stored-retry?
+              (log/info "Duplicate found, merged tags:" (:id existing))
+              (write-events/notify! :updated {:id (:id existing) :memory-type type
+                                              :tags merged-tags :project-id project-id
+                                              :fields [:tags]}))
             (mcp-json (fmt/entry->receipt updated)))
           (let [_ (when (= type "plan") (validate-plan-gate! content))
                 _ (when (= type "role") (validate-role-gate! content))
