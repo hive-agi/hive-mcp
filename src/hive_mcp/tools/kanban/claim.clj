@@ -31,7 +31,8 @@
             [hive-mcp.channel.audience :as audience]
             [malli.core :as m]
             [hive-mcp.resilience.swallow :as swallow]
-            [hive-mcp.tools.kanban.holders :as holders]))
+            [hive-mcp.tools.kanban.holders :as holders]
+            [hive-mcp.tools.kanban.transitions :as kt]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -219,14 +220,16 @@
 
 (defn holders-of
   "Everyone who has held the card with this `content`: the holders on record
-   (`:holders`, never cleared) plus the present claim owner while it holds
-   the card. Each with the ancestors on record."
+   (`:holders`, never cleared), the present claim owner while it holds the
+   card, and the legacy `:closed-by-claimant` pin of a card closed before the
+   holders list existed. Each with the ancestors on record."
   [content]
-  (let [rec (holders/recorded content)
-        k   (when-let [o (:owner (claim-of content))] (holders/agent-key o))]
-    (if (and k (not-any? #(= k (:id %)) rec))
-      (conj rec {:id k})
-      rec)))
+  (let [rec  (holders/recorded content)
+        ks   (keep identity [(when-let [o (:owner (claim-of content))] (holders/agent-key o))
+                             (when-let [c (kt/content-val content :closed-by-claimant nil)]
+                               (holders/agent-key c))])
+        have (into #{} (map :id) rec)]
+    (into rec (comp (remove have) (distinct) (map (fn [k] {:id k}))) ks)))
 
 ;; -----------------------------------------------------------------------------
 ;; Boundary reads (the :kanban/claim-ctx coeffect)

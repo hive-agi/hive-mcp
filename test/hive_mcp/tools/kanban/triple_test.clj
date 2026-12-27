@@ -14,7 +14,11 @@
             [hive-mcp.tools.memory-kanban :as mk]
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
             [hive-mcp.context.request :as req]
-            [hive-mcp.tools.memory.evidence-provenance :as provenance]))
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]
+            [hive-mcp.agent.identity :as identity]
+            [hive-system.crypto.ed25519-der :as ed]
+            [hive-mcp.tools.kanban.evidence-seal :as seal]
+            [hive-mcp.tools.kanban.triple-attest :as attest]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -22,7 +26,8 @@
 
 (defn- card
   "A card fixture. Its `tags` are on record as written by a reviewer, not
-   the claimant (N2: an unattributed evidence tag is no evidence)."
+   the claimant (N2: an unattributed evidence tag is no evidence), signed by
+   the server for this card and tag."
   [status & {:keys [requires establishes sha closed-sha claim tags]}]
   {:id      tid
    :tags    (into ["kanban" status "priority-medium" "scope:project:hive-mcp"] tags)
@@ -32,7 +37,10 @@
               sha         (assoc :sha sha)
               closed-sha  (assoc :closed-sha closed-sha)
               claim       (assoc :claim claim)
-              (seq tags)  (assoc :evidence-by (zipmap tags (repeat {:writer "reviewer:9" :verified? true}))))})
+              (seq tags)  (assoc :evidence-by
+                                 (into {} (map (fn [t]
+                                                 [t (attest/sign-slot tid t {:writer "reviewer:9"})]))
+                                       tags)))})
 
 (defn- ports
   "Fake reads: `cards` by id, `evidence` a set of [check sha stamp]."
@@ -44,12 +52,16 @@
 
 (def ^:private no-ports (ports {} #{}))
 
+(def ^:private signer (delay (identity/->signer (ed/generate-keypair))))
+
 (clojure.test/use-fixtures :each
   (fn [f]
-    ;; This suite models already-verified memory facts; cryptographic and
-    ;; storage round trips are exercised in triple-provenance-test.
-    (with-redefs [provenance/verified-writer (constantly {:writer "reviewer:9" :verified? true})]
-      (f))))
+    ;; This suite models already-verified memory facts and server-signed
+    ;; card records; the real signature path is exercised in
+    ;; triple-provenance-test and attest-independence-test.
+    (binding [seal/*signer* (constantly @signer)]
+      (with-redefs [provenance/verified-writer (constantly {:writer "reviewer:9" :verified? true})]
+        (f)))))
 
 (deftest declarations-normalize
   (let [c {:requires ["c1" {:card "c2"} {:check "k" :sha "s"} {"check" "j" "sha" "t" "level" "proven"}]
@@ -219,8 +231,11 @@
           (is (nil? (:kanban/triple-refused fx)))
           (is (= "done" (get-in fx [:kanban/facade-update :payload :content :status])))
           (is (= "s1" (get-in fx [:kanban/facade-update :payload :content :closed-sha])))
-          (is (= {"verdict:pass@s1" {:writer "coordinator:9" :verified? true :coordinator? true}}
-                 (get-in fx [:kanban/facade-update :payload :content :evidence-by])))
+          (is (= {"verdict:pass@s1" {:writer "coordinator:9"}}
+                 (attest/evidence-writers (get-in fx [:kanban/facade-update :payload :content])
+                                          tid)))
+          (is (string? (get-in fx [:kanban/facade-update :payload :content :evidence-by "verdict:pass@s1"]))
+              "the card record is a signed token, not a plain map")
           (is (some #{"verdict:pass@s1"} (get-in fx [:kanban/facade-update :payload :tags])))))
       (testing "a verdict for another sha, or a bare verdict, is still refused"
         (is (= :establishes-evidence (refused (run (ev ["verdict:pass@s2"] [])))))
