@@ -13,7 +13,7 @@
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; Both resolved per CALL, never captured at load: a load-time capture is nil
 ;; offline and NPEs, and goes stale when the swarm addon reloads. Offline each

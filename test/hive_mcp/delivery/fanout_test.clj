@@ -5,7 +5,7 @@
             [hive-mcp.protocols.delivery-channel :as dc]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; -----------------------------------------------------------------------------
 ;; Test channels — minimal IDeliveryChannel impls with controllable behaviour

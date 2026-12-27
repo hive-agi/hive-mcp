@@ -30,8 +30,8 @@
 
    A tag is evidence only when a writer other than the card's claimant is on
    record for it under content `:evidence-by`; the writers of an update are
-   recorded in the same commit. Memory entries (the run spine) are evidence
-   whoever wrote them.
+   recorded in the same commit. Run-spine memory only counts with a valid
+   server-issued writer record, independently of caller-supplied agent tags.
 
    The three questions of card 20261203195011-1fa40d89 are ruled (decision
    20261219140226-1a2c6438 item 7), each in one named fn: `claim-gated?`,
@@ -43,9 +43,12 @@
             [hive-mcp.tools.kanban.predicates :as pred]
             [hive-mcp.tools.kanban.transitions :as kt]
             [malli.core :as m]
-            [hive-mcp.tools.kanban.triple-attest :as attest]))
+            [hive-mcp.tools.kanban.triple-attest :as attest]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]
+            [hive-mcp.tools.kanban.claim :as claim]
+            [hive-mcp.tools.kanban.attest-policy :as policy]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; -----------------------------------------------------------------------------
 ;; Switch
@@ -172,32 +175,30 @@
 (defn evidence-tag? [t] (boolean (seq (tag-facts [t]))))
 
 (defn writer-of
-  "Who writes a kanban event's tags: the transport-stamped caller
-   (`:_caller_id`, else the request context's caller), resolved through the
-   SAME identity the claim holder is written with (`session-agent-id`, then
-   `claim/owner-key`). Never a caller-supplied `agent_id`. nil when no caller
-   is known, so an unattributable write records no writer."
+  "Who writes a kanban event's tags: `attest/caller-of` of the payload, the
+   SAME identity the claim holder is written with. Never a caller-supplied
+   `agent_id`. nil when no caller is known, so an unattributable write records
+   no writer."
   [payload]
-  (let [present (fn [s] (when-not (str/blank? (str s)) (str s)))
-        cur     (requiring-resolve 'hive-mcp.context.request/current-caller-id)
-        ses     (requiring-resolve 'hive-mcp.context.request/session-agent-id)
-        keyf    (requiring-resolve 'hive-mcp.tools.kanban.claim/owner-key)
-        caller  (or (present (:_caller_id payload)) (present (cur)))]
-    (when caller
-      (present (keyf (ses nil caller))))))
+  (attest/caller-of payload))
 
 (defn entry-facts
-  "Evidence facts from memory entries tagged `check:C` `sha:S` and optional
-   `stamp:L`."
+  "Facts from signed memory entries tagged `check:C`, `sha:S` and optional
+   `stamp:L`. Duplicate values for a field are ambiguous and fail closed."
   [entries]
   (into []
-        (keep (fn [e]
-                (let [tags (filter string? (:tags e))
-                      pick (fn [p] (some #(when (str/starts-with? % p) (subs % (count p))) tags))
-                      c    (pick "check:")
-                      s    (pick "sha:")]
-                  (when (and c s)
-                    {:check c :sha s :stamp (or (kw (pick "stamp:")) :tested) :source :memory}))))
+        (keep (fn [entry]
+                (let [tags (filter string? (:tags entry))
+                      pick (fn [p] (let [vs (distinct (keep #(when (str/starts-with? % p)
+                                                               (subs % (count p))) tags))]
+                                     (when (next vs) (throw (ex-info "Ambiguous evidence tag" {})))
+                                     (first vs)))]
+                  (when-let [writer (provenance/verified-writer entry)]
+                    (swallow/attempt-ex
+                     (let [c (pick "check:") s (pick "sha:") stamp (pick "stamp:")]
+                       (when (and (not (str/blank? c)) (not (str/blank? s)))
+                         {:check c :sha s :stamp (if (nil? stamp) :tested (or (kw stamp) :unproven))
+                          :source :memory :writer-record writer})))))))
         entries))
 
 (defn- reaches? [stamp level]
@@ -243,62 +244,110 @@
    :evidence-entries (fn [check sha]
                        (or (swallow/attempt
                             ((requiring-resolve 'hive-mcp.vectordb.facade/query-entries)
-                             :tags [(str "check:" check) (str "sha:" sha)] :limit 20))
+                             :tags [(str "check:" check) (str "sha:" sha)] :limit 500))
                            []))})
 
+(defn- acting-holder
+  "The agent the request in flight speaks as, as a holder entry, so evidence
+   it wrote never counts for a card it is about to hold."
+  []
+  (when-let [a (attest/verified-agent)]
+    (let [up (:ancestors (attest/lineage a))]
+      (cond-> {:id a} (seq up) (assoc :ancestors up)))))
+
+(defn- holders+actor
+  "Everyone who has held the card in `content`, plus the agent acting now."
+  [content]
+  (let [hs (attest/holders-of content)
+        a  (acting-holder)]
+    (if (and a (not-any? #(= (:id a) (:id %)) hs))
+      (conj hs a)
+      hs)))
+
 (defn- facts-for
-  "Facts about `checks` on `sha`: the card's attested tag facts (a writer
-   other than the claimant or its lineage is on record, `attest/attested`)
-   plus the memory entries the port answers. Answers {:facts :self-attested}."
+  "Only attested card tags and signed memory facts independent of everyone who
+   has held the card. `policy/permits?` judges both (the one place of the
+   operator rulings)."
   [entry checks sha {:keys [evidence-entries]}]
-  (let [{:keys [facts self-attested]} (attest/attested (tag-facts (:tags entry))
-                                                       (kt/entry-content entry)
-                                                       (:id entry))]
-    {:facts         (into facts (when sha (mapcat #(entry-facts (evidence-entries % sha)) (distinct checks))))
-     :self-attested self-attested}))
+  (let [content    (kt/entry-content entry)
+        holders    (attest/holders-of content)
+        task-id    (some-> (:id entry) str)
+        tag-result (attest/attested (tag-facts (:tags entry)) content task-id)
+        independent? (fn [{:keys [writer-record]}]
+                       (policy/permits? {:act :attest-close :record writer-record
+                                         :holders holders :card-id task-id}))]
+    (update tag-result :facts into
+            (when sha
+              (filter independent?
+                      (mapcat #(entry-facts (evidence-entries % sha))
+                              (distinct checks)))))))
 
 (defn card-evidence
   "{:evidence :missing :basis :self-attested} of a card `entry` on the sha
-   `move-sha` (nil: the card's own basis, `evidence-basis`)."
+   `move-sha` (nil: the card's own basis, `evidence-basis`). A holder whose
+   lineage cannot be read is reported under :unreadable-holders: no evidence
+   counts then."
   [entry move-sha ports]
   (let [content (kt/entry-content entry)
         est     (establishes-of content)
         basis   (evidence-basis content move-sha)
-        {:keys [facts self-attested]} (if (seq est) (facts-for entry (map :check est) basis ports) {:facts []})]
+        {:keys [facts self-attested unverified-writers unreadable-holders]}
+        (if (seq est) (facts-for entry (map :check est) basis ports) {:facts []})]
     (cond-> (assoc (evidence-state est basis facts) :basis basis)
-      (seq self-attested) (assoc :self-attested self-attested))))
+      (seq self-attested) (assoc :self-attested self-attested)
+      (seq unverified-writers) (assoc :unverified-writers unverified-writers)
+      (seq unreadable-holders) (assoc :unreadable-holders unreadable-holders))))
+
+(defn- requirement-facts
+  "Memory facts of a `{:check :sha}` requirement that count: those whose
+   writer never held the card (ruling 2; `policy/permits?`)."
+  [content card-id facts]
+  (let [holders (holders+actor content)]
+    (filterv (fn [{:keys [writer-record]}]
+               (policy/permits? {:act :attest-requirement :record writer-record
+                                 :holders holders :card-id (some-> card-id str)}))
+             facts)))
 
 (defn- unmet-reason
-  "nil when requirement `ref` is met, else why not: :missing (no such card),
-   :open (not done), :no-evidence (done without all its evidence), :no-sha
-   (a check named with no sha), :not-established."
-  [{:keys [card check sha level]} {:keys [get-entry evidence-entries] :as ports}]
+  "nil when requirement `ref` of card `card-id` (content `content`) is met,
+   else why not: :missing (no such card), :open (not done), :no-evidence (done
+   without all its evidence), :no-sha (a check named with no sha),
+   :not-established."
+  [{:keys [card check sha level]} {:keys [get-entry evidence-entries] :as ports} content card-id]
   (if card
     (let [dep (get-entry card)]
       (cond (nil? dep) :missing
             (not (pred/done? (kt/content-val (kt/entry-content dep) :status "todo"))) :open
             (not= :all (:evidence (card-evidence dep nil ports))) :no-evidence))
     (cond (nil? sha) :no-sha
-          (not (established? {:check check :level level} sha (entry-facts (evidence-entries check sha))))
+          (not (established? {:check check :level level} sha
+                             (requirement-facts content card-id
+                                                (entry-facts (evidence-entries check sha)))))
           :not-established)))
 
 (defn requires-state
   "{:requires-met bool :unmet [ref+:reason ...]} of a card's requirements.
-   No requirement is met."
-  [content ports]
-  (let [unmet (vec (keep #(when-let [why (unmet-reason % ports)] (assoc % :reason why))
-                         (requires-of content)))]
-    {:requires-met (empty? unmet) :unmet unmet}))
+   No requirement is met. `card-id` names the card a `{:check :sha}`
+   requirement's independence judgment is made against (ruling 2): without
+   it that judgment cannot be made, and such a requirement is not met
+   without a card id."
+  ([content ports] (requires-state content ports nil))
+  ([content ports card-id]
+   (let [unmet (vec (keep #(when-let [why (unmet-reason % ports content card-id)]
+                             (assoc % :reason why))
+                          (requires-of content)))]
+     {:requires-met (empty? unmet) :unmet unmet})))
 
 (defn read-ctx
   "The derived context the guard reads for `entry` and a write naming
    `move-sha`: {:enabled? true :requires-met :unmet :evidence :missing :basis}.
    A card that declares nothing costs no read."
   [entry move-sha ports]
-  (let [content (kt/entry-content entry)]
+  (let [content (kt/entry-content entry)
+        card-id (:id entry)]
     (merge {:enabled? true}
            (if (seq (requires-of content))
-             (requires-state content ports)
+             (requires-state content ports card-id)
              {:requires-met true :unmet []})
            (if (seq (establishes-of content))
              (card-evidence entry move-sha ports)
@@ -337,20 +386,29 @@
 (defn refusal
   "THE guard. Nil when the write may go ahead, else
    {:refused true :rule :requires-met|:establishes-evidence :task-id :path
-    :unmet [..] :missing [..] :basis sha :self-attested [..] :message}.
+    :unmet [..] :missing [..] :basis sha :self-attested [..]
+    :unreadable-holders [{:holder :reason} ..] :message}.
    The message names each unmet requirement's reason and the edit path
-   (`kanban update requires=[..]`). Off (`ctx` not :enabled?) it answers nil."
+   (`kanban update requires=[..]`), and each holder whose lineage cannot be
+   read with the reason. Off (`ctx` not :enabled?) it answers nil."
   [{:keys [task-id path new-status verdict ctx]}]
   (when (:enabled? ctx)
     (let [rules (required-rules path new-status verdict)
           base  {:refused true :task-id task-id :path path}
-          why   (fn [{:keys [card check reason]}] (str (or card check) " " (reason-text reason (name (or reason :unmet)))))]
+          why   (fn [{:keys [card check reason]}] (str (or card check) " " (reason-text reason (name (or reason :unmet)))))
+          blind (policy/unreadable-holders (:holders ctx))
+          blind-text (when (seq blind)
+                       (str "; a holder's lineage cannot be read, so no evidence counts: "
+                            (str/join "; " (map (fn [{:keys [holder reason]}]
+                                                  (str holder " — " reason))
+                                                blind))))]
       (cond
         (and (rules :requires-met) (not (:requires-met ctx)))
-        (assoc base :rule :requires-met :unmet (:unmet ctx)
-               :message (str "Card " task-id " cannot be taken into doing or claimed: requires not met: "
-                             (str/join "; " (map why (:unmet ctx)))
-                             ". Close them, or edit the card's requirements (kanban update requires=[...])."))
+        (cond-> (assoc base :rule :requires-met :unmet (:unmet ctx)
+                       :message (str "Card " task-id " cannot be taken into doing or claimed: requires not met: "
+                                     (str/join "; " (map why (:unmet ctx)))
+                                     ". Close them, or edit the card's requirements (kanban update requires=[...])."))
+          (seq blind) (assoc :unreadable-holders blind))
 
         (and (rules :establishes-evidence) (not= :all (:evidence ctx)))
         (cond-> (assoc base :rule :establishes-evidence :missing (:missing ctx) :basis (:basis ctx)
@@ -359,18 +417,31 @@
                                        (str " on sha " (:basis ctx))
                                        " (no sha: pass sha= or set the card :sha)")
                                      " for " (pr-str (:missing ctx))
+                                     blind-text
+                                     (when (seq (:unreadable-holders ctx))
+                                       (str "; a holder's lineage cannot be read, so no evidence counts: "
+                                            (str/join "; " (map (fn [{:keys [holder reason]}]
+                                                                  (str holder " — " reason))
+                                                                (:unreadable-holders ctx)))))
                                      (when (seq (:self-attested ctx))
                                        (str "; " (pr-str (:self-attested ctx))
                                             " were written by the card's claimant or by no recorded writer,"
-                                            " and a claimant cannot attest its own work"))))
-          (seq (:self-attested ctx)) (assoc :self-attested (:self-attested ctx)))))))
+                                            " and a claimant cannot attest its own work"))
+                                     (when (seq (:unverified-writers ctx))
+                                       (str "; unverified writer on " (pr-str (:unverified-writers ctx))
+                                            " (including legacy records); re-attest through a verified kanban update"))))
+          (seq (:self-attested ctx)) (assoc :self-attested (:self-attested ctx))
+          (seq (:unverified-writers ctx)) (assoc :unverified-writers (:unverified-writers ctx))
+          (seq (:unreadable-holders ctx)) (assoc :unreadable-holders (:unreadable-holders ctx)))))))
 
 (defn close-content
-  "Content of a card written into done under the guards: the basis sha is
-   pinned as :closed-sha (Q3). Unchanged when off or with no basis."
+  "Pin the basis and the claimant used for an independently attested close,
+   so subsequent prerequisite reads do not lose the comparison when the
+   active claim is cleared."
   [content ctx]
   (if (and (:enabled? ctx) (:basis ctx))
-    (assoc content :closed-sha (:basis ctx))
+    (cond-> (assoc content :closed-sha (:basis ctx))
+      (:closing-claimant ctx) (assoc :closed-by-claimant (:closing-claimant ctx)))
     content))
 
 ;; -----------------------------------------------------------------------------
@@ -381,16 +452,16 @@
   "Does event `[id payload]` write status doing, done or a holder, or ask
    for a requires re-check (`:kanban/requires-check`)?"
   [[id {:keys [new-status]}]]
-  (boolean (or (#{:kanban/claim :kanban/requires-check} id)
+  (boolean (or (#{:kanban/claim :kanban/transfer :kanban/requires-check} id)
                (contains? #{"doing" "done"} (pred/normalize-status new-status)))))
 
 (defn- as-written
   "`entry` as `event` leaves its tags and triple: a `:kanban/update` carrying
    ±tags is judged on the tags it writes, evidence tags it adds are on record
-   as written by its writer (`attest/record-writer`), and a triple edit it
-   carries (`decl/apply-triple-edit`) is applied, so a status move combined
-   with a triple edit is judged on the card as that write leaves it. Any other
-   event: `entry` unchanged."
+   as written by its writer (`attest/record-writer`), signed for the card, and
+   a triple edit it carries (`decl/apply-triple-edit`) is applied, so a status
+   move combined with a triple edit is judged on the card as that write leaves
+   it. Any other event: `entry` unchanged."
   [entry [id payload]]
   (if (= :kanban/update id)
     (let [decl (requiring-resolve 'hive-mcp.tools.kanban.triple-decl/apply-triple-edit)
@@ -398,8 +469,12 @@
       (cond-> entry
         (kt/tag-deltas? payload)
         (-> (assoc :tags (kt/apply-tag-deltas (:tags entry) (select-keys payload [:add-tags :remove-tags])))
-            (update :content #(attest/record-writer (kt/entry-content {:content %}) (:add-tags payload)
-                                                    (:remove-tags payload) (writer-of payload) evidence-tag?)))
+            (update :content #(attest/record-writer
+                               (kt/entry-content {:content %})
+                               (:id entry)
+                               {:added (:add-tags payload) :removed (:remove-tags payload)
+                                :writer (writer-of payload)}
+                               evidence-tag?)))
         edit
         (update :content #(decl (kt/entry-content {:content %}) edit))))
     entry))
@@ -408,12 +483,20 @@
   "The guard context of `entry` for `event`: `off-ctx` when the guards are
    off or the event writes neither doing, done nor a holder. An update that
    also edits tags is judged on the tags as the update writes them. The
-   2-arity builds the live ports only when it reads."
+   2-arity builds the live ports only when it reads. The context carries the
+   card's holders as read now (`:holders`), so a refusal can name a holder
+   whose lineage cannot be read."
   ([entry event]
    (if (and entry (enabled?) (relevant? event)) (ctx-for entry event (default-ports)) off-ctx))
   ([entry event ports]
    (if (and entry (enabled?) (relevant? event))
-     (read-ctx (as-written entry event) (:sha (second event)) ports)
+     (let [written (as-written entry event)
+           content (kt/entry-content written)
+           ctx     (read-ctx written (:sha (second event)) ports)]
+       (assoc ctx :closing-claimant
+              (or (:owner (claim/claim-of (kt/entry-content entry)))
+                  (kt/content-val (kt/entry-content entry) :closed-by-claimant nil))
+              :holders (attest/holders-of content)))
      off-ctx)))
 
 (defn- triple-ctx-cofx [coeffects]
@@ -445,7 +528,7 @@
                       [:map [:evidence [:enum :none :partial :all]] [:missing [:vector :string]]]])
 (m/=> default-ports [:=> [:cat] Ports])
 (m/=> card-evidence [:=> [:cat :map :any Ports] :map])
-(m/=> requires-state [:=> [:cat [:maybe :map] Ports] [:map [:requires-met :boolean] [:unmet [:vector :map]]]])
+(m/=> requires-state [:=> [:cat [:maybe :map] Ports [:maybe :string]] [:map [:requires-met :boolean] [:unmet [:vector :map]]]])
 (m/=> read-ctx [:=> [:cat :map :any Ports] :map])
 (m/=> holder-verdict? [:=> [:cat :any] :boolean])
 (m/=> required-rules [:=> [:cat Path :any :any] [:set [:enum :requires-met :establishes-evidence]]])

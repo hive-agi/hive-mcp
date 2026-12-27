@@ -13,7 +13,7 @@
    clean REPL reset via (integrant.repl/halt) without System/exit."
   ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
   ;;
-  ;; SPDX-License-Identifier: AGPL-3.0-or-later
+  ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
   (:require [integrant.core :as ig]
             [clojure.core.async :as async]
             [malli.core :as m]

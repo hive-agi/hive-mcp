@@ -25,7 +25,7 @@
             [hive-mcp.tools.memory-kanban.query :as mkq]
             [hive-spi.memory.stub :as stub]))
 
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private pid "rs2-k1-test")
 

@@ -5,7 +5,7 @@
 [![Clojars Project](https://img.shields.io/clojars/v/io.github.hive-agi/hive-mcp.svg)](https://clojars.org/io.github.hive-agi/hive-mcp)
 [![cljdoc](https://cljdoc.org/badge/io.github.hive-agi/hive-mcp)](https://cljdoc.org/d/io.github.hive-agi/hive-mcp/CURRENT)
 [![CI](https://github.com/hive-agi/hive-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/hive-agi/hive-mcp/actions/workflows/ci.yml)
-[![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.txt)
+[![License: MIT + No Capture License 1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 <!-- /hive-badges -->
 
@@ -60,6 +60,64 @@ Both are plain requests to the model, not slash commands — it reaches for the 
 
 ---
 
+## How hive-mcp Compares
+
+hive-mcp does not replace Claude Code, Codex CLI or any other harness. You keep the one
+you type into, and hive runs beside it as an MCP server. This table shows what each tool
+brings by itself, so you can see what hive adds and what it leaves to your harness.
+
+| | hive-mcp (free stack) | Claude Code | Codex CLI | OpenCode | Goose | Hermes Agent |
+|---|---|---|---|---|---|---|
+| **What it is** | Addon host, used from your harness | Coding harness | Coding harness | Coding harness | General agent | General agent |
+| **Own chat interface** | No | Yes | Yes | Yes | Yes | Yes |
+| **Licence** | [MITNC 1.1](LICENSE), source-available; most addons MIT | Proprietary | Apache-2.0 | MIT | Apache-2.0 | MIT |
+| **Models** | Those of the harnesses it starts † | Claude | OpenAI, custom providers | Many providers | Many providers | Many providers |
+| **Memory across sessions** | Typed entries in a database, scoped by project | [Notes in files][cc-memory], per repository | [Generated files][cx-memory], off by default | Instruction files you write | [Files by category and tag][goose-memory] | [Two size-limited files][hm-memory], text search over past sessions |
+| **Search memory by meaning** | Yes, with a local embedding model | - | - | - | - | With an external provider |
+| **Memory that expires** | Yes, set per entry | - | - | - | - | - |
+| **Knowledge graph** | Yes, links memories and tasks | - | - | - | - | With an external provider |
+| **Shared task board** | Yes, per project, kept across sessions | [Task list of an agent team][cc-teams], experimental | - | - | [Todo list][goose-todo] of a session | [Yes][hm-kanban], shared by all agents |
+| **Subagents** | Yes | Yes | [Yes][cx-subagents] | [Yes][oc-agents] | [Yes][goose-subagents] | [Yes][hm-delegation] |
+| **Agents of different vendors together** | Claude Code and OpenCode, more with † | - | - | Yes, a model per agent | Yes, external subagents | Yes, a provider for subagents |
+| **File claims between agents** | Yes, a task waits while another agent holds its files | -, the docs advise [separate files][cc-teams] | - | - | - | - |
+| **OS sandbox for commands** | No † | [Yes][cc-sandbox], off by default | [Yes][cx-sandbox], on by default | - | - | [Container backends][hm-security], optional |
+| **Approval rules** | Left to your harness † | Yes | Yes | [Yes][oc-permissions] | [Yes][goose-permissions] | [Yes][hm-security] |
+| **Agent Skills** | Yes | Yes | Yes | Yes | Yes | Yes |
+| **To run it** | Java, Babashka and Docker, next to a harness | One install | One install | One install | One install | One install |
+
+A dash means that we found no such built-in feature in the tool's documentation.
+† A paid addon from the [hive store](https://store.hive-mcp.com) adds this or extends it:
+agents on more model vendors, a sandbox for their commands, or guard rules.
+
+**When hive is worth it:** several agents or several harnesses share one project, and
+decisions, conventions and tasks must outlive a session. **When it is not:** you run one
+session at a time and notes in files are enough. Then the memory of your harness is the
+lighter choice. hive also costs context: in [our own test](https://hive-mcp.com) of
+2026-09-14, the same four turns took 125k input tokens with the hive server attached and
+57k without it.
+
+Checked on 2026-12-27 against the public documentation linked in the table. These tools
+change quickly. If a cell is wrong or out of date, please open an issue or a pull request.
+
+[cc-memory]: https://code.claude.com/docs/en/memory
+[cc-teams]: https://code.claude.com/docs/en/agent-teams
+[cc-sandbox]: https://code.claude.com/docs/en/sandboxing
+[cx-memory]: https://learn.chatgpt.com/docs/customization/memories
+[cx-subagents]: https://learn.chatgpt.com/docs/agent-configuration/subagents
+[cx-sandbox]: https://learn.chatgpt.com/docs/sandboxing
+[oc-agents]: https://opencode.ai/docs/agents/
+[oc-permissions]: https://opencode.ai/docs/permissions/
+[goose-memory]: https://goose-docs.ai/docs/mcp/memory-mcp/
+[goose-todo]: https://goose-docs.ai/docs/mcp/todo-mcp/
+[goose-subagents]: https://goose-docs.ai/docs/guides/context-engineering/subagents/
+[goose-permissions]: https://goose-docs.ai/docs/guides/managing-tools/goose-permissions/
+[hm-memory]: https://hermes-agent.nousresearch.com/docs/user-guide/features/memory
+[hm-kanban]: https://hermes-agent.nousresearch.com/docs/user-guide/features/kanban
+[hm-delegation]: https://hermes-agent.nousresearch.com/docs/user-guide/features/delegation
+[hm-security]: https://hermes-agent.nousresearch.com/docs/user-guide/security
+
+---
+
 ## Quick Start
 
 ### 1. Install
@@ -99,9 +157,9 @@ check when a step fails), start Claude Code and say what you want:
 
 > help me set up the hive-mcp harness locally, I have a key
 
-> help me set up a FOSS build of the hive-mcp harness
+> help me set up a free build of the hive-mcp harness
 
-**Option B: Batteries included, fully FOSS, by hand**
+**Option B: Batteries included, the free stack, by hand**
 
 Clone both repositories. `bin/hive-mcp-foss` starts the open-source services (Chroma
 for memory, the clojure-lsp sidecar), waits until each is actually reachable, merges
@@ -142,7 +200,7 @@ For a client without variable expansion, write the expanded anchor path
 (`/home/<you>/.local/share/hive-mcp/bb-mcp/start-bb-mcp.sh`), never the path of the real
 checkout.
 
-The **starter pack** is [`starter.deps.edn`](starter.deps.edn): the FOSS addons that
+The **starter pack** is [`starter.deps.edn`](starter.deps.edn): the free addons that
 turn the bare core into a working harness, merged over `deps.edn` at boot
 (`HIVE_STARTER=0` boots the bare core instead).
 
@@ -270,7 +328,7 @@ The rule that shapes everything else:
 
 Core owns protocols, registries, orchestrators, the server, memory CRUD, KG edges, swarm
 coordination, the session ritual — and a **working noop default for every extension point**.
-Everything else is an addon. That boundary is what makes the FOSS stack a complete system
+Everything else is an addon. That boundary is what makes the free stack a complete system
 rather than a demo, and what keeps the open core clean as the product layer grows.
 
 ---
@@ -319,7 +377,7 @@ just leave `tools/list`.
 └─────────────────────────┬────────────────────────────────┘
                           │ MCP protocol
 ┌─────────────────────────▼────────────────────────────────┐
-│  hive-mcp — THE HOST (AGPL-3.0)                          │
+│  hive-mcp — THE HOST (MITNC-1.1)                          │
 │                                                          │
 │   Memory  ──►  Chroma vectors + scoped entries           │
 │   KG      ──►  DataScript / Datalevin / Datahike         │
@@ -478,7 +536,7 @@ Everything else:
 |---|---|
 | [Installation](https://github.com/hive-agi/hive-mcp/wiki/Installation) | Detailed setup |
 | [Infrastructure Setup](https://github.com/hive-agi/hive-mcp/wiki/Infrastructure-Setup) | Docker, Ollama, Chroma |
-| [Ecosystem](https://github.com/hive-agi/hive-mcp/wiki/Ecosystem) | Architecture and open-source strategy |
+| [Ecosystem](https://github.com/hive-agi/hive-mcp/wiki/Ecosystem) | Architecture, open and closed parts |
 | [Interfaces and Protocols](https://github.com/hive-agi/hive-mcp/wiki/Interfaces-and-Protocols) | All ~49 protocols with signatures |
 | [ADR-0007](https://github.com/hive-agi/hive-mcp/wiki/ADR-0007-hive-addons-architecture) | Why the addon architecture looks like this |
 | [Addon Classpath Discovery](https://github.com/hive-agi/hive-mcp/wiki/Addon-Classpath-Discovery) | How manifests are found and loaded |
@@ -504,4 +562,4 @@ Everything else:
 
 ---
 
-[AGPL-3.0-or-later](LICENSE)
+[MIT + No Capture License 1.1](LICENSE)

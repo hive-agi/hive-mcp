@@ -5,7 +5,7 @@
             [hive-schemas.test :refer [deftrifecta-from-schema]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private Id [:enum "m11.probe.a" "m11.probe.b" "m11.probe.c"])
 (def ^:private InitNs [:enum "m11.a.init" "m11.b.init"])

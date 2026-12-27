@@ -31,7 +31,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private markers
   {:live-endpoint   #"(?:localhost|127\.0\.0\.1):(?:8000|19530|6333|6334|4222|11434|7910|7911)\b"

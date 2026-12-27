@@ -11,7 +11,7 @@
             [hive-test.trifecta :refer [deftrifecta]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; -----------------------------------------------------------------------------
 ;; Adapters — wrap multi-arg / record-shaped APIs for trifecta's single-input shape.

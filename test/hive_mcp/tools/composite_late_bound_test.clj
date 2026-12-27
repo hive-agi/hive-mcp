@@ -11,7 +11,7 @@
             [taoensso.timbre :as timbre]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; A missing subdomain namespace is logged with its "Could not locate ... on
 ;; classpath" message, which bin/test-count-floor.sh reads as a LOAD ABORT.

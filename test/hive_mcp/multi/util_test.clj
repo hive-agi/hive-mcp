@@ -8,7 +8,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private Payload
   [:or [:map [:id [:enum "p-1" "p-2"]] [:count [:int {:min 0 :max 9}]]]

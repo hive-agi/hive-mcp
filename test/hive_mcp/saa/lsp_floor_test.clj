@@ -12,7 +12,7 @@
             [hive-mcp.protocols.saa :as psaa]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (deftest lsp-floor-holds-with-empty-registry
   (testing "resolvers never return nil even when :saa/default is absent"

@@ -9,7 +9,7 @@
             [hive-schemas.test :refer [deftrifecta-from-schema]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private Id [:string {:min 1 :max 10}])
 (def ^:private NoCoeffects [:map {:closed true}])

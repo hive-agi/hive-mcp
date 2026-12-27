@@ -7,7 +7,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; Generator is derived from the structural input schema, not hand-written.
 (def ^:private payload-input [:string {:gen/max 1000}])
