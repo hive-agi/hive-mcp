@@ -2,20 +2,18 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [hive-mcp.tools.agent.helpers :as helpers]
             [hive-mcp.tools.agent.reconcile :as reconcile]
-            [hive-mcp.tools.swarm.core :as swarm-core]
-            [hive-spi.editor.services :as svc]
             [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-mcp.agent.ling.terminal-registry :as terminal-registry]
+            [hive-addon.terminal :as terminal]
             [hive-spi.addon.headless :as headless]
             [hive-mcp.tools.agent.status :as status]
-            [hive-mcp.nats.bridge :as bridge]
-            [clojure.data.json :as json]
-            [hive-mcp.channel.heard-ledger :as heard]))
+            [hive-mcp.channel.heard-ledger :as heard]
+            [clojure.data.json :as json]))
 
 (use-fixtures :each (fn [t] (heard/reset-ledger!) (t) (heard/reset-ledger!)))
 
 (defn- recording-probe
-  "Stub ILivenessEvidence answering from `answers`, recording every id asked."
   [answers]
   (let [asked (atom [])]
     {:asked asked
@@ -69,13 +67,12 @@
     (is (= :none (reconcile/evidence probe "c")))))
 
 (deftest status-merge-dedupes-live-ling-with-its-phantom
-  (testing "the card's case: live DS row plus elisp phantom yields one row"
-    (let [probe (reconcile/->known-agents ["td-precompact"] [])
-          merged (helpers/merge-with-elisp-lings
-                  [live-ds-row]
-                  {:probe probe
-                   :elisp-lings [(orphan "td-precompact") (orphan "stale-other-session")]})]
-      (is (= ["td-precompact"] (mapv :slave/id merged))))))
+  (let [probe (reconcile/->known-agents ["td-precompact"] [])
+        merged (helpers/merge-with-elisp-lings
+                [live-ds-row]
+                {:probe probe
+                 :elisp-lings [(orphan "td-precompact") (orphan "stale-other-session")]})]
+    (is (= ["td-precompact"] (mapv :slave/id merged)))))
 
 (deftest status-merge-shows-dead-orphans-for-diagnostics
   (let [probe (reconcile/->known-agents ["td-precompact"] [])
@@ -86,10 +83,6 @@
                  :elisp-lings [(orphan "td-precompact") (orphan "stale-other-session")]})]
     (is (= ["td-precompact" "swarm-stale-other-session-orphan"] (mapv :slave/id merged)))
     (is (= :orphan (:slave/status (second merged))))))
-
-;; =============================================================================
-;; Ghosts restored from a previous JVM
-;; =============================================================================
 
 (def ^:private zombie-row
   {:slave/id "cljs-evalforms" :slave/status :zombie :slave/alive? false
@@ -124,7 +117,7 @@
 (deftest a-two-arity-probe-has-no-retirement-evidence
   (is (= elisp-ghost (reconcile/reconcile-row (reconcile/->known-agents [] []) elisp-ghost))))
 
-(deftest status-merge-reports-ghosts-as-orphaned-with-reason
+(deftest status-merge-reports-orphaned-with-reason
   (let [probe  (reconcile/->known-agents ["cljs-evalforms"] [] {"cljs-evalforms" zombie-row})
         merged (helpers/merge-with-elisp-lings
                 [live-ds-row]
@@ -137,86 +130,15 @@
     (is (some? (:last-event-at ghost)))
     (is (= {:working 1 :orphaned 1} (:by-status out)))))
 
-;; =============================================================================
-;; Ghosts only the editor remembers
-;; =============================================================================
-
-(def ^:private editor-ghost
-  "The row Emacs lists for an id it only ever heard shout."
-  {:slave/id "es22-mem-o-wg6" :slave/name "es22-mem-o-wg6"
-   :slave/status :working :slave/depth 1 :slave/cwd nil :slave/project-id nil
-   :slave/presets nil :slave/buffer nil})
-
 (defn- minutes-ago [n] (- (System/currentTimeMillis) (* n 60000)))
 
-(defn- ghost-probe
-  "A probe that knows the ghost was last heard long ago, and looks sessions up
-   with `loop-fn`."
-  [loop-fn]
-  (assoc (reconcile/->known-agents [] ["es22-mem-o-wg6"])
-         :loop-fn loop-fn
-         :sign-age-fn (constantly (inc reconcile/silence-bound-ms))))
-
-(deftest a-ghost-only-the-editor-remembers-is-hidden-unless-stale-requested
-  (let [probe (ghost-probe (constantly nil))
-        real  {:slave/id "vterm-ling" :slave/status :idle :slave/cwd "/w" :slave/buffer nil}
-        idle  (assoc editor-ghost :slave/status :idle)]
-    (is (= [real] (reconcile/reconcile probe [editor-ghost real] {})))
-    (is (= [] (reconcile/reconcile probe [idle] {})) "an idle ghost is a ghost too")
-    (is (= [editor-ghost real]
-           (reconcile/reconcile probe [editor-ghost real] {:include-stale? true})))
-    (testing "through the status merge"
-      (is (= ["td-precompact"]
-             (mapv :slave/id (helpers/merge-with-elisp-lings
-                              [live-ds-row]
-                              {:probe probe :elisp-lings [editor-ghost]})))))))
-
-(deftest an-editor-row-with-any-sign-of-life-or-doubt-stays
-  (let [no-loop (ghost-probe (constantly nil))]
-    (doseq [[why probe row]
-            [["a live loop"          (ghost-probe #{"es22-mem-o-wg6"}) editor-ghost]
-             ["loop port unresolved" (ghost-probe nil) editor-ghost]
-             ["loop port throws"     (ghost-probe (fn [_] (throw (ex-info "boom" {})))) editor-ghost]
-             ["heard at the bound"   (assoc no-loop :sign-age-fn (constantly reconcile/silence-bound-ms)) editor-ghost]
-             ["no sign known"        (assoc no-loop :sign-age-fn (constantly nil)) editor-ghost]
-             ["signs unreadable"     (assoc no-loop :sign-age-fn nil) editor-ghost]
-             ["signs throw"          (assoc no-loop :sign-age-fn (fn [_] (throw (ex-info "boom" {})))) editor-ghost]
-             ["buffer not reported"  no-loop (dissoc editor-ghost :slave/buffer)]
-             ["a buffer"             no-loop (assoc editor-ghost :slave/buffer "*swarm-x*")]
-             ["buffer false"         no-loop (assoc editor-ghost :slave/buffer false)]
-             ["buffer {}"            no-loop (assoc editor-ghost :slave/buffer {})]
-             ["a cwd"                no-loop (assoc editor-ghost :slave/cwd "/w")]]]
-      (is (= [row] (reconcile/reconcile probe [row] {})) why))))
-
-(defn- merged-from-editor
-  "Ids the status merge keeps when the editor's list-lings answers `json-text`,
-   with every op sent to the editor recorded in `ops`."
-  [ops json-text]
-  (with-redefs [swarm-core/swarm-addon-available? (constantly true)
-                svc/invoke (fn [_ _ op _]
-                             (swap! ops conj op)
-                             {:success true :result json-text})]
-    (mapv :slave/id (helpers/merge-with-elisp-lings [] {:probe (ghost-probe (constantly nil))}))))
-
-(deftest list-lings-carries-the-evidence-in-one-editor-call
-  ;; The JSON is what Emacs' json-encode writes for these rows; hive-emacs'
-  ;; own list-lings test pins the same text on its side.
-  (let [ops (atom [])
-        row #(str "[{\"slave-id\":\"es22-mem-o-wg6\",\"name\":\"es22-mem-o-wg6\",\"presets\":null,"
-                  "\"cwd\":null,\"status\":\"working\"" % "}]")]
-    (testing "present and null: dropped"
-      (is (= [] (merged-from-editor ops (row ",\"spawn-mode\":\"headless\",\"buffer\":null")))))
-    (is (= [{:op :swarm/list-lings}] @ops) "nothing else is asked of the editor")
-    (testing "present with a value: kept"
-      (is (= ["es22-mem-o-wg6"]
-             (merged-from-editor ops (row ",\"spawn-mode\":\"claude\",\"buffer\":\"*swarm-es22-mem-o-wg6*\"")))))
-    (testing "absent, as every older hive-emacs answers: kept"
-      (is (= ["es22-mem-o-wg6"] (merged-from-editor ops (row "")))))))
+(defn- editor-row
+  [id & {:as m}]
+  (merge {:slave/id id :slave/name id :slave/status :working :slave/depth 1
+          :slave/cwd nil :slave/project-id nil :slave/presets nil :slave/buffer nil}
+         m))
 
 (defn- stub-backend
-  "IHeadlessBackend answering `(status-of id)`. hive-agent's adapter answers
-   nil for an id it holds no session for, and a status map (:running, :done,
-   ...) for a session it holds, finished ones included."
   [status-of]
   (reify headless/IHeadlessBackend
     (headless-id [_] :stub)
@@ -226,137 +148,209 @@
     (headless-kill! [_ _] {:killed? true})
     (headless-interrupt! [_ _] {:success? false :reason :not-supported})))
 
+(defn- stub-terminal
+  [id-kw status-of]
+  (reify terminal/ITerminalAddon
+    (terminal-id [_] id-kw)
+    (terminal-spawn! [_ _ _] nil)
+    (terminal-dispatch! [_ _ _] true)
+    (terminal-status [_ ctx _] (status-of (:id ctx)))
+    (terminal-kill! [_ _] {:killed? true})
+    (terminal-interrupt! [_ _] {:success? false})))
+
+(defn- with-terminal
+  [alive? f]
+  (terminal-registry/register-terminal! :tmux (stub-terminal :tmux (constantly {:tmux-alive? alive?})))
+  (try (f)
+       (finally (terminal-registry/deregister-terminal! :tmux))))
+
 (defn- kept-over
-  "Ids of `rows` status keeps over `live-evidence`, with `backends`
-   ({id backend}) as the registered headless backends and `registry` (default:
-   none) as the registry rows. Each id of `rows` was last heard 90 minutes ago
-   unless the heard ledger holds it already."
   ([backends rows] (kept-over backends rows []))
   ([backends rows registry]
    (doseq [{id :slave/id} rows :when (nil? (heard/last-heard id))]
-     (heard/record! {:agent-id id} (minutes-ago 90)))
+     (heard/record! {:agent-id id :event-type :progress} (minutes-ago 90)))
    (with-redefs [queries/get-all-slaves (fn [& _] registry)
                  headless-registry/registered-headless (fn [] (set (keys backends)))
                  headless-registry/get-headless-backend #(get backends %)]
      (mapv :slave/id (reconcile/reconcile (reconcile/live-evidence) rows {})))))
 
-(deftest only-a-no-from-every-backend-hides-a-row
-  (let [unknown (stub-backend (constantly nil))
-        running (stub-backend (fn [id] {:slave/id id :slave/status :running}))
-        done    (stub-backend (fn [id] {:slave/id id :slave/status :done}))
-        broken  (stub-backend (fn [_] (throw (ex-info "boom" {}))))
-        failing (stub-backend (fn [_] (throw (AssertionError. "boom"))))
-        kept    ["es22-mem-o-wg6"]]
-    (is (= [] (kept-over {:a unknown :b unknown} [editor-ghost])))
-    (is (= kept (kept-over {} [editor-ghost])) "no backend registered")
-    (is (= kept (kept-over {:a unknown :b running} [editor-ghost])) "a live session")
-    (is (= kept (kept-over {:a done} [editor-ghost])) "a finished session still held")
-    (is (= kept (kept-over {:a unknown :b broken} [editor-ghost])) "one could not answer")
-    (is (= kept (kept-over {:a failing} [editor-ghost])) "an Error is no answer either")))
+(deftest a-tmux-ling-is-listed-not-hidden
+  (let [id    "tmux-ling"
+        row   (editor-row id :slave/status :idle :ling/spawn-mode "tmux"
+                          :slave/last-active-at (minutes-ago 31))
+        known (stub-backend (constantly nil))]
+    (with-terminal true
+      (fn []
+        (is (= [id] (kept-over {:a known} [row]))
+            "a terminal-mode ling the headless backends do not know stays listed")
+        (testing "and it never carries the unconfirmed mark"
+          (let [probe (assoc (reconcile/->known-agents [] [] {})
+                             :loop-fn (constantly :none)
+                             :sign-age-fn (constantly (inc reconcile/silence-bound-ms)))]
+            (is (empty? (filter :slave/unconfirmed?
+                                (reconcile/reconcile probe [row] {}))))))))))
 
-(deftest backends-are-asked-only-about-candidate-rows
-  (let [asked (atom [])
-        spy   (stub-backend (fn [id] (swap! asked conj id) nil))]
-    (kept-over {:a spy} [(assoc editor-ghost :slave/id "has-cwd" :slave/cwd "/w")
-                         (assoc editor-ghost :slave/id "has-buffer" :slave/buffer "*swarm-x*")
-                         (dissoc (assoc editor-ghost :slave/id "old-editor") :slave/buffer)
-                         (orphan "gone")])
-    (is (= [] @asked))
-    (kept-over {:a spy} [editor-ghost])
-    (is (= ["es22-mem-o-wg6"] @asked))))
+(deftest a-parked-ling-is-listed-not-hidden
+  (let [id  "parked-ling"
+        row (editor-row id :slave/status :idle :ling/spawn-mode "stub")
+        _   (heard/record! {:agent-id id :event-type :parked
+                            :data {:termination :parked :awaiter-id "aw-1"}}
+                           (minutes-ago 31))]
+    (with-redefs [queries/get-all-slaves (constantly [])
+                  headless-registry/registered-headless (constantly #{:stub})
+                  headless-registry/get-headless-backend (constantly (stub-backend (constantly nil)))]
+      (is (= [id] (mapv :slave/id (reconcile/reconcile (reconcile/live-evidence) [row] {})))
+          "a run that ended :parked is not ended: the row stays"))))
+
+(deftest a-coordinator-session-is-listed-not-hidden
+  (let [id    "coordinator:89918cd6"
+        row   (editor-row id :slave/status :working :ling/spawn-mode "stub")
+        known (stub-backend (constantly nil))]
+    (heard/record! {:agent-id id :event-type :progress} (minutes-ago 67))
+    (with-redefs [queries/get-all-slaves (constantly [])
+                  headless-registry/registered-headless (constantly #{:stub})
+                  headless-registry/get-headless-backend (constantly known)]
+      (let [ev (reconcile/live-evidence)]
+        (is (= [id] (mapv :slave/id (reconcile/reconcile ev [row] {}))))
+        (testing "a coordinator never gets the unconfirmed mark"
+          (is (empty? (filter :slave/unconfirmed? (reconcile/reconcile ev [row] {})))))))))
+
+(deftest an-id-used-again-after-its-end-is-listed-again
+  (let [id  "reused-id"
+        row (editor-row id)
+        completed {:agent-id id :event-type :completed :data {:termination :completed}}
+        probe (fn [rows]
+                (with-redefs [queries/get-all-slaves (constantly [])
+                              headless-registry/registered-headless (constantly #{:stub})
+                              headless-registry/get-headless-backend (constantly (stub-backend (constantly nil)))]
+                  (reconcile/reconcile (reconcile/live-evidence) rows {})))]
+    (heard/record! completed (minutes-ago 60))
+    (is (= [] (probe [row])) "the recorded end hides the row")
+    (heard/record! {:agent-id id :event-type :started} (minutes-ago 5))
+    (is (= [id] (mapv :slave/id (probe [row])))
+        "a start after the end makes the id live again")))
+
+(deftest a-recorded-end-newer-than-the-start-hides-a-row
+  (let [id   "ended-ling"
+        row  (editor-row id :ling/spawn-mode "stub" :slave/created-at (minutes-ago 120))
+        probe (assoc (reconcile/->known-agents [] [] {})
+                     :end-fn (constantly {:ended-at (minutes-ago 30) :how :completed}))]
+    (is (= [] (reconcile/reconcile probe [row] {})))
+    (is (= [id] (mapv :slave/id (reconcile/reconcile probe [row] {:include-stale? true}))))
+    (testing "an end older than the start is no end of this run"
+      (is (= [id] (mapv :slave/id
+                        (reconcile/reconcile
+                         (assoc probe :end-fn (constantly {:ended-at (minutes-ago 150) :how :completed}))
+                         [row] {})))))
+    (testing "no end recorded, no hiding, however long the silence"
+      (is (= [id] (mapv :slave/id (reconcile/reconcile (reconcile/->known-agents [] []) [row] {})))))))
+
+(deftest only-a-known-silent-headless-row-carries-the-unconfirmed-mark
+  (let [silent (editor-row "es22-mem-o-wg6" :ling/spawn-mode "stub" :slave/status :idle)
+        fresh  (editor-row "fresh-ling" :ling/spawn-mode "stub")
+        probe  (fn [loop]
+                 (assoc (reconcile/->known-agents [] [])
+                        :loop-fn (constantly loop)
+                        :sign-age-fn (fn [id]
+                                       (if (= id "es22-mem-o-wg6")
+                                         (inc reconcile/silence-bound-ms)
+                                         1000))))]
+    (with-redefs [headless-registry/registered-headless (constantly #{:stub})
+                  terminal-registry/registered-terminals (constantly #{})]
+      (let [out (reconcile/reconcile (probe :none) [silent fresh] {})]
+        (is (= ["fresh-ling" "es22-mem-o-wg6"] (mapv :slave/id out)) "marked rows sort after the others")
+        (is (nil? (:slave/unconfirmed? (first out))))
+        (is (true? (:slave/unconfirmed? (second out))))
+        (is (= (inc reconcile/silence-bound-ms) (:slave/silence-age-ms (second out)))))
+      (testing "a backend that holds it keeps the mark off"
+        (is (empty? (filter :slave/unconfirmed? (reconcile/reconcile (probe :held) [silent] {})))))
+      (testing "a live awaiter keeps the mark off"
+        (let [p (assoc (probe :none) :awaiter-ids #{"es22-mem-o-wg6"})]
+          (is (empty? (filter :slave/unconfirmed? (reconcile/reconcile p [silent] {}))))))
+      (testing "a row with no registered headless spawn mode is never marked"
+        (is (empty? (filter :slave/unconfirmed?
+                            (reconcile/reconcile (probe :none) [(dissoc silent :ling/spawn-mode)] {})))))
+      (testing "a terminal-mode row is never marked, however silent"
+        (is (empty? (filter :slave/unconfirmed?
+                            (reconcile/reconcile (probe :none)
+                                                 [(assoc silent :ling/spawn-mode "tmux")] {}))))))))
 
 (deftest an-unreadable-registry-is-not-an-empty-one
-  (heard/record! {:agent-id "es22-mem-o-wg6"} (minutes-ago 90))
+  (heard/record! {:agent-id "es22-mem-o-wg6" :event-type :progress} (minutes-ago 90))
   (with-redefs [queries/get-all-slaves (fn [& _] (throw (ex-info "down" {})))
                 headless-registry/registered-headless (constantly #{:a})
                 headless-registry/get-headless-backend (constantly (stub-backend (constantly nil)))]
-    (is (= [editor-ghost]
-           (reconcile/reconcile (reconcile/live-evidence) [editor-ghost] {})))))
+    (let [row (editor-row "es22-mem-o-wg6" :ling/spawn-mode "a")]
+      (is (= [row] (reconcile/reconcile (reconcile/live-evidence) [row] {}))))))
 
-(deftest only-a-known-old-sign-of-life-is-silence
-  (let [backends {:a (stub-backend (constantly nil))}
-        id       "es22-mem-o-wg6"
-        row      {:slave/id id :slave/status :idle :slave/last-active-at (minutes-ago 90)}
-        kept?    (fn [event at registry]
-                   (heard/reset-ledger!)
-                   (when event (heard/record! (assoc event :agent-id id) at))
-                   (with-redefs [queries/get-all-slaves (fn [& _] registry)
-                                 headless-registry/registered-headless (constantly #{:a})
-                                 headless-registry/get-headless-backend backends]
-                     (boolean (seq (reconcile/reconcile (reconcile/live-evidence) [editor-ghost] {})))))]
-    (is (kept? nil nil []) "never heard by this process: unknown, not silent")
-    (is (kept? {} (minutes-ago 5) []) "heard lately")
-    (is (not (kept? {} (minutes-ago 90) [])))
-    (is (kept? {:via :nats-inbound} (minutes-ago 90) []) "it runs in another process")
-    (is (not (kept? nil nil [row])) "the registry row's last activity is a sign too")
-    (is (kept? {} (minutes-ago 5) [row]) "the later sign counts")
-    (is (kept? {} (minutes-ago 90) [(assoc row :slave/last-active-at (minutes-ago 5))]))
-    (is (kept? nil nil [(dissoc row :slave/last-active-at)]) "a row without an activity time")
-    (doseq [status [:working :blocked :spawning nil]]
-      (is (kept? {} (minutes-ago 90) [(assoc row :slave/status status)])
-          (str "registry status " status)))))
+(deftest lookup-is-by-id-first
+  (let [id-row  {:slave/id "fix" :slave/name "fix" :slave/status :working
+                 :slave/last-active-at (minutes-ago 1)}
+        nm-row  {:slave/id "swarm-fix-1" :slave/name "fix" :slave/status :idle
+                 :slave/last-active-at 0}
+        e-row   (editor-row "fix" :ling/spawn-mode "stub")]
+    (doseq [order [[id-row nm-row] [nm-row id-row]]]
+      (with-redefs [queries/get-all-slaves (constantly order)
+                    headless-registry/registered-headless (constantly #{:stub})
+                    headless-registry/get-headless-backend (constantly (stub-backend (constantly nil)))]
+        (let [ev (reconcile/live-evidence)
+              out (reconcile/reconcile ev [e-row] {})]
+          (is (= ["fix"] (mapv :slave/id out)))
+          (is (nil? (:slave/unconfirmed? (first out)))
+              "the name collision of the other row never hides or marks fix"))))))
 
-(deftest the-backends-share-one-time-budget
-  (with-redefs [reconcile/backend-bound-ms 200]
-    (let [slow  (stub-backend (fn [_] (Thread/sleep 90) nil))
-          rows  (mapv #(assoc editor-ghost :slave/id (str "ghost-" %)) (range 25))
-          start (System/currentTimeMillis)
-          kept  (kept-over {:a slow} rows)
-          spent (- (System/currentTimeMillis) start)]
-      (is (< spent 1500) "25 rows at 90 ms each would take 2250 ms")
-      (is (< 20 (count kept) 26) "rows not asked about in time stay")
-      (is (= "ghost-24" (peek kept))))))
-
-;; =============================================================================
-;; The whole answer of `agent status`
-;; =============================================================================
-
-(defn- status-answer
-  "What `agent status` answers over a registry of `fresh` and `stale` rows,
-   `backends` ({id backend}) and the editor's `rows`."
+(defn- status-response
   [{:keys [fresh stale backends rows]} params]
   (with-redefs [queries/get-all-slaves (fn [& {:keys [include-stale?]}]
                                          (if include-stale? (concat fresh stale) fresh))
+                queries/get-slave (constantly nil)
                 headless-registry/registered-headless (fn [] (set (keys backends)))
                 headless-registry/get-headless-backend #(get backends %)
+                terminal-registry/registered-terminals (constantly #{:tmux})
                 helpers/query-elisp-lings (constantly rows)]
-    (json/read-str (:text (status/handle-status params)) :key-fn keyword)))
+    (status/handle-status params)))
+
+(defn- status-answer
+  [world params]
+  (json/read-str (:text (status-response world params)) :key-fn keyword))
 
 (defn- listed [answer] (mapv :id (:agents answer)))
 
-(deftest a-stale-registry-row-does-not-keep-a-ghost
-  (let [stale-row (fn [id] {:slave/id id :slave/name id :slave/status :idle :slave/depth 1
-                            :slave/alive? true :slave/last-active-at 0})
-        live      (assoc editor-ghost :slave/id "lead-selforg" :slave/name "lead-selforg")
-        holds     (fn [& ids] (stub-backend #(when ((set ids) %) {:slave/id % :slave/status :running})))
-        world     {:stale [(stale-row "es22-mem-o-wg6") (stale-row "lead-selforg")]
-                   :rows  [editor-ghost live]}]
-    (testing "a live ling whose row went stale stays, whichever backend holds it"
-      (is (= ["lead-selforg"]
-             (listed (status-answer (assoc world :backends {:a (holds "lead-selforg") :b (holds)}) {}))))
-      (is (= ["lead-selforg"]
-             (listed (status-answer (assoc world :backends {:a (holds) :b (holds "lead-selforg")}) {})))))
-    (testing "both stay while no backend can answer"
-      (is (= ["es22-mem-o-wg6" "lead-selforg"] (listed (status-answer world {})))))))
-
-(deftest a-ling-heard-over-the-backbone-is-never-hidden
-  (let [id  "ling-in-another-jvm"
-        row (assoc editor-ghost :slave/id id :slave/name id)]
-    (#'bridge/handle-shout-fanout! {:agent-id id :event-type :progress :message "turn 3"})
-    (is (= [id] (listed (status-answer {:backends {:a (stub-backend (constantly nil))} :rows [row]} {}))))))
-
-(deftest status-says-what-it-hid
-  (heard/record! {:agent-id "es22-mem-o-wg6"} (minutes-ago 90))
-  (let [world {:backends {:a (stub-backend (constantly nil))}
-               :rows [editor-ghost (assoc editor-ghost :slave/id "kept" :slave/cwd "/w")]}]
-    (doseq [params [{} {:type "ling"}]
-            :let [answer (status-answer world params)]]
+(deftest status-says-what-it-hid-and-when-an-id-ended
+  (let [id     "ended-ling"
+        row    (editor-row id :ling/spawn-mode "stub")
+        _      (heard/record! {:agent-id id :event-type :completed
+                               :data {:termination :completed}}
+                              (minutes-ago 30))
+        world  {:backends {:a (stub-backend (constantly nil))}
+                :rows [row (editor-row "kept" :ling/spawn-mode "stub")]}]
+    (let [answer (status-answer world {})]
       (is (= ["kept"] (listed answer)))
-      (is (= 1 (:count answer)) "count is what is listed")
-      (is (= {:count 1 :ids ["es22-mem-o-wg6"]} (select-keys (:hidden answer) [:count :ids])))
+      (is (= {:count 1 :ids [id]} (select-keys (:hidden answer) [:count :ids])))
       (is (re-find #"include_stale=true" (str (get-in answer [:hidden :note])))))
+    (testing "an agent_id whose run ended says that it ended, and when"
+      (let [resp (status-response world {:agent_id id})
+            text (str (:text resp))]
+        (is (:isError resp))
+        (is (re-find #"ended" text))
+        (is (re-find #"completed" text))
+        (is (not (re-find #"Agent not found" text)))))
     (testing "nothing hidden, nothing said"
       (let [all (status-answer world {:include_stale true})]
-        (is (= ["es22-mem-o-wg6" "kept"] (listed all)))
-        (is (not (contains? all :hidden))))
-      (is (not (contains? (status-answer (assoc world :rows []) {}) :hidden))))))
+        (is (= #{"kept" id} (set (listed all))))
+        (is (not (contains? all :hidden)))))
+    (testing "unknown id is still not found"
+      (is (re-find #"Agent not found" (str (:text (status-response world {:agent_id "nope"}))))))))
+
+(deftest status-marks-a-silent-unknown-row-unconfirmed-after-the-others
+  (let [silent (editor-row "ghost-row" :ling/spawn-mode "stub" :slave/status :idle)
+        fresh  (editor-row "live-row" :ling/spawn-mode "stub")
+        _      (heard/record! {:agent-id "ghost-row" :event-type :progress} (minutes-ago 40))
+        _      (heard/record! {:agent-id "live-row" :event-type :progress} (minutes-ago 1))
+        answer (status-answer {:backends {:stub (stub-backend (constantly nil))}
+                               :rows [silent fresh]} {})]
+    (is (= ["live-row" "ghost-row"] (listed answer)))
+    (let [[live ghost] (:agents answer)]
+      (is (nil? (:unconfirmed live)))
+      (is (true? (:unconfirmed ghost)))
+      (is (number? (:age-ms ghost))))))

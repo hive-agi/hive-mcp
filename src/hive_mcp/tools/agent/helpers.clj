@@ -28,7 +28,11 @@
    and `:turns`/`:cost-usd` come from the run's telemetry where the backend
    reports them (`annotate-liveness`). An unknown value is ABSENT, never a
    fabricated zero: a terminal-mode ling reports no turns and no cost, and
-   `0` spent is not the same fact as `not reported`."
+   `0` spent is not the same fact as `not reported`.
+
+   A silent row that no headless backend knows carries `:unconfirmed true`
+   and `:age-ms`, the milliseconds since its last sign of life (G2); a row
+   that is not marked has neither key."
   [agent-data]
   (when agent-data
     (let [base {:id (:slave/id agent-data)
@@ -52,7 +56,9 @@
         (:ling/model agent-data) (assoc :model (:ling/model agent-data))
         (some? (:slave/turns agent-data)) (assoc :turns (:slave/turns agent-data))
         (some? (:slave/cost-usd agent-data)) (assoc :cost-usd (:slave/cost-usd agent-data))
-        (some? (:slave/liveness-age-ms agent-data)) (assoc :liveness-age-ms (:slave/liveness-age-ms agent-data))))))
+        (some? (:slave/liveness-age-ms agent-data)) (assoc :liveness-age-ms (:slave/liveness-age-ms agent-data))
+        (true? (:slave/unconfirmed? agent-data)) (assoc :unconfirmed true)
+        (some? (:slave/silence-age-ms agent-data)) (assoc :age-ms (:slave/silence-age-ms agent-data))))))
 
 (defn format-agents
   "Format a list of agents for response."
@@ -135,7 +141,9 @@
 
 (def FormattedAgent
   "One agent as `format-agent` reports it. The five base keys are always
-   present (nil when the row lacks them); the rest only when set."
+   present (nil when the row lacks them); the rest only when set.
+   `:unconfirmed` and `:age-ms` are the mark and the age since the last sign
+   of life of a silent row no headless backend knows (G2)."
   [:map
    [:id [:maybe :string]]
    [:status [:maybe :keyword]]
@@ -155,7 +163,9 @@
    [:model {:optional true} [:maybe :string]]
    [:turns {:optional true} [:maybe number?]]
    [:cost-usd {:optional true} [:maybe number?]]
-   [:liveness-age-ms {:optional true} number?]])
+   [:liveness-age-ms {:optional true} number?]
+   [:unconfirmed {:optional true} [:= true]]
+   [:age-ms {:optional true} [:maybe :int]]])
 
 (def AgentRows
   "Agent rows as callers hand them: a seq of row maps, or nil."

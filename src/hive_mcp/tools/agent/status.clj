@@ -10,7 +10,8 @@
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
             [hive-spi.addon.headless :as headless]
             [malli.core :as m]
-            [hive-mcp.tools.result-bridge :as rb]))
+            [hive-mcp.tools.result-bridge :as rb]
+            [hive-mcp.channel.heard-ledger :as heard]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -66,23 +67,43 @@
        (headless/headless-status backend {:id (:slave/id row)} nil)))))
 
 (defn- with-hidden
-  "ANSWER with the editor rows left out of it counted and named under :hidden,
-   so \"none\" and \"hidden\" read differently; unchanged when none was."
+  "ANSWER with the rows left out of it (dead orphans, rows whose run has a
+   recorded end) counted and named under :hidden, so \"none\" and \"hidden\"
+   read differently; unchanged when none was."
   [answer hidden]
   (cond-> answer
     (seq hidden)
     (assoc :hidden {:count (count hidden)
                     :ids   (mapv :slave/id hidden)
-                    :note  "rows with no live agent known behind them; include_stale=true lists them"})))
+                    :note  "rows with a recorded end of their run or no live agent known behind them; include_stale=true lists them"})))
+
+(defn- ended-message
+  "The answer for an agent_id whose run has a recorded end (G4): it says
+   that the run ended, how and when, and never \"Agent not found\". nil when
+   no end is recorded for the id."
+  [id]
+  (when-let [e (heard/end-of id)]
+    (let [how (when (keyword? (:how e)) (name (:how e)))
+          at  (when (:ended-at e)
+                (str (java.time.Instant/ofEpochMilli (long (:ended-at e)))))]
+      (str "Agent " id " ended"
+           (when how (str " (" how ")"))
+           (when at (str " at " at))
+           "; include_stale=true lists its row if it is an editor row"))))
 
 (defn handle-status
   "Get agent status, optionally filtered by agent_id, type, or project_id.
    Stale/zombie rows, and orphan rows with no live agent behind them, are
-   hidden by default; pass include_stale=true for diagnostics.
+   hidden by default; pass include_stale=true for diagnostics. A row is
+   hidden only on a recorded end of its run or when it is a dead orphan.
+
+   An agent_id whose run has a recorded end answers that the run ended, how
+   and when, not \"Agent not found\".
 
    A ling on a registered headless backend also carries `:liveness-age-ms`,
    the time since its loop last made progress, so a stalled ling no longer
-   reads as plain \"working\"."
+   reads as plain \"working\". A silent row no headless backend knows carries
+   `:unconfirmed true` and `:age-ms` (G2)."
   [{:keys [agent_id type project_id include_stale]}]
   (let [eid    (when (and agent_id (not= agent_id "coordinator")) agent_id)
         stale? (boolean include_stale)
@@ -94,7 +115,9 @@
         eid
         (if-let [agent-data (queries/get-slave eid)]
           (mcp-json {:agent (helpers/format-agent (first (with-age [agent-data])))})
-          (mcp-error (str "Agent not found: " eid)))
+          (if-let [msg (ended-message eid)]
+            (mcp-error msg)
+            (mcp-error (str "Agent not found: " eid))))
         type
         (let [agent-type (keyword type)
               depth (when (agent-type-registry/valid-type? agent-type)

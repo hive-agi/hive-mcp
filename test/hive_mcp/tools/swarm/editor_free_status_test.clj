@@ -158,6 +158,9 @@
       [(body (lifecycle/handle-cleanup {})) @removed])))
 
 (deftest cleanup-runs-headless-without-a-vessel
+  ;; G10: one rule with and without an editor: a row goes only when its END is
+  ;; recorded (G1), never a parked ling, a row with a live awaiter or a
+  ;; coordinator. The editor's membership is no longer the judge.
   (let [self-pid (.pid (java.lang.ProcessHandle/current))
         rows     [{:slave/id "live-pid"  :slave/depth 1 :ling/spawn-mode :claude
                    :slave/process-pid self-pid}
@@ -166,21 +169,20 @@
                   {:slave/id "finished"  :slave/depth 1 :ling/spawn-mode :stub}
                   {:slave/id "orphan"    :slave/depth 1 :ling/spawn-mode :claude
                    :slave/process-pid dead-pid}
-                  {:slave/id "no-trace"  :slave/depth 1 :ling/spawn-mode :vterm}]
+                  {:slave/id "no-trace"  :slave/depth 1 :ling/spawn-mode :vterm}
+                  {:slave/id "no-end"    :slave/depth 1 :ling/spawn-mode :stub}]
         backend  (stub-backend {"aborting" :aborting "running" :running "finished" :done})
         [resp removed] (run-cleanup rows backend)]
     (testing "with no vessel the answer says so and is not a vessel gate"
       (is (true? (:success resp)))
       (is (= "absent" (:vessel resp))))
-    (testing "a ling whose recorded :slave/process-pid is alive survives"
-      (is (not-any? #{"live-pid"} removed)))
-    (testing "a hive-agent ling still :aborting (its loop finishing a turn) survives"
-      (is (not-any? #{"aborting"} removed)))
-    (testing "a running ling survives"
-      (is (not-any? #{"running"} removed)))
-    (testing "truly orphaned rows (dead pid, terminal backend status, no trace) are removed"
-      (is (= #{"orphan" "finished" "no-trace"} (set removed)))
-      (is (= 3 (:orphans-removed resp))))))
+    (testing "a row whose end is not recorded survives, dead pid or not"
+      (is (not-any? #{"live-pid"} removed))
+      (is (not-any? #{"aborting"} removed))
+      (is (not-any? #{"running"} removed))
+      (is (not-any? #{"no-end"} removed))
+      (is (empty? removed)
+          "no recorded end, nothing removed: the editor is not the judge without one"))))
 
 (deftest backed-status-treats-the-unknown-as-alive
   (is (true? (lifecycle/backed-status? :aborting)))

@@ -70,7 +70,10 @@
     ;; admission-verdict, dry-run?): 70 == covered.
     ;; + reconcile-split and helpers/split-elisp-lings (with their m/=>
     ;; contracts; agent status names the rows it hides): 73.
-    (is (= 73 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; + ended-row? and mark-unconfirmed (reconcile.clj, with their m/=>
+    ;; contracts; a row is hidden only on a recorded end of its run, and the
+    ;; unconfirmed mark and age of a silent row nothing knows): 75.
+    (is (= 75 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

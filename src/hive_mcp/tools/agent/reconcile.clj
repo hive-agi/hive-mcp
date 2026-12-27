@@ -13,17 +13,27 @@
    becomes `:orphaned` with a reason and the time of its last event, so it
    can never pass for a `:working` ling.
 
-   That hash also gains a row for any id Emacs hears shout. Such a row, with
-   no buffer, no cwd, no session in any headless backend and a last sign of
-   life known to be over 30 minutes old, is a ghost and is hidden unless stale
-   rows are requested. Whatever is unknown or cannot be read keeps the row:
-   one ghost too many beats one hidden ling."
+   A row is HIDDEN only when the END of its run is recorded: a terminal exit
+   shout (:completed :truncated :error :context-death :aborted, never
+   :parked) newer than its last start (hive-mcp.channel.heard-ledger). No
+   inference from silence, from an idle row or from the backends hides a
+   row. Every other row stays listed; one that has shown no sign of life for
+   over 30 minutes, that no registered headless backend knows, and that is
+   no coordinator, no row with a live awaiter and no terminal or unknown
+   spawn mode, carries the mark `:unconfirmed` and its age, and sorts after
+   the others. Whatever is unknown keeps the row: one ghost too many beats
+   one hidden ling."
   (:require [clojure.string :as str]
             [hive-dsl.result :refer [rescue]]
             [hive-mcp.hivemind.state :as hm-state]
             [hive-mcp.swarm.datascript.queries :as queries]
+            [hive-mcp.channel.audience :as audience]
+            [hive-mcp.await.domain :as await-domain]
+            [hive-mcp.await.lineage :as lineage]
+            [hive-mcp.await.registry :as await-registry]
             [malli.core :as m]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-mcp.agent.ling.terminal-registry :as terminal-registry]
             [hive-spi.addon.headless :as headless]
             [hive-mcp.channel.heard-ledger :as heard]
             [hive-weave.safe :as weave]))
@@ -45,21 +55,35 @@
     "The registry row of `agent-id` when that row is retired (`:alive?`
      false or a dead status), else nil."))
 
+(defprotocol IRunEndEvidence
+  (run-end [this agent-id]
+    "The recorded end of the last run of `agent-id` as {:ended-at ms :how kw},
+     or nil when no end of it is recorded (unknown is not ended)."))
+
+(defprotocol ILastSign
+  (last-sign-age [this agent-id]
+    "Milliseconds since the last sign of life of `agent-id`, or nil when
+     unknown."))
+
+(defprotocol IAwaiterEvidence
+  (awaiter-live? [this agent-id]
+    "True when a live awaiter belongs to `agent-id`."))
+
 (defprotocol ILoopEvidence
   (loop-evidence [this agent-id]
-    "Whether a headless backend holds a session of `agent-id`: :held, :none
-     (every backend answered that it does not know the id), or :unknown when
-     one could not answer or none is registered. Only :none is evidence."))
-
-(defprotocol ISilenceEvidence
-  (silent? [this agent-id]
-    "True only when the last sign of life of `agent-id` is known and older than
-     `silence-bound-ms`. An id nothing is known about is not silent."))
+    "Whether a registered headless backend holds a session of `agent-id`:
+     :held, :none (every backend answered that it does not know the id), or
+     :unknown when one could not answer or none is registered. Only :none
+     lets a silent row carry the `:unconfirmed` mark."))
 
 (def silence-bound-ms
-  "How long an id must not have been heard before it may be judged a ghost. A
-   live loop shouts on every turn; the bound leaves room for one long call."
+  "How long a row must show no sign of life before it is marked
+   `:unconfirmed`. Only the mark uses it; silence never hides a row."
   (* 30 60 1000))
+
+(def ending-hows
+  "The terminal exits that END a run for hiding; a parked run is not ended."
+  #{:completed :truncated :error :context-death :aborted})
 
 (def dead-statuses
   "Registry statuses that mean no loop backs the agent."
@@ -71,7 +95,7 @@
   (boolean (and row (or (false? (:slave/alive? row))
                         (contains? dead-statuses (:slave/status row))))))
 
-(defrecord KnownAgents [registered heard retired loop-fn sign-age-fn]
+(defrecord KnownAgents [registered heard retired ends end-fn loop-fn sign-age-fn awaiter-ids]
   ILivenessEvidence
   (evidence [_ agent-id]
     (cond
@@ -81,25 +105,34 @@
   IRetirementEvidence
   (retired-row [_ agent-id]
     (get retired agent-id))
+  IRunEndEvidence
+  (run-end [_ agent-id]
+    (or (when end-fn (rescue nil (end-fn agent-id)))
+        (get ends agent-id)))
+  ILastSign
+  (last-sign-age [_ agent-id]
+    (when sign-age-fn
+      (rescue nil (sign-age-fn agent-id))))
+  IAwaiterEvidence
+  (awaiter-live? [_ agent-id]
+    (boolean (contains? (or awaiter-ids #{}) (str agent-id))))
   ILoopEvidence
   (loop-evidence [_ agent-id]
     (if loop-fn
-      (rescue :unknown (if (some? (loop-fn agent-id)) :held :none))
-      :unknown))
-  ISilenceEvidence
-  (silent? [_ agent-id]
-    (boolean (when sign-age-fn
-               (rescue false
-                       (some-> (sign-age-fn agent-id) (> silence-bound-ms)))))))
+      (let [answer (rescue :unknown (loop-fn agent-id))]
+        (if (contains? #{:held :none} answer) answer :unknown))
+      :unknown)))
 
 (defn ->known-agents
   "Evidence over two id sets and an optional id -> retired registry row map.
-   It knows nothing of loops until `:loop-fn` (id -> session status, nil for an
-   unknown id) is set, nor of silence until `:sign-age-fn` (id -> ms since its
-   last sign of life, nil when unknown) is."
+   It knows nothing of run ends until `:end-fn` (id -> {:ended-at :how}) is
+   set, nor of silence until `:sign-age-fn` (id -> ms since its last sign of
+   life, nil when unknown), nor of backends until `:loop-fn` (id -> :held,
+   :none or :unknown) is, nor of awaiters until `:awaiter-ids` (a set of
+   ling ids with a live awaiter)."
   ([registered heard] (->known-agents registered heard {}))
   ([registered heard retired]
-   (->KnownAgents (set registered) (set heard) (or retired {}) nil nil)))
+   (->KnownAgents (set registered) (set heard) (or retired {}) {} nil nil nil nil)))
 
 ;; =============================================================================
 ;; Promote (pure)
@@ -189,35 +222,147 @@
       :heard      (assoc row :slave/status :unregistered)
       row)))
 
-(defn- editor-ghost?
-  "True for a row only the editor remembers. Emacs adds a row for any id it
-   hears shout and never drops it. Only positive evidence makes a ghost: the
-   editor says the ling has no buffer, its last sign of life is known and old,
-   and every backend answers that it does not know the id. Whatever is absent
-   or cannot be read keeps the row. The backends are asked last, so only about
-   a row that meets every other condition."
+;; =============================================================================
+;; The end of a run, and the unconfirmed mark
+;; =============================================================================
+
+(defn- epoch-ms
+  "Epoch milliseconds of a timestamp (a number, a Date or an Instant), else nil."
+  [v]
+  (cond
+    (number? v)                    (long v)
+    (instance? java.util.Date v)   (.getTime ^java.util.Date v)
+    (instance? java.time.Instant v) (.toEpochMilli ^java.time.Instant v)
+    :else                          nil))
+
+(defn- row-start-ms
+  "When the row's current run started, from the spawn time a registry row
+   carries; nil when unknown."
+  [row]
+  (some epoch-ms ((juxt :slave/spawned-at :slave/created-at) row)))
+
+(defn- coordinator-id?
+  [id]
+  (and (some? id) (audience/coordinator-reader? (str id))))
+
+(defn- probe-awaiter-live?
+  [probe id]
+  (and (satisfies? IAwaiterEvidence probe) (awaiter-live? probe id)))
+
+(defn- row-headless-mode?
+  "True when the row's spawn mode is a registered headless backend and not a
+   registered terminal mode. A row whose spawn mode is not a registered
+   headless backend never gets the `:unconfirmed` mark (G3)."
+  [row]
+  (let [mode (some-> (:ling/spawn-mode row) keyword)]
+    (boolean
+     (and mode
+          (not (contains? (terminal-registry/registered-terminals) mode))
+          (contains? (headless-registry/registered-headless) mode)))))
+
+(defn ended-row?
+  "True when `probe` records the END of `row`'s run: a terminal exit
+   (`ending-hows`: completed, truncated, error, context-death, aborted; a
+   parked run is not ended) recorded newer than the row's last start. Never
+   true for a coordinator id, a row with a live awaiter, or a parked ling.
+   Whatever is unknown (no end recorded, no probe for ends, no readable
+   end time) is false: only positive evidence hides or removes a row."
   [probe row]
-  (and (not (orphan-row? row))
-       (not (orphaned-row? row))
-       (contains? row :slave/buffer)
-       (nil? (:slave/buffer row))
-       (nil? (:slave/cwd row))
-       (satisfies? ISilenceEvidence probe)
-       (silent? probe (:slave/id row))
-       (satisfies? ILoopEvidence probe)
-       (= :none (loop-evidence probe (:slave/id row)))))
+  (let [id (:slave/id row)]
+    (boolean
+     (when (and id
+                (not (orphan-row? row))
+                (not (orphaned-row? row))
+                (satisfies? IRunEndEvidence probe)
+                (not (coordinator-id? id))
+                (not (probe-awaiter-live? probe id))
+                (not (contains? #{:parked} (:slave/status row))))
+       (when-let [e (run-end probe id)]
+         (let [ended-at (epoch-ms (:ended-at e))
+               start    (row-start-ms row)]
+           (and (contains? ending-hows (:how e))
+                (some? ended-at)
+                (or (nil? start) (< start ended-at)))))))))
+
+(defn- continued-under-later-name?
+  "True when ID was continued under a later generation of its lineage: an id
+   of the same root at a higher generation (-wgN or the older wake suffix) is
+   among IDS. A row from a previous JVM whose run was continued this way
+   counts as ended; one that can still be resumed stays."
+  [ids id]
+  (when-let [{:keys [root generation]} (lineage/parse id)]
+    (boolean
+     (some (fn [other]
+             (when-not (= (str other) (str id))
+               (when-let [p (lineage/parse other)]
+                 (and (= root (:root p)) (> (:generation p) generation)))))
+           ids))))
+
+(defn- last-sign-age-of
+  [probe id]
+  (when (satisfies? ILastSign probe)
+    (let [age (last-sign-age probe id)]
+      (when (number? age) age))))
+
+(defn- unconfirmed?
+  "True when `row` stays listed and must carry the mark `:unconfirmed`: it
+   has shown no sign of life for over `silence-bound-ms`, no registered
+   headless backend knows it, and it is none of: a coordinator id, a row
+   with a live awaiter, a row whose spawn mode is not a registered headless
+   backend (a terminal mode or an unknown one). A row whose last sign of life
+   is unknown is not marked."
+  [probe row]
+  (let [id (:slave/id row)]
+    (boolean
+     (when (and id
+                (not (orphan-row? row))
+                (not (orphaned-row? row))
+                (row-headless-mode? row)
+                (not (coordinator-id? id))
+                (not (probe-awaiter-live? probe id))
+                (satisfies? ILoopEvidence probe))
+       (let [age (last-sign-age-of probe id)]
+         (and (some? age)
+              (> age silence-bound-ms)
+              (= :none (loop-evidence probe id))))))))
+
+(defn mark-unconfirmed
+  "ROWS with the mark: a row `unconfirmed?` gets `:slave/unconfirmed? true`
+   and, when its age is known, `:slave/silence-age-ms` (ms since its last
+   sign of life); the marked rows sort AFTER the others, in their order.
+   Pure given `probe`."
+  [probe rows]
+  (let [rows (mapv (fn [row]
+                     (if (unconfirmed? probe row)
+                       (cond-> (assoc row :slave/unconfirmed? true)
+                         (last-sign-age-of probe (:slave/id row))
+                         (assoc :slave/silence-age-ms (last-sign-age-of probe (:slave/id row))))
+                       row))
+                   rows)]
+    (vec (sort-by #(if (:slave/unconfirmed? %) 1 0) rows))))
 
 (defn reconcile-split
-  "Reconciled elisp rows as {:kept [...] :hidden [...]}. Dead orphans and ghosts
-   only the editor remembers are hidden unless `include-stale?`; `:orphaned`
-   ghosts are always kept, so status names them as dead."
+  "Reconciled elisp rows as {:kept [...] :hidden [...]}. A row is hidden
+   when it is a dead orphan, when the END of its run is recorded
+   (`ended-row?`), or when it is an `:orphaned` row from a previous JVM
+   whose run was continued under a later generation name; dead orphans and
+   ended rows are listed again with `:include-stale?`. The kept rows carry
+   the mark of `mark-unconfirmed`; `:orphaned` rows are otherwise kept, so
+   status names them as dead."
   [probe rows {:keys [include-stale?]}]
-  (let [hide? #(and (not include-stale?)
-                    (or (orphan-row? %) (editor-ghost? probe %)))
-        by    (->> rows
-                   (keep #(reconcile-row probe %))
-                   (group-by (comp boolean hide?)))]
-    {:kept (get by false []) :hidden (get by true [])}))
+  (let [reconciled (vec (keep #(reconcile-row probe %) rows))
+        ids (into (set (map (comp str :slave/id) reconciled))
+                  (when (instance? KnownAgents probe)
+                    (map str (:registered probe))))
+        hide? (fn [row]
+                (and (not include-stale?)
+                     (or (orphan-row? row)
+                         (ended-row? probe row)
+                         (and (orphaned-row? row)
+                              (continued-under-later-name? ids (:slave/id row))))))
+        by    (group-by (comp boolean hide?) reconciled)]
+    {:kept (mark-unconfirmed probe (get by false []))
+     :hidden (get by true [])}))
 
 (defn reconcile
   "The elisp rows `reconcile-split` keeps."
@@ -234,72 +379,109 @@
   (rescue nil (vec (queries/get-all-slaves :include-stale? true))))
 
 (defn- by-id-and-name
-  "`rows` keyed by id and by name."
+  "`rows` keyed by id and by name, looking up by ID FIRST (N1): an id entry
+   is never replaced by another row's name, and a name already an id of some
+   row is never replaced by a row that merely carries it as a name."
   [rows]
-  (into {} (for [r rows
-                 k (distinct (remove nil? [(:slave/id r) (:slave/name r)]))]
-             [k r])))
+  (let [by-id (into {} (keep (fn [r] (when-let [id (:slave/id r)] [id r])) rows))]
+    (reduce (fn [m r]
+              (if-let [nm (:slave/name r)]
+                (if (contains? m nm) m (assoc m nm r))
+                m))
+            by-id
+            rows)))
 
 (defn- heard-ids
   []
-  (rescue #{} (set (keys @(:atom hm-state/agent-registry)))))
+  (rescue #{}
+          (when-let [reg (hm-state/current-agent-registry)]
+            (set (keys @(:atom reg))))))
 
-(def ^:private backend-bound-ms
-  "How long one status call waits for the headless backends, for all its rows."
-  1000)
+(defn- ring-last-seen
+  "The newest timestamp the hivemind agent ring holds for `id`, or nil."
+  [id]
+  (rescue nil
+          (when-let [reg (hm-state/current-agent-registry)]
+            (when-let [entry (get @(:atom reg) id)]
+              (let [msgs (get-in entry [:data :messages])
+                    ts   (concat (keep :timestamp msgs)
+                                 (keep #(get % "timestamp") msgs)
+                                 [(get-in entry [:data :last-seen])
+                                  (:last-accessed entry)])]
+                (some->> (filter number? ts) seq (apply max)))))))
 
-(defn- session-status-fn
-  "id -> the status a registered headless backend answers for it, nil when
-   every one answers that it does not know the id. It throws when a backend
-   does, or when `backend-bound-ms` is spent: the answers share one budget,
-   counted from the first question. nil instead of a function when no backend
-   is registered: nothing can answer then."
+(defn- live-awaiter-ids
+  "The ling ids that own a LIVE awaiter (:pending, :armed or :waking) in the
+   process await registry."
   []
-  (when-let [backends (seq (keep headless-registry/get-headless-backend
-                                 (headless-registry/registered-headless)))]
-    (let [deadline (delay (+ (System/currentTimeMillis) backend-bound-ms))]
-      (fn [id]
-        (let [left   (- @deadline (System/currentTimeMillis))
-              answer (when (pos? left)
-                       (weave/safe-future-call
-                        {:timeout-ms left :name "agent-status/backends"}
-                        #(some (fn [b] (headless/headless-status b {:id id} nil)) backends)))]
-          (if (contains? answer :ok)
-            (:ok answer)
-            (throw (ex-info "no answer from the headless backends" {:id id :answer answer}))))))))
+  (rescue #{}
+          (when-let [reg (await-registry/current-registry)]
+            (into #{}
+                  (comp (filter await-domain/live?)
+                        (keep #(get-in % [:owner :ling-id]))
+                        (map str))
+                  (await-registry/awaiters reg)))))
 
-(def ^:private at-rest
-  "Registry statuses of a ling whose run is over."
-  #{:idle :error})
+(def ^:private backend-probe-ms
+  "How long ONE headless backend is given to answer whether it knows an id,
+   when a silent row is considered for the `:unconfirmed` mark."
+  500)
+
+(defn- held-by-backend-fn
+  "id -> :held / :none / :unknown over the registered headless backends: the
+   row's own backend when its spawn mode names one, every registered backend
+   otherwise. One bounded call per question; a throw or a timeout is :unknown,
+   never :none. nil when no headless backend is registered: nothing can say
+   it knows the id, so no row is marked on its silence."
+  [rows]
+  (let [row-of (by-id-and-name rows)]
+    (when-let [registered (seq (headless-registry/registered-headless))]
+      (fn [id]
+        (let [mode     (:ling/spawn-mode (row-of id))
+              backends (or (some->> mode headless-registry/get-headless-backend vector)
+                           (keep headless-registry/get-headless-backend registered))]
+          (if (empty? backends)
+            :unknown
+            (let [answers (mapv (fn [b]
+                                  (weave/safe-future-call
+                                   {:timeout-ms backend-probe-ms :name "agent-status/backend"}
+                                   #(headless/headless-status b {:id id} nil)))
+                                backends)]
+              (cond
+                (some #(and (contains? % :ok) (some? (:ok %))) answers) :held
+                (every? #(contains? % :ok) answers)                    :none
+                :else                                                  :unknown))))))))
 
 (defn- sign-age-fn
-  "id -> ms since its last sign of life: the later of its last delivery event
-   (heard-ledger) and the last activity of its registry row in `rows`. nil,
-   unknown, for an id neither holds, for one heard over the backbone (its loop
-   is in another process) and for one whose registry row is not at rest."
+  "id -> ms since its last sign of life: the latest of the heard ledger's
+   last-heard time, the hivemind ring's last message for it and the row's
+   last activity. nil, unknown, for an id none of them holds."
   [rows]
   (let [now (System/currentTimeMillis)
         row-of (by-id-and-name rows)]
     (fn [id]
-      (let [{:keys [at remote?]} (heard/last-heard id)
-            row   (row-of id)
-            signs (filter number? [at (:slave/last-active-at row)])]
-        (when (and (seq signs)
-                   (not remote?)
-                   (or (nil? row) (contains? at-rest (:slave/status row))))
-          (- now (apply max signs)))))))
+      (let [row   (row-of id)
+            signs (filter number?
+                          [(some-> (heard/last-heard id) :at)
+                           (ring-last-seen id)
+                           (epoch-ms (:slave/last-active-at row))
+                           (epoch-ms (:slave/status-changed-at row))])]
+        (when (seq signs) (- now (apply max signs)))))))
 
 (defn live-evidence
   "Evidence read from the swarm registry (every row, stale included), its
-   retired rows, the hivemind agent registry sixth-sense listens to, the heard
-   ledger, and the sessions the headless backends hold. With an unreadable
-   registry nothing is known of silence, so no row may be judged a ghost."
+   retired rows, the heard ledger (recorded run ends and last-heard times),
+   the hivemind agent registry ring, the live awaiters and the registered
+   headless backends. With an unreadable registry nothing is known of
+   silence, so no row is marked."
   []
   (let [rows (registry-rows)]
     (assoc (->known-agents (keys (by-id-and-name rows)) (heard-ids)
                            (by-id-and-name (filter retired? rows)))
-           :loop-fn (session-status-fn)
-           :sign-age-fn (when rows (sign-age-fn rows)))))
+           :end-fn heard/end-of
+           :loop-fn (held-by-backend-fn rows)
+           :sign-age-fn (when rows (sign-age-fn rows))
+           :awaiter-ids (live-awaiter-ids))))
 
 ;; =============================================================================
 ;; Contracts (kept in this namespace: tools.agent is a frozen extraction prefix)
@@ -315,7 +497,10 @@
    [:slave/status {:optional true} [:maybe :keyword]]
    [:slave/cwd {:optional true} [:maybe :string]]
    [:slave/project-id {:optional true} [:maybe :string]]
-   [:slave/buffer {:optional true} :any]])
+   [:slave/buffer {:optional true} :any]
+   [:ling/spawn-mode {:optional true} [:maybe [:or :keyword :string]]]
+   [:slave/unconfirmed? {:optional true} [:maybe :boolean]]
+   [:slave/silence-age-ms {:optional true} [:maybe :int]]])
 
 (def AgentIds
   "Agent ids as a caller hands them: any collection, nil for none."
@@ -324,14 +509,14 @@
 (def KnownAgentsValue
   "A KnownAgents record (every evidence protocol)."
   [:fn {:gen/schema [:tuple [:set :string] [:set :string] [:map-of :string AgentRow]]
-        :gen/fmap (fn [[r h d]] (->KnownAgents r h d nil nil))}
+        :gen/fmap (fn [[r h d]] (->KnownAgents r h d {} nil nil nil nil))}
    #(instance? KnownAgents %)])
 
 (def LivenessProbe
   "Anything that answers ILivenessEvidence (the other evidence protocols are
    optional)."
   [:fn {:gen/schema [:tuple [:set :string] [:set :string]]
-        :gen/fmap (fn [[r h]] (->KnownAgents r h {} nil nil))}
+        :gen/fmap (fn [[r h]] (->KnownAgents r h {} {} nil nil nil nil))}
    #(satisfies? ILivenessEvidence %)])
 
 (def OrphanedRow
@@ -365,6 +550,11 @@
 (m/=> orphaned-row? [:=> [:cat [:maybe :map]] :boolean])
 
 (m/=> reconcile-row [:=> [:cat LivenessProbe AgentRow] [:maybe AgentRow]])
+
+(m/=> ended-row? [:=> [:cat LivenessProbe [:maybe AgentRow]] :boolean])
+
+(m/=> mark-unconfirmed
+      [:=> [:cat LivenessProbe [:maybe [:sequential AgentRow]]] [:vector AgentRow]])
 
 (m/=> reconcile
       [:=> [:cat LivenessProbe [:maybe [:sequential AgentRow]]
