@@ -9,7 +9,7 @@
             [hive-mcp.tools.kanban.holders :as holders]
             [hive-mcp.tools.kanban.triple-attest :as attest]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (deftest a-partial-lineage-read-keeps-the-ancestors-and-the-mark
   (let [rows {"ling-h" {:slave/id "ling-h" :slave/spawned-by "ling-s" :slave/parent "ling-s"}

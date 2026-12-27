@@ -9,7 +9,7 @@
             [hive-mcp.channel.audience :as audience]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def Holder
   "An agent that has held a card, and the chain of spawners read when it was
