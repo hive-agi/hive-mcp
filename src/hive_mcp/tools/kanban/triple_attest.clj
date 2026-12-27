@@ -91,24 +91,48 @@
 
 (defn lineage
   "Everyone up agent `id`'s chain of spawners and the cards on the way:
-   {:ancestors [agent-key] :cards [card-id] :complete? bool}. A coordinator
-   ends the chain. :complete? is false when a row is missing or not readable
-   before that, or the chain loops."
+   {:ancestors [agent-key] :cards [card-id] :complete? bool}. BOTH chains are
+   walked: the spawner (`:slave/spawned-by`) and the parent
+   (`:slave/parent`). When they name different agents the chain is the union
+   of the two, each read to its own end, so no ancestors and no cards are
+   skipped (review defect B). A coordinator ends a chain and reaches it
+   completely; `:complete?` is false when a row on the way is missing or not
+   readable before a coordinator, when a chain loops, or when the walk runs
+   past `max-lineage-depth`."
   [id]
-  (loop [k (holders/agent-key id) seen #{} up [] cards [] ok? true]
-    (let [row (when-not (or (nil? k) (holders/coordinator-id? k) (seen k)
-                            (>= (count seen) max-lineage-depth))
-                (slave-row k))]
-      (if (nil? row)
-        {:ancestors (into [] (distinct) up)
-         :cards     (into [] (distinct) cards)
-         :complete? (boolean (and ok? k (holders/coordinator-id? k)))}
-        (let [{:keys [spawner parent card readable?]} (row-facts row)]
-          (recur (or spawner parent)
-                 (conj seen k)
-                 (into up (remove nil?) [spawner parent])
-                 (cond-> cards card (conj card))
-                 (and ok? readable?)))))))
+  (loop [pending (into [] (comp (remove nil?) (distinct)) [(holders/agent-key id)])
+         seen    #{}
+         up      []
+         cards   []
+         ok?     true
+         ended?  false]
+    (if (empty? pending)
+      {:ancestors (into [] (distinct) up)
+       :cards     (into [] (distinct) cards)
+       :complete? (boolean (and ok? ended?))}
+      (let [k       (first pending)
+            pending (subvec pending 1)]
+        (cond
+          (holders/coordinator-id? k)
+          (recur pending seen up cards ok? true)
+
+          (contains? seen k)
+          (recur pending seen up cards false ended?)
+
+          (>= (count seen) max-lineage-depth)
+          (recur pending seen up cards false ended?)
+
+          :else
+          (if-let [row (slave-row k)]
+            (let [{:keys [spawner parent card readable?]} (row-facts row)
+                  nexts (into [] (comp (remove nil?) (distinct)) [spawner parent])]
+              (recur (into pending nexts)
+                     (conj seen k)
+                     (into up (remove nil?) [spawner parent])
+                     (cond-> cards card (conj card))
+                     (and ok? readable?)
+                     ended?))
+            (recur pending (conj seen k) up cards false ended?)))))))
 
 (defn writer-record
   "The `attest-policy/Record` of `writer`, read now, or nil when it is
@@ -133,10 +157,22 @@
 ;; -----------------------------------------------------------------------------
 
 (defn- with-lineage
-  "Holder `h` with the ancestors its registry row names now added."
-  [{:keys [id ancestors]}]
-  (let [up (into [] (distinct) (concat ancestors (:ancestors (lineage id))))]
-    (cond-> {:id id} (seq up) (assoc :ancestors up))))
+  "Holder `h` with the ancestors its registry row names now added. When its
+   lineage cannot be read now and the record on the card carries no complete
+   chain of its own, the holder is marked `:unreadable` with the reason, so
+   `attest-policy/permits?` answers no and the refusal can name it (review
+   defect C). A holder that left the registry after a normal claim keeps the
+   ancestors its record already carries, and stays readable."
+  [{:keys [id ancestors unreadable]}]
+  (let [l      (lineage id)
+        up     (into [] (distinct) (concat ancestors (:ancestors l)))
+        needed (boolean (or (seq up) (holders/coordinator-id? id)))]
+    (cond-> {:id id}
+      (seq up) (assoc :ancestors up)
+      (and unreadable (not needed)) (assoc :unreadable (str unreadable))
+      (and (not needed) (not (:complete? l)) (not unreadable))
+      (assoc :unreadable (str "its lineage cannot be read: no complete chain of spawners"
+                              " was found up to a coordinator")))))
 
 (defn holders-of
   "Everyone who has held the card with this `content`, with their ancestors
@@ -196,10 +232,13 @@
 (defn attested
   "The tag `facts` of card `card-id` that count as evidence, and the tags that
    do not: :unverified-writers have no signed record, :self-attested have none
-   or one of a writer that is not independent of the card's `holders`."
+   or one of a writer that is not independent of the card's `holders`.
+   :unreadable-holders are the holders whose lineage could not be read: while
+   there is one, no evidence counts (review defect C)."
   [facts content card-id]
   (let [writers (evidence-writers content card-id)
         holders (holders-of content)
+        blind   (policy/unreadable-holders holders)
         judge   (fn [{:keys [tag]}]
                   (let [r (get writers tag)]
                     (cond (nil? r) :unverified
@@ -207,9 +246,10 @@
                                             :card-id (some-> card-id str)}) :accepted
                           :else :self)))
         {:keys [accepted self unverified]} (group-by judge facts)]
-    {:facts (vec accepted)
-     :self-attested (vec (distinct (map :tag (concat self unverified))))
-     :unverified-writers (vec (distinct (map :tag unverified)))}))
+    (cond-> {:facts (vec accepted)
+             :self-attested (vec (distinct (map :tag (concat self unverified))))
+             :unverified-writers (vec (distinct (map :tag unverified)))}
+      (seq blind) (assoc :unreadable-holders blind))))
 
 (defn record-writer
   "`content` of card `card-id` as a write leaves its evidence records: every
@@ -242,7 +282,9 @@
 (m/=> creator-of [:=> [:cat [:maybe :map] :any] [:maybe :string]])
 (m/=> attested [:=> [:cat [:sequential :map] [:maybe :map] :any]
                 [:map [:facts [:vector :map]] [:self-attested [:vector :string]]
-                 [:unverified-writers [:vector :string]]]])
+                 [:unverified-writers [:vector :string]]
+                 [:unreadable-holders {:optional true}
+                  [:vector [:map [:holder :string] [:reason :string]]]]]])
 (m/=> record-writer [:=> [:cat [:maybe :map] :any
                           [:map
                            [:added {:optional true} [:maybe [:sequential :string]]]

@@ -922,7 +922,10 @@
             (mcp-json (fmt/entry->receipt updated)))
           (let [_ (when (= type "plan") (validate-plan-gate! content))
                 _ (when (= type "role") (validate-role-gate! content))
-                record (when-not kanban-create?
+                record (when (and (not kanban-create?)
+                                  (swallow/attempt
+                                   (when-let [on? (requiring-resolve 'hive-mcp.tools.kanban.triple/enabled?)]
+                                     (on?))))
                          (provenance/mint-tag {:id entry-id :project-id project-id
                                                :content content :tags tags-with-scope}))
                 entry-ctx {:type type :content content

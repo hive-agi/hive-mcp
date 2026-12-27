@@ -13,51 +13,77 @@
 
 (def Holder
   "An agent that has held a card, and everyone up its chain of spawners as
-   far as the registry could tell."
-  [:map [:id :string] [:ancestors {:optional true} [:maybe [:sequential :string]]]])
+   far as the registry could tell. `:unreadable` is set when that chain cannot
+   be read and the record carries no complete chain of its own: an ancestor of
+   such a holder is unknown, so no writer can be shown independent of it."
+  [:map [:id :string] [:ancestors {:optional true} [:maybe [:sequential :string]]]
+   [:unreadable {:optional true} [:maybe :string]]])
 
 (defn- agent-part
-  "What precedes the first colon of `id`."
+  "What precedes the first colon of `id`, trimmed."
   [id]
-  (first (str/split (str id) #":" 2)))
+  (first (str/split (str/trim (str id)) #":" 2)))
 
 (defn coordinator-id?
-  "Does `id` name a coordinator lane? A ling's name never starts so."
+  "Does `id` name a coordinator lane? Exactly the two spellings in use: the
+   bare role `coordinator` and a session lane `coordinator:<session>` (the
+   one `audience/coordinator-session` reads). A ling may not be named so
+   (`hive-mcp.agent.grant/name-refusal`, checked on the real spawn path), and
+   an id that merely begins with those letters, such as the
+   `coordinator-<project>` reader lane or a name that slipped through, is NOT
+   a coordinator: it is an agent whose lineage has to be read."
   [id]
-  (str/starts-with? (str (agent-part id)) "coordinator"))
+  (let [s (str/trim (str id))]
+    (or (= (agent-part s) "coordinator")
+        (and (str/starts-with? s "coordinator:")
+             (some? (audience/coordinator-session s))))))
 
 (defn agent-key
-  "The identity an agent is compared by, or nil for a blank id. A coordinator
+  "The identity an agent is compared by, or nil for a blank id. Ids are
+   trimmed first, so \" ling-a \" and \"ling-a\" are one agent. A coordinator
    session folds its spellings (`audience/coordinator-session`); a ling drops
    the `:<instance>` its transport adds, so `ling-a:12345` is `ling-a`."
   [id]
-  (let [s (str id)]
-    (when-not (str/blank? s)
+  (let [s (some-> id str str/trim not-empty)]
+    (when s
       (if (coordinator-id? s)
-        (if-let [session (audience/coordinator-session s)] (str "coordinator:" session) s)
-        (not-empty (agent-part s))))))
+        (if-let [session (audience/coordinator-session s)]
+          (str "coordinator:" session)
+          "coordinator")
+        (not-empty (str/trim (agent-part s)))))))
 
 (defn recorded
   "The holders on record in `content`, oldest first. Tolerates
-   JSON-roundtripped string keys."
+   JSON-roundtripped string keys. A holder recorded with an unreadable
+   lineage keeps its `:unreadable` reason."
   [content]
-  (let [field (fn [m k] (when (map? m) (or (get m k) (get m (name k)))))
-        hs    (field content :holders)]
+  (let [field (fn [m k] (when (map? m) (or (get m k) (get m (name k)))))]
     (into []
           (keep (fn [h]
                   (when-let [id (agent-key (field h :id))]
-                    (let [up (filterv string? (field h :ancestors))]
-                      (cond-> {:id id} (seq up) (assoc :ancestors up))))))
-          (when (sequential? hs) hs))))
+                    (let [up   (filterv string? (field h :ancestors))
+                          why  (some-> (field h :unreadable) str not-empty)]
+                      (cond-> {:id id}
+                        (seq up) (assoc :ancestors up)
+                        why      (assoc :unreadable why))))))
+          (let [hs (field content :holders)]
+            (when (sequential? hs) hs)))))
 
 (defn- add-holder
-  [holders {:keys [id ancestors]}]
+  "`holders` with `h` added (or its record grown). An agent is listed once;
+   its ancestors only grow, and an `:unreadable` reason it carries is kept
+   until an ancestor chain replaces it: a holder whose lineage IS readable
+   now is no longer unreadable."
+  [holders {:keys [id ancestors unreadable]}]
   (if-let [k (agent-key id)]
-    (let [i  (or (first (keep-indexed (fn [i h] (when (= k (:id h)) i)) holders))
-                 (count holders))
-          up (into [] (distinct) (concat (get-in holders [i :ancestors])
-                                         (keep agent-key ancestors)))]
-      (assoc holders i (cond-> {:id k} (seq up) (assoc :ancestors up))))
+    (let [i     (or (first (keep-indexed (fn [i h] (when (= k (:id h)) i)) holders))
+                    (count holders))
+          prev  (get holders i)
+          up    (into [] (distinct) (concat (:ancestors prev) (keep agent-key ancestors)))
+          why   (when-not (seq up) (or (some-> (or (:unreadable prev) unreadable) str not-empty)))]
+      (assoc holders i (cond-> {:id k}
+                         (seq up) (assoc :ancestors up)
+                         why      (assoc :unreadable why))))
     holders))
 
 (defn with-holders

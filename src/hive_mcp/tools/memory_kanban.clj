@@ -348,20 +348,54 @@
         (swallow/attempt (proto/get-entry (proto/get-store (kanban-facade/active-key)) reserved_id))
         (swallow/attempt (proto/get-entry (proto/get-store) reserved_id)))))
 
-(defn- stored-create-answer
-  "The answer of a create retried with its reserved_id whose card already
-   landed: the stored card's receipt, as the first create answered it, with
-   nothing written."
+(defn- card-title
+  "The title a stored entry declares when it IS a kanban card (`:task-type`
+   \"kanban\" in its decoded content, or the `kanban` tag), or nil for an
+   entry that is no card. Tolerates JSON-roundtripped string keys."
   [entry]
   (when entry
-    (core/mcp-json (fmt/entry->receipt entry))))
+    (let [content (kt/entry-content entry)
+          card?   (or (kp/kanban-task-type? content)
+                      (some #{"kanban"} (:tags entry)))]
+      (when card?
+        (some-> (kt/content-val content :title nil) str)))))
+
+(defn- stored-create-answer
+  "The answer of a create retried with its `reserved_id` whose card already
+   landed: the stored card's receipt, as the first create answered it, with
+   nothing written. The stored entry is answered ONLY when it is a kanban card
+   with the same `title`: anything else under that id is another entry, and a
+   retry of a create must not report it as the card it never wrote (review
+   defect E). nil when there is nothing stored under the id."
+  [entry title]
+  (when entry
+    (when (= (some-> title str) (card-title entry))
+      (core/mcp-json (fmt/entry->receipt entry)))))
+
+(defn- refused-reserved-id
+  "The refusal of a create whose `reserved_id` is already stored as something
+   that is NOT the card this call would write: an entry under that id with
+   another title, or an entry that is no kanban card. It names the id and
+   writes nothing (review defect E)."
+  [params entry]
+  (when entry
+    (when-not (stored-create-answer entry (:title params))
+      (mcp-error (str "kanban create: reserved_id " (:reserved_id params)
+                      " is already taken by an entry that is not this card ("
+                      (if-let [t (card-title entry)]
+                        (str "a kanban card titled " (pr-str t))
+                        "not a kanban card")
+                      "). Nothing was written; pass another reserved_id, or read that entry"
+                      " with `kanban get task_id=" (:reserved_id params) "`.")))))
 
 (defn- create*
   "Create a kanban card: validate -> collect context -> (idempotency hit |
    stored reserved_id | card-triple guard | persist). Each stage is a small
    named fn; this is the pipeline. A create retried with a `:reserved_id` the
-   store already holds answers the stored card and writes nothing. A card
-   created straight into doing or done passes the same guard as a move there
+   store already holds answers the stored card, and writes nothing, ONLY when
+   that entry is a card with the same title; anything else under that id is
+   refused, naming the id (review defect E). A card created straight into
+   doing or done passes the same guard as a move there
    (`create-triple-refusal`). With the guards on the card's `:creator` is
    signed for the id it is written under (reserved before the write)."
   [params]
@@ -372,15 +406,19 @@
         (log/info "kanban-create idempotency hit — returning existing id"
                   {:idempotency-key idem-key :id existing-id})
         {:type "text" :text existing-id})
-      (if-let [hit (stored-create-answer (retry-create-hit? params))]
-        hit
-        (if-let [refused (create-triple-refusal params cctx)]
-          (mcp-error (:message refused))
-          (let [id (or (when (and (string? (:reserved_id params))
-                                  (not (str/blank? (:reserved_id params))))
-                         (:reserved_id params))
-                       (swallow/attempt (proto/generate-id)))]
-            (persist-card! (cond-> params id (assoc :reserved_id id)) (assoc cctx :card-id id))))))))
+      (let [stored (retry-create-hit? params)]
+        (if-let [hit (stored-create-answer stored (:title params))]
+          hit
+          (if-let [refusal (refused-reserved-id params stored)]
+            refusal
+            (if-let [refused (create-triple-refusal params cctx)]
+              (mcp-error (:message refused))
+              (let [id (or (when (and (string? (:reserved_id params))
+                                      (not (str/blank? (:reserved_id params))))
+                             (:reserved_id params))
+                           (swallow/attempt (proto/generate-id)))]
+                (persist-card! (cond-> params id (assoc :reserved_id id))
+                               (assoc cctx :card-id id))))))))))
 
 (defn- live-child-deps
   "Production reads for `children/open-children`: the KG edge queries and a
