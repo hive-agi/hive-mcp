@@ -13,7 +13,7 @@
             [hive-mcp.tools.memory-kanban :as mem-kanban]
             [hive-spi.memory.stub :as stub]))
 
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- card [id]
   {:id      id

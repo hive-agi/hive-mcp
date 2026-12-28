@@ -11,7 +11,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; This namespace is its own fixture: a private defonce makes it a state
 ;; holder, a record makes it a record definer, and it defines no protocol.

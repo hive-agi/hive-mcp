@@ -15,10 +15,11 @@
             [hive-mcp.extensions.delegate :as ext]
             [hive-mcp.extensions.registry :as ext-registry]
             [malli.core :as m]
-            [hive-mcp.tools.memory.read-outcome :as read-outcome]))
+            [hive-mcp.tools.memory.read-outcome :as read-outcome]
+            [hive-mcp.tools.memory.card-boundary :as card]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- edge->json-map
   "Convert KG edge to JSON-safe map format."
@@ -281,7 +282,8 @@
       (if-let [cause (read-outcome/entry-read-failure existing)]
         (read-failed-response id cause)
         (if existing
-          (let [{:keys [tags error]} (tag-update-plan (:tags existing) params)]
+          (let [{:keys [tags error]} (tag-update-plan (:tags existing) params)
+                error (or error (card/refusal existing {:tags tags}))]
             (if error
               (mcp-error error)
               (let [updated (with-resilience

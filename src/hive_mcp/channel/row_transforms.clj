@@ -1,6 +1,6 @@
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (ns hive-mcp.channel.row-transforms
   "Registered transforms over the HIVEMIND piggyback rows, as an OPEN set.

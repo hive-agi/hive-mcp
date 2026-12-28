@@ -4,7 +4,7 @@
             [hive-mcp.channel.audience :as aud]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; =============================================================================
 ;; coordinator-reader?
@@ -56,6 +56,18 @@
   (let [msg {:agent-id "coordinator" :broadcast? true}]
     (is (aud/addressed-to? "coordinator-hive" msg))
     (is (aud/addressed-to? "any-ling" msg))))
+
+(deftest named-coordinators-have-separate-audiences
+  (let [reader "coordinator:build-west"
+        other "coordinator:build-east"]
+    (is (= "build-west" (aud/coordinator-session reader)))
+    (is (not (aud/same-agent? reader other)))
+    (is (aud/foreign-coordinator? reader other))
+    (is (not (aud/root-visible? reader {:agent-id other :project-id "hive"} false)))
+    (is (not (aud/in-lineage? reader {:agent-id "child" :parent-id other})))
+    (is (aud/in-lineage? reader {:agent-id "child" :parent-id reader})))
+  (is (aud/same-agent? "coordinator:618b88f3"
+                       "coordinator:618b88f3-413f-4e0a-9c55-0123456789ab")))
 
 (deftest coordinator-sessions-are-distinct-readers-test
   (testing "the session token is read off the MCP lane's spellings"

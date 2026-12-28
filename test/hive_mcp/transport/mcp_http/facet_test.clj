@@ -12,7 +12,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private RpcId [:maybe [:or [:string {:min 1 :max 4}] [:int {:min 0 :max 99}]]])
 (def ^:private Kind [:enum :parse-error :invalid-request :method-not-found :internal-error])

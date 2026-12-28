@@ -4,7 +4,7 @@
             [hive-mcp.tools.consolidated.memory :as c-mem]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- counting-runner
   "A batch runner that records every op it is handed and answers success."

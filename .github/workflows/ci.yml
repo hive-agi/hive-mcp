@@ -92,7 +92,7 @@ jobs:
             clj-${{ runner.os }}-
 
       - name: Download dependencies
-        run: clojure -P -M:test-unit
+        run: bin/deps-download.sh -M:test-unit
 
       # The runner's exit code folds a namespace LOAD abort into the same 1 as
       # an ordinary red test, and a run that silently dropped namespaces can
@@ -151,6 +151,9 @@ jobs:
       - name: Test-count gate self-test
         run: timeout 60 bin/test-count-floor-test.sh
 
+      - name: Dependency-download retry self-test
+        run: timeout 60 bin/deps-download-test.sh
+
       - name: Signed-push hook self-test
         run: timeout 60 bin/pre-push-signed-test.sh
 
@@ -196,7 +199,7 @@ jobs:
             clj-${{ runner.os }}-
 
       - name: Resolve all dependencies
-        run: clojure -P -M:dev:test
+        run: bin/deps-download.sh -M:dev:test
 
       - name: Print classpath (debug)
         run: clojure -Spath | tr ':' '\n' | head -30
@@ -234,6 +237,13 @@ jobs:
           key: clj-${{ runner.os }}-${{ hashFiles('deps.edn') }}
           restore-keys: |
             clj-${{ runner.os }}-
+
+      # Both loads below find their classpath already computed: the download is
+      # its own step so that only the download is retried, never a load.
+      - name: Download dependencies
+        run: |
+          bin/deps-download.sh -M:mcp
+          bin/deps-download.sh -Sdeps "$(cat starter.deps.edn)" -M:mcp
 
       - name: Load the bare core
         run: clojure -J-Xmx2g -M:mcp -e "(require 'hive-mcp.server.core) (println :core-loaded)"

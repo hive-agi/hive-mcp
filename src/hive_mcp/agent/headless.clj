@@ -20,7 +20,7 @@
 
 (declare dispatch-via-stdin! settle-exit! await-output-settle)
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; ===========================================================================
 ;; Ring Buffer (delegates to hive-mcp.agent.ring-buffer)

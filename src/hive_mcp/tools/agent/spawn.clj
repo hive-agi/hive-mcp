@@ -39,7 +39,7 @@
             [hive-mcp.plan.status :as plan-status]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- resolve-project-scope
   "Resolve effective project-id for a spawned agent via hierarchy."
@@ -657,7 +657,9 @@
    answer the refusal text when another live owner holds it, else nil. The
    claim owner is the spawn's `parent` lineage: the explicit parent when
    given, else the caller (`effective-parent`), so the coordinator that spawns
-   holds the card and its ling works under that claim. `steal_claim` true
+   holds the card and its ling works under that claim. The real caller travels
+   beside it as `:_caller_id`, so the agent that took the card is on record as
+   a holder even when `parent` names another agent. `steal_claim` true
    takes the card over. A claim the card-triple guard refuses (requires not
    met, ruling 20261219140226-1a2c6438 item 7a) refuses the spawn with the
    guard's reason. No card, no owner, or a claim that cannot be checked
@@ -667,6 +669,7 @@
     (when-let [owner (effective-parent params)]
       (let [res (try ((requiring-resolve 'hive-mcp.tools.kanban.events/dispatch-claim!)
                       {:task-id kanban_task_id :owner owner
+                       :_caller_id (request-caller params)
                        :steal-claim? (contains? #{true "true"} steal_claim)})
                      (catch Throwable e
                        (log/debug "kanban claim on spawn failed (non-fatal):" (ex-message e))

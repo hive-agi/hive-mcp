@@ -12,7 +12,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (deftest konserve-version-resolvable-test
   (testing "org.replikativ/konserve is on the classpath as a packaged artifact (pom present)"

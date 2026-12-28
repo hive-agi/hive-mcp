@@ -24,7 +24,7 @@
    Anything else, including nil, strings, vectors and JSON arrays, is not
    failed. No dispatch, no extensions, no logging.
 
-   SPDX-License-Identifier: AGPL-3.0-or-later"
+   SPDX-License-Identifier: LicenseRef-MITNC-1.1"
   (:require [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.string :as str]
@@ -33,7 +33,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn text-body
   "The map a text envelope's :text holds, read as JSON, else as EDN (hive

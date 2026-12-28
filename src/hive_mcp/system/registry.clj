@@ -15,7 +15,7 @@
    of it."
   ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
   ;;
-  ;; SPDX-License-Identifier: AGPL-3.0-or-later
+  ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
   (:require [hive-spi.lifecycle.ports :as ports]
             [hive-spi.lifecycle.registry :as sreg]
             [taoensso.timbre :as log]

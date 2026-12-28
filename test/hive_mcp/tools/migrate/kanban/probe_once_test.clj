@@ -26,7 +26,7 @@
             [hive-spi.memory.stub :as stub]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defrecord CountingScanStore [inner scans]
   ;; A backend store that counts every scan-ids call.

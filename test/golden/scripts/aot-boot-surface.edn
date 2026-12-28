@@ -2,8 +2,13 @@
  :stamp-file "target/boot-classes/.aot-stamp.edn",
  :stamp-under-out-dir? true,
  :protocols-first
- [malli.core
+ [malli.registry
+  malli.core
   hive-addon.protocol
+  propolis.acp.v1.ports
+  hive-weave.broker
+  hive-weave.heap
+  nrepl.transport
   hive-mcp.addons.protocol
   hive-mcp.addons.terminal
   hive-mcp.protocols.vessel],
