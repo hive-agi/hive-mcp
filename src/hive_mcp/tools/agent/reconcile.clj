@@ -437,8 +437,8 @@
                   (await-registry/awaiters reg)))))
 
 (def ^:private backends-bound-ms
-  "How long one status call waits for the headless backends, for all its rows
-   together."
+  "How long one status call waits for the headless backends: one bound for all
+   its rows, not one per row."
   1000)
 
 (defn- held-by-backend-fn
