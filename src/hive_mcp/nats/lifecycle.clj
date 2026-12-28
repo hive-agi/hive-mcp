@@ -9,7 +9,7 @@
    NATS is not connected (when-let guard on the connection atom)."
   ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
   ;;
-  ;; SPDX-License-Identifier: AGPL-3.0-or-later
+  ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
   (:require [hive-mcp.protocols.lifecycle :as lifecycle]
             [hive-mcp.system.registry :as reg]
             [hive-mcp.nats.client :as nats-client]

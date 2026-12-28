@@ -4,7 +4,7 @@
   (:require [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn resolve-config-path
   "The config.edn path for an HIVE_MCP_CONFIG value and a home directory.

@@ -13,7 +13,7 @@
             [hive-test.golden :refer [deftest-golden-fn]]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- temp-dir []
   (.toFile (java.nio.file.Files/createTempDirectory
@@ -106,6 +106,26 @@
 (deftest-golden-fn project-tree-scan-golden
   "test/golden/project/tree-scan.edn"
   scenario)
+
+(deftest a-scan-of-one-root-keeps-the-children-of-the-others
+  (let [one (temp-dir)
+        two (temp-dir)]
+    (try
+      (project! one "." {:project-id "f08-one"})
+      (project! one "kid" {:project-id "f08-one-kid" :parent "f08-one"})
+      (project! two "." {:project-id "f08-two"})
+      (project! two "kid" {:project-id "f08-two-kid" :parent "f08-two"})
+      (with-isolated-state
+        (fn []
+          (tree/scan-project-tree! (.getPath one))
+          (is (= #{"f08-one-kid"} (tree/get-descendant-ids "f08-one")))
+          (tree/scan-project-tree! (.getPath two))
+          (is (= #{"f08-one-kid"} (tree/get-descendant-ids "f08-one")))
+          (is (= #{"f08-two-kid"} (tree/get-descendant-ids "f08-two")))
+          (tree/scan-project-tree! "/no-such-root-f08")
+          (is (= #{"f08-one-kid"} (tree/get-descendant-ids "f08-one"))
+              "a root that is not there takes nothing away")))
+      (finally (rm-rf one) (rm-rf two)))))
 
 (deftest reset-index-empties-everything
   (with-isolated-state

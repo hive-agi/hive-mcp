@@ -12,15 +12,22 @@
             [hive-mcp.tools.kanban.update :as update]
             [hive-mcp.tools.memory.crud :as mem-crud]
             [hive-mcp.tools.memory-kanban :as mk]
-            [hive-mcp.vectordb.kanban-facade :as kanban-facade]))
+            [hive-mcp.vectordb.kanban-facade :as kanban-facade]
+            [hive-mcp.context.request :as req]
+            [hive-mcp.tools.memory.evidence-provenance :as provenance]
+            [hive-mcp.agent.identity :as identity]
+            [hive-system.crypto.ed25519-der :as ed]
+            [hive-mcp.tools.kanban.evidence-seal :as seal]
+            [hive-mcp.tools.kanban.triple-attest :as attest]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private tid "20261208000000-aaaaaaaa")
 
 (defn- card
   "A card fixture. Its `tags` are on record as written by a reviewer, not
-   the claimant (N2: an unattributed evidence tag is no evidence)."
+   the claimant (N2: an unattributed evidence tag is no evidence), signed by
+   the server for this card and tag."
   [status & {:keys [requires establishes sha closed-sha claim tags]}]
   {:id      tid
    :tags    (into ["kanban" status "priority-medium" "scope:project:hive-mcp"] tags)
@@ -30,7 +37,10 @@
               sha         (assoc :sha sha)
               closed-sha  (assoc :closed-sha closed-sha)
               claim       (assoc :claim claim)
-              (seq tags)  (assoc :evidence-by (zipmap tags (repeat "reviewer:9"))))})
+              (seq tags)  (assoc :evidence-by
+                                 (into {} (map (fn [t]
+                                                 [t (attest/sign-slot tid t {:writer "reviewer:9"})]))
+                                       tags)))})
 
 (defn- ports
   "Fake reads: `cards` by id, `evidence` a set of [check sha stamp]."
@@ -41,6 +51,17 @@
                          {:tags [(str "check:" c') (str "sha:" s') (str "stamp:" (name st))]}))})
 
 (def ^:private no-ports (ports {} #{}))
+
+(def ^:private signer (delay (identity/->signer (ed/generate-keypair))))
+
+(clojure.test/use-fixtures :each
+  (fn [f]
+    ;; This suite models already-verified memory facts and server-signed
+    ;; card records; the real signature path is exercised in
+    ;; triple-provenance-test and attest-independence-test.
+    (binding [seal/*signer* (constantly @signer)]
+      (with-redefs [provenance/verified-writer (constantly {:writer "reviewer:9" :verified? true})]
+        (f)))))
 
 (deftest declarations-normalize
   (let [c {:requires ["c1" {:card "c2"} {:check "k" :sha "s"} {"check" "j" "sha" "t" "level" "proven"}]
@@ -99,14 +120,17 @@
   (let [done-dep (card "done" :establishes ["a"] :sha "s9" :tags ["evidence:a@s9"])
         bare-dep (card "done" :establishes ["a"] :sha "s9")
         open-dep (card "doing")]
-    (is (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" done-dep} #{}))))
-    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" bare-dep} #{}))))
+    (is (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" done-dep} #{}) tid)))
+    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" bare-dep} #{}) tid)))
         "a done card without its own evidence does not meet a requirement")
-    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" open-dep} #{})))))
-    (is (not (:requires-met (triple/requires-state {:requires ["missing"]} no-ports))))
-    (is (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "s" :tested]}))))
-    (is (not (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "t" :tested]})))))
-    (is (= {:requires-met true :unmet []} (triple/requires-state {} no-ports)) "no requirement is met")))
+    (is (not (:requires-met (triple/requires-state {:requires ["d"]} (ports {"d" open-dep} #{}) tid))))
+    (is (not (:requires-met (triple/requires-state {:requires ["missing"]} no-ports tid))))
+    (is (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "s" :tested]}) tid)))
+    (is (not (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]} (ports {} #{["k" "t" :tested]}) tid))))
+    (is (not (:requires-met (triple/requires-state {:requires [{:check "k" :sha "s"}]}
+                                                   (ports {} #{["k" "s" :tested]}) nil)))
+        "no card id: the independence judgment cannot be made, so the requirement is not met")
+    (is (= {:requires-met true :unmet []} (triple/requires-state {} no-ports tid)) "no requirement is met")))
 
 (deftest the-switch-is-off-by-default-and-read-from-config
   (let [cfg (fn [v] (fn [svc k & {:keys [default]}]
@@ -188,11 +212,16 @@
         (is (= :declaration (:rule (mk/create-triple-refusal {:requires ["dep"]} {:status "todo"} no-ports)))
             "a required card that does not exist is refused in any status")))))
 
+(defn- as-test-reviewer [f]
+  (req/with-request-context {:identity {:verified? true :caller-id "coordinator:9"
+                                        :session-role :coordinator}}
+    (f)))
+
 (deftest a-one-call-close-reads-the-tags-the-update-writes
   ;; `kanban update new_status=done add_tags=[verdict:pass@<sha>]` in ONE call:
   ;; the guard judges the card as the update leaves it, not as it was.
   (let [entry (card "review" :establishes [{:check "review" :kind :verdict}] :sha "s1")
-        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :_caller_id "reviewer:9"
+        ev    (fn [add rm] [:kanban/update {:task-id tid :new-status "done" :_caller_id "coordinator:9"
                                             :add-tags add :remove-tags rm}])
         run   (fn [e]
                 (update/update-fx {:kanban/entry entry :kanban/project-id "hive-mcp"
@@ -201,10 +230,15 @@
                                   e))]
     (binding [triple/*enabled?* true]
       (testing "the verdict tag added in the same call is the evidence"
-        (let [fx (run (ev ["verdict:pass@s1"] []))]
+        (let [fx (as-test-reviewer #(run (ev ["verdict:pass@s1"] [])))]
           (is (nil? (:kanban/triple-refused fx)))
           (is (= "done" (get-in fx [:kanban/facade-update :payload :content :status])))
           (is (= "s1" (get-in fx [:kanban/facade-update :payload :content :closed-sha])))
+          (is (= {"verdict:pass@s1" {:writer "coordinator:9"}}
+                 (attest/evidence-writers (get-in fx [:kanban/facade-update :payload :content])
+                                          tid)))
+          (is (string? (get-in fx [:kanban/facade-update :payload :content :evidence-by "verdict:pass@s1"]))
+              "the card record is a signed token, not a plain map")
           (is (some #{"verdict:pass@s1"} (get-in fx [:kanban/facade-update :payload :tags])))))
       (testing "a verdict for another sha, or a bare verdict, is still refused"
         (is (= :establishes-evidence (refused (run (ev ["verdict:pass@s2"] [])))))
@@ -232,15 +266,17 @@
                    (fn []
                      (ms/install! (ms/->stub [review]))
                      (binding [triple/*enabled?* on?]
-                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :_caller_id "reviewer:9"
+                       (update/dispatch-update! {:task-id "t9" :new-status "done" :add-tags [tag] :_caller_id "coordinator:9"
                                                  :directory "/tmp/kanban-triple-test"})))))]
-    (let [ok (close true "verdict:pass@s1")]
+    (let [ok (as-test-reviewer #(close true "verdict:pass@s1"))]
       (is (nil? (:error ok)))
       (is (= "s1" (get-in ok [:ok :kanban/facade-update :payload :content :closed-sha]))))
     (is (= :kanban/triple-refused (:error (close true "verdict:pass@s2"))))
     (let [off (close false "verdict:pass@s2")]
       (is (nil? (:error off)) "off, nothing is guarded")
       (is (nil? (get-in off [:ok :kanban/facade-update :payload :content :closed-sha]))))))
+
+
 
 (deftest off-the-guards-change-nothing
   (binding [triple/*enabled?* false]
@@ -264,9 +300,11 @@
                                 :kanban/triple-ctx (triple/ctx-for e ev no-ports)} ev))
           off (events/move-fx {:kanban/entry e :kanban/project-id "hive-mcp" :kanban/claim-ctx {}} ev)
           scrub (fn [fx] (update-in fx [:kanban/facade-update :payload :content]
-                                    dissoc :started :completed :claim))]
+                                    dissoc :started :completed :claim :holders))]
       (is (= (keys off) (keys on)) status)
-      (is (= (scrub off) (scrub on)) status))))
+      (is (= (scrub off) (scrub on)) status)
+      (is (nil? (:holders (get-in off [:kanban/facade-update :payload :content])))
+          "off, no holders list is written"))))
 
 (deftest refusal-reaches-the-boundary-as-an-error
   (let [res (#'events/result-from-fx {:kanban/triple-refused {:refused true :rule :establishes-evidence

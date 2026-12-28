@@ -14,7 +14,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private kanban-dir "src/hive_mcp/tools/kanban")
 
@@ -26,7 +26,8 @@
     hive-mcp.tools.kanban.transitions hive-mcp.tools.kanban.update
     hive-mcp.tools.kanban.list.plan hive-mcp.tools.kanban.list.source
     hive-mcp.tools.kanban.diff hive-mcp.tools.kanban.card-brief
-    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments])
+    hive-mcp.tools.kanban.owner-liveness hive-mcp.tools.kanban.attachments
+    hive-mcp.tools.kanban.handover])
 
 (coverage/deftest-contract-coverage tools-kanban-contracts
   {:paths [kanban-dir]})
@@ -68,8 +69,22 @@
     ;; (phase-agents-param, reset-context-param) live on
     ;; hive-mcp.tools.memory-kanban, which this gate does not walk (it covers
     ;; src/hive_mcp/tools/kanban only); they carry m/=> contracts too.
-    (is (= 221 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
-    (is (= 221 (count (:covered report))))))
+    ;; 227 = 221 + KANBAN-RELEASE-IF-OWNER: handover (release-fx,
+    ;; transfer-fx, register!, dispatch-release!, dispatch-transfer!) and
+    ;; claim strip-claim, public for it
+    ;; 231 = 227 + ATTEST-2 and ATTEST-3: triple-attest caller-of,
+    ;; writer-record, live-lineage?, verified-writer?
+    ;; 243 = 231 + CBC-CARD-TRIPLE-ATTEST-4: holders (Holder, coordinator-id?,
+    ;; agent-key, recorded, with-holders), attest-policy (Record, Question,
+    ;; permits?), evidence-seal (card-domain, memory-domain, max-token-length,
+    ;; seal, unseal), triple-attest rewritten (verified-agent, operator?,
+    ;; lineage, holders-of, claimants, sign-slot, creator-of, evidence-writers,
+    ;; attested, record-writer, writer-record, caller-of, slave-row),
+    ;; triple holders-of/requirement-facts (private) and claim holders-of.
+    ;; 244 = 243 + CBC-CARD-TRIPLE-ATTEST-4 review repairs: attest-policy
+    ;; unreadable-holders (the holders whose lineage cannot be read).
+    (is (= 244 (count (:universe report))) "every public defn of tools/kanban, tools/kanban/list and tools/kanban/diff")
+    (is (= 244 (count (:covered report))))))
 
 (deftest every-tools-kanban-contract-generates-both-sides
   (apply require kanban-nss)

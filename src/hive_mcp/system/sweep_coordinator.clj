@@ -11,7 +11,7 @@
    before subprocess kills (priority 100+) fire."
   ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
   ;;
-  ;; SPDX-License-Identifier: AGPL-3.0-or-later
+  ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
   (:require [hive-mcp.protocols.lifecycle :as lifecycle]
             [hive-mcp.system.registry :as reg]
             [malli.core :as m]

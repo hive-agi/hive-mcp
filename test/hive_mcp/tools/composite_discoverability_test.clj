@@ -13,7 +13,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (deftrifecta-from-schema handler-verb-names composite/handler-verb-names
   {:in  [:maybe [:map-of [:enum :help :land :status :_handler :scan] :int]]

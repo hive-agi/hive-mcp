@@ -8,7 +8,7 @@
    contractual and trivially stubbable for tests.")
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defprotocol IEdgeReader
   "Read-side of the edge store. Scope is optional — when supplied, edges

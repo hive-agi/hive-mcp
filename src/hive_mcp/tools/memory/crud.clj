@@ -9,7 +9,7 @@
             [hive-mcp.tools.memory.crud.content-path :as content-path]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def handle-add
   "Add an entry to project memory with optional KG edge creation. An

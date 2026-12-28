@@ -9,7 +9,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private Stamp
   [:maybe [:enum "2026-01-01T00:00:00Z" "2026-06-01T00:00:00Z" "2026-12-31T23:59:59Z"]])

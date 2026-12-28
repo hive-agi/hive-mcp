@@ -20,7 +20,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private registry
   {"ling-1" {:slave/id "ling-1" :slave/depth 1 :slave/parent "coordinator:t"}

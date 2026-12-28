@@ -11,7 +11,7 @@
             [hive-mcp.tools.memory.crud.query :as q]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private entries
   [{:id "a" :created "2026-05-01T10:00:00-03:00" :updated "2026-05-02T10:00:00-03:00" :tags ["x"]}

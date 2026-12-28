@@ -11,7 +11,7 @@
             [hive-spi.worktree :as wt]
             [hive-spi.worktree.registry :as wreg]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- restore-slot [f]
   (let [had? (wreg/liveness-set?)
