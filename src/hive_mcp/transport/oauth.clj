@@ -235,7 +235,8 @@
   exposure/IGate
   (public-reply [_ {:keys [request-method uri]}]
     (when (and (= :get request-method)
-               (contains? #{authz/well-known-segment (authz/metadata-path (:resource config))} uri))
+               (or (= uri authz/well-known-segment)
+                   (= uri (authz/metadata-path (:resource config)))))
       {:status 200 :body (metadata config)}))
   (refuse [this req]
     (let [{:keys [allowed? status reason] :as decision}

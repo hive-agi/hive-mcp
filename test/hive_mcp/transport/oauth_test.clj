@@ -240,6 +240,14 @@
     (is (= 200 (:status (fetch "/health"))))
     (is (= 404 (:status (fetch "/other"))))))
 
+(deftest a-resource-without-a-path-publishes-its-metadata
+  (let [root   "https://hive.test"
+        server (oauth/resource-server (assoc config :resource root) {:fetch! (constantly nil)})
+        h      (mh/gated-handler (->CountingDispatch (atom [])) server)
+        r      (h {:request-method :get :uri "/.well-known/oauth-protected-resource" :headers {}})]
+    (is (= 200 (:status r)))
+    (is (authz/metadata-for? root (json/read-str (:body r) :key-fn keyword)))))
+
 (deftest a-keyless-realm-is-503-over-http
   (let [r (realm nil)
         _ (reset! (:jwks r) nil)
