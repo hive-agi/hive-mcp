@@ -17,7 +17,7 @@
             [hive-mcp.crystal.wrap-handler :as wrap]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- with-store [store f]
   (let [before (mem-proto/registered-stores)]

@@ -11,7 +11,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private batch-dirs
   (mapv #(str "src/hive_mcp/tools/" %)
@@ -69,8 +69,8 @@
     ;;           collect/headless-run-result, collect/event-from-entries,
     ;;           collect/entries-since, channel/dispatched-at. Each carries
     ;;           an m/=> contract, so covered == universe.
-    (is (= 222 (count (:universe report))) "every public defn of the batch")
-    (is (= 222 (count (:covered report))))))
+    (is (= 225 (count (:universe report))) "every public defn of the batch")
+    (is (= 225 (count (:covered report))))))
 
 (deftest every-m29-contract-generates-both-sides
   (let [nss (set (map (comp symbol namespace)

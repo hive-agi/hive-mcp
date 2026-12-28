@@ -10,11 +10,12 @@
             [hive-mcp.memory.domain :as domain]
             [hive-mcp.memory.reconcile :as reconcile]
             [malli.core :as m]
-            [malli.util :as mu]))
+            [malli.util :as mu]
+            [hive-mcp.tools.memory.supersession :as supersession]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- loose
   "Any value, generated from `shape` (the documented spelling)."
@@ -287,6 +288,7 @@
    [:scope any?]
    [:excluded-tags [:vector any?]]
    [:excludes-source [:enum :none :default :caller]]
+   [:superseded {:optional true} supersession/Report]
    [:warning {:optional true} :string]])
 
 ;; =============================================================================

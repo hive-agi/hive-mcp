@@ -5,7 +5,7 @@
             [hive-mcp.engine.hprof.policy :as policy]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- h
   ([path mtime] (h path mtime 13000000000))

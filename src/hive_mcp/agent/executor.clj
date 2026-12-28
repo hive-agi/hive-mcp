@@ -25,7 +25,7 @@
   (ctx/current-agent-id))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn requires-approval?
   "Check if a tool call requires human approval."
@@ -44,14 +44,15 @@
 
 (defn- grant-refusal
   "The grant gate on the delegation path (headless lings call raw handlers
-   here, outside the route middleware). Keys on the request context's caller
-   id, bound by the loop that runs the ling, never on tool arguments: the
-   model-written `agent_id` is not read. No bound caller = no gate."
-  [tool-name arguments]
-  (when-let [caller (some-> (ctx/current-caller-id) str not-empty)]
-    (when (grant/recorded-grant grant/registry-get-slave caller)
-      (grant/call-refusal (grant/domain) grant/registry-get-slave caller tool-name
-                          (or (get arguments :command) (get arguments "command"))))))
+   here, outside the route middleware). Keys on the CALLER the runner named,
+   else on the request context's caller id, bound by the loop that runs the
+   ling; never on tool arguments: the model-written `agent_id` is not read.
+   No caller = no gate."
+  [tool-name arguments caller]
+  (when-let [caller (or (some-> caller str not-empty)
+                        (some-> (ctx/current-caller-id) str not-empty))]
+    (grant/call-refusal (grant/domain) grant/registry-get-slave caller tool-name
+                        (or (get arguments :command) (get arguments "command")))))
 
 (defn- enum-subdomains
   "The first words of TOOL's multi-word `command` enum entries
@@ -153,7 +154,7 @@
      (warmup/warming-up-result {:elapsed-ms (:elapsed-ms p)
                                 :retry-in-s (:retry-in-s p)})
      (if-let [tool (registry/get-tool tool-name)]
-       (if-let [no (grant-refusal tool-name arguments)]
+       (if-let [no (grant-refusal tool-name arguments caller)]
          (do (log/warn "grant: refused a delegated tool call" {:tool tool-name})
              {:success false :error no})
          (let [run (fn []

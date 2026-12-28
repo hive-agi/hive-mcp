@@ -1,6 +1,6 @@
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (ns openrouter-cache-probe
   "Does a `cache_control` marker survive an OpenAI-compat gateway's tool_result

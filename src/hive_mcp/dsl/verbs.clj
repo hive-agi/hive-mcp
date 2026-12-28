@@ -28,7 +28,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; =============================================================================
 ;; Extension Delegation Helper
@@ -112,7 +112,7 @@
    "b#" #{:scope :include_descendants}
    "m?" #{:type :tags :exclude_tags :scope :duration :limit :verbosity
           :include_descendants :created_after :updated_after}
-   "m/" #{:query :type :scope :limit :exclude_tags :include_descendants}
+   "m/" #{:query :type :scope :limit :exclude_tags :include_descendants :include_superseded}
    "m@" #{:id :ids}
    "p?" #{:verbosity}
    "p/" #{:query :limit :category}})

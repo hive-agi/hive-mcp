@@ -65,7 +65,7 @@
             [hive-spi.log.ports :as log-ports]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; =============================================================================
 ;; Registration
@@ -153,6 +153,12 @@
    is what the log line and the return value were always about.
 
    Returns true.
+
+   NOTE: registering an event REPLACES its interceptor chain, so calling this
+   after the addons mounted would drop the steps they appended. Nothing does:
+   its one caller outside tests is the :hive/events init-key, which starts
+   before :hive/extensions, and a hot reload swaps the handler inside the entry
+   (hive-mcp.hot.registrations). A new caller must remount the addons.
 
    NOTE: this is the ROOT of a two-level fan-out. Several of the delegates carry
    their own `defonce` gate, and a gate at either level is enough to keep the

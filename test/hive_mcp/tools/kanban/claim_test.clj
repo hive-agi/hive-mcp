@@ -7,7 +7,7 @@
             [hive-mcp.tools.kanban.events :as events]
             [hive-mcp.tools.kanban.update :as update]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private tid "20261109000000-34932f81")
 
@@ -33,6 +33,24 @@
   (is (= "coordinator:50571" (claim/owner-key "coordinator:50571")))
   (is (= "ling-a" (claim/owner-key "ling-a")))
   (is (nil? (claim/owner-key "  "))))
+
+(deftest named-coordinators-with-a-common-prefix-are-distinct-owners
+  (let [held {:owner "coordinator:hive-chess" :since "t0"}
+        fx   (move (card "doing" held) "doing" "coordinator:hive-mcp")]
+    (is (= #{:kanban/claim-refused} (set (keys fx))))
+    (is (= (:owner held) (get-in fx [:kanban/claim-refused :holder])))
+    (is (= {:holder-live? true :same-lineage? false}
+           (claim/claim-ctx (card "doing" held) "coordinator:hive-mcp" tid
+                            {:get-slave (constantly nil)
+                             :session-records (constantly [])}))))
+  (is (not (claim/same-session? "coordinator:hive-chess" "coordinator:1234"
+                                [{:session-id "hive-chess-legacy" :pid 1234}]))))
+
+(deftest short-and-full-uuid-spellings-keep-the-same-owner
+  (let [held {:owner "coordinator:618b88f3" :since "t0"}
+        fx   (move (card "doing" held) "doing"
+                   "coordinator:618b88f3-413f-4e0a-9c55-0123456789ab")]
+    (is (= held (written-claim fx)))))
 
 (deftest inprogress-records-owner-and-since
   (let [fx (move (card "todo") "doing" "coordinator:50571")]

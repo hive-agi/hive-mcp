@@ -28,7 +28,7 @@
             [hive-mcp.knowledge-graph.edges.stats :as stats]
             [hive-mcp.knowledge-graph.edges.stats-events]))
 
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 
 ;; =============================================================================
@@ -60,6 +60,8 @@
 
 (def batch-get-edges-from #'batch/batch-get-edges-from)
 (def batch-get-edges-to #'batch/batch-get-edges-to)
+
+(def batch-get-sources #'batch/batch-get-sources)
 (def batch-get-edges-from-with-db #'batch/batch-get-edges-from-with-db)
 (def batch-get-edges-to-with-db #'batch/batch-get-edges-to-with-db)
 (def batch-get-co-accessed #'batch/batch-get-co-accessed)

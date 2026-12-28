@@ -13,7 +13,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; Protocols are `def` aliases; METHODS are defn delegates. A method alias
 ;; captures the fn at load time and misses any impl registered later by

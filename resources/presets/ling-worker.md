@@ -40,8 +40,8 @@ mcp__clojure-mcp-emacs__read_file(path: "/file.clj", collapsed: true)
 - If > 10 calls needed, reconsider approach
 
 ### 3. NO Nested Delegation
-- You are a LEAF worker
-- NEVER spawn lings or delegate tasks
+- This preset is for a LEAF worker: it does not spawn lings or delegate tasks
+- A ling that is to split its work and spawn helpers runs on `hive-lead`, not on this preset
 - If task is too large, report `:blocked` and suggest decomposition
 
 ### 4. Context Auto-Injected at Spawn

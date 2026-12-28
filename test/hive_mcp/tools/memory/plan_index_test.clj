@@ -22,7 +22,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; The port stub and a fresh ephemeral KG store, both restored after each test.
 (use-fixtures :each mem-stub/with-stub-store (iso/with-isolations :kg-conn))

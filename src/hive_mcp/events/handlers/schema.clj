@@ -8,7 +8,7 @@
   (:require [hive-mcp.events.schemas :as es]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def HandlerArgs
   "What an event handler is called with: the coeffects map (a direct call may

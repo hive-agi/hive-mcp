@@ -24,7 +24,7 @@
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.kernel.census :as census]
             [hive-mcp.tools.consolidated.agent :as agent-tool]))
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private spawn-path-files
   "The spawn-path source files the ratchet reads: the agent tool handlers, the

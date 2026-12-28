@@ -11,7 +11,7 @@
             [hive-mcp.recall.golden]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; golden.clj's recall-fault / rank-fault are `(def x #'canary/x)` var aliases:
 ;; calls through them reach the contracted canary fns, and the gate's :paths

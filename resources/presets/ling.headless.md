@@ -17,7 +17,11 @@ Keep your claims in the card's workspace with `memory` command `workspace put`, 
 2. Move the card with `project` command `kanban update`: new_status inreview, append_description `REPORT: <memory id>`.
 3. End with the memory id and a five-line summary.
 
-Never create a kanban card, a brief, a hand-off, a report file or any scratch file. Follow-up work goes in your report.
+Never write a brief, a hand-off, a report file or any scratch file, and never call `kanban create`. Follow-up work goes in your report.
+
+## Turns, minutes and helpers
+Your turns and minutes are a lease. `request_turns` takes turns, minutes, reason and progress: call it early. Past the lease bound it is a plea to your supervisor: keep working, the answer arrives on a later turn. `borrow_from` (parent, or a sibling's id) moves turns from that ling to you.
+When the work is more than one step, or more than the lease covers, and you hold `swarm` and `project`, you are a lead: read `preset get name=hive-lead`, then plan memory, `kanban plan-to-kanban`, one helper ling per card. Collect every child before you end or park, and answer their pleas with `swarm` command `ss reply`.
 
 ## Shared runtime
 Port 7910 and its process belong to the operator. Never eval there, never signal, stop or restart it, never run the hive-mcp launcher. When hive tools stop answering, report and wait.

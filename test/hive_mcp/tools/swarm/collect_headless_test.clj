@@ -9,7 +9,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (defn- emacs-answering
   "Swarm host: the swarm addon is loaded, and every collect answers
@@ -96,6 +96,18 @@
     (is (= "completed" (:status (body resp))))
     (is (= "late" (:result (body resp))))
     (is (= "journal-jvm-poll" (:via (body resp))))))
+
+(deftest an-ended-ling-s-transcript-is-found-through-its-dispatch
+  (testing "no journal entry and no task row: the dispatch record names the transcript"
+    (let [ling    (str "ended-" (random-uuid))
+          task-id (str "task-" ling)
+          ports   {:read     (fn [agent-id] {:ok (if (= ling agent-id) [{:text "final"}] [])})
+                   :report   (fn [_ entries] {:final-text (:text (first entries)) :ending "text"})
+                   :running? (constantly false)
+                   :since-ms nil}]
+      (channel/record-dispatched-task! task-id ling)
+      (is (= {:status "completed" :result "final" :slave-id ling}
+             (collect/headless-run-result task-id ports))))))
 
 (deftest a-journal-chat-point-is-surfaced-for-resume
   (testing "a backend that records chat points puts {:run-id :tip} on the journal event"

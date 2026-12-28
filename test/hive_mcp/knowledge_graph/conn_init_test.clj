@@ -7,7 +7,7 @@
             [hive-mcp.knowledge-graph.conn-init :as ci]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (deftest atom-conn-init-opens-once-single-thread
   (testing "open-fn runs once and result is cached"

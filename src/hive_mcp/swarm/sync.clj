@@ -51,10 +51,11 @@
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
             [hive-spi.addon.headless :as headless]
             [malli.core :as m]
-            [hive-mcp.swarm.bootstrap.protocol :as bp]))
+            [hive-mcp.swarm.bootstrap.protocol :as bp]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 ;; =============================================================================
 ;; State
@@ -157,6 +158,24 @@
 ;; Bootstrap Write-Through (defined here so handlers below can call them)
 ;; =============================================================================
 
+(defn snapshot-fields
+  "Pure: SLAVE-DATA as handed to the bootstrap source, with what only the
+   registry row REG-SLAVE knows: how the ling runs, the card it was spawned
+   for, and its authority (who spawned it, its grant, or the decision that it
+   has none). Without the authority a ling that outlives a restart could not
+   be judged by it."
+  [slave-data reg-slave]
+  (cond-> slave-data
+    (:ling/spawn-mode reg-slave)               (assoc :spawn-mode (:ling/spawn-mode reg-slave))
+    (:slave/process-pid reg-slave)             (assoc :process-pid (:slave/process-pid reg-slave))
+    (some-> (:slave/kanban-task-id reg-slave) str not-empty)
+    (assoc :kanban-task-id (str (:slave/kanban-task-id reg-slave)))
+    (string? (:slave/spawned-by reg-slave))    (assoc :spawned-by (:slave/spawned-by reg-slave))
+    (grant/slave-attr reg-slave)               (assoc :grant (grant/slave-attr reg-slave))
+    (true? (grant/unrestricted-attr reg-slave)) (assoc :unrestricted? true)))
+
+(m/=> snapshot-fields [:=> [:cat :map [:maybe :map]] :map])
+
 (defn- snapshot-slave-write-through!
   "Mirror an in-memory slave write to the durable bootstrap projection.
    Failures never propagate — bootstrap is observability-grade, not
@@ -164,9 +183,7 @@
   [slave-id slave-data]
   (try
     (let [reg-slave (some-> (get-swarm-registry) (proto/get-slave slave-id))
-          enriched  (cond-> slave-data
-                      (:ling/spawn-mode reg-slave)   (assoc :spawn-mode (:ling/spawn-mode reg-slave))
-                      (:slave/process-pid reg-slave) (assoc :process-pid (:slave/process-pid reg-slave)))]
+          enriched  (snapshot-fields slave-data reg-slave)]
       (bootstrap/snapshot-slave! (get-swarm-bootstrap) slave-id enriched))
     (catch Exception e
       (log/warn "Sync: bootstrap snapshot threw for" slave-id ":" (.getMessage e)))))
@@ -562,13 +579,18 @@
    `parent-row?` says the parent already has a registry row; :slave/parent-id
    carries the parent either way. :slave/last-event-at is the row's last
    recorded event (its last snapshot when the source keeps no event time),
-   never the restore time."
+   never the restore time. The spawner, the card it was spawned for, the grant
+   and the decision that there is none come back when the snapshot kept them;
+   a row without the card id is read as one that names no card (attestation
+   then counts it unattributable)."
   [slave parent-row?]
   (let [parent (:parent-id slave)
+        card   (some-> (:kanban-task-id slave) str str/trim not-empty)
         last-event (or (:last-event-at slave) (:snapshot-at slave) (:created-at slave))]
     (cond-> {}
       (:spawn-mode slave) (assoc :ling/spawn-mode (:spawn-mode slave))
       (:process-pid slave) (assoc :slave/process-pid (:process-pid slave))
+      card (assoc :slave/kanban-task-id card)
       (:created-at slave) (assoc :slave/created-at (:created-at slave))
       (:liveness slave) (assoc :slave/liveness (:liveness slave))
       (false? (:alive? slave)) (assoc :slave/alive? false)
@@ -576,7 +598,10 @@
       (:restored-status slave) (assoc :slave/restored-status (keyword (:restored-status slave)))
       last-event (assoc :slave/last-event-at last-event)
       parent (assoc :slave/parent-id parent)
-      (and parent parent-row?) (assoc :slave/parent parent))))
+      (and parent parent-row?) (assoc :slave/parent parent)
+      (string? (:spawned-by slave)) (assoc :slave/spawned-by (:spawned-by slave))
+      (:grant slave) (assoc grant/slave-attr (:grant slave))
+      (true? (:unrestricted? slave)) (assoc grant/unrestricted-attr true))))
 
 (m/=> restore-updates [:=> [:cat bp/SlaveRow :boolean] :map])
 

@@ -23,7 +23,7 @@
    (nil context, unenforced budgets), never throws."
   ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
   ;;
-  ;; SPDX-License-Identifier: AGPL-3.0-or-later
+  ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
   (:require [hive-spi.swarm.ports.agent-context :as spi]
             [hive-mcp.context.request :as ctx]
             [hive-mcp.extensions.soft :as soft]

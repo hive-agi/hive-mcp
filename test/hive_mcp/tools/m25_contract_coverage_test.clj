@@ -10,7 +10,7 @@
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def ^:private top-level-files
   (mapv #(str "src/hive_mcp/tools/" % ".clj")
@@ -68,7 +68,7 @@
     ;; tools.agent.spawn (provider-backend, backend-provider-refusal,
     ;; credential-message, vessel-need, accepted-modes, accepted-mode?,
     ;; admission-verdict, dry-run?): 70 == covered.
-    (is (= 70 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    (is (= 71 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

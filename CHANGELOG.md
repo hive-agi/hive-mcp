@@ -35,7 +35,33 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ## [Unreleased]
 
+### Added
+
+- `kanban release` (`task_id`, `expected_owner`) clears a card's claim, and
+  `kanban transfer` (plus `new_owner`) hands it over in one commit. Both leave
+  the status alone, read the holder under the per-card lock and refuse, naming
+  the present holder, when it is not the expected one. Releasing a card nobody
+  holds answers `released: false`. The lock is per process.
+  (kanban 20261222205215-401020e5)
+- `memory-search.query-template` in config.edn: the template the query of the
+  `memory search` command is shaped with before it is embedded. Absent or
+  `:raw` sends the query as given, as before; `:qwen3-retrieval-v1` puts the
+  retrieval instruction in front of it when the collection's model is a Qwen3
+  embedding model. Stored documents and every other search are untouched. An
+  unknown name is refused by `config set`, and logged and ignored on load.
+- `memory-search.hide-superseded` in config.edn, off by default. When true, the
+  `memory search` command leaves out an entry that a newer entry supersedes
+  (edge `:supersedes`), as long as the newer one is live and in the caller's
+  scope, and fills up to the limit. The answer's `superseded` says how many were
+  left out, or that the graph did not answer and nothing was, and names under
+  `newer-not-shown` each newest entry that is not among the results;
+  `include_superseded=true` shows them. `memory get` and `memory query` do not
+  change.
+
 ### Changed
+
+- The embedding-space id no longer depends on `embeddings.query-template`: a
+  query template changes no stored vector. Ids of stamped collections stay.
 
 - Release 1.20.5: VERSION bump so the release-inputs version gate passes for
   the staging to main promotion that carries main's sync merge.
@@ -47,6 +73,32 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- Inbox mail stays pending when its block does not fit a tool answer. An
+  oversized message is identified by sequence with instructions to recover
+  it whole using `swarm inbox read inbox=… seq=…`. Send receipts point to
+  `swarm inbox status inbox=… seq=…`, which reports this host's attachment
+  evidence, not whether the client displayed the answer.
+- A project scan (every `workflow catchup` of a stale tree runs one) replaced
+  the cached project tree with the projects below its own root. Until the next
+  scan, every parent project outside that root lost its children: `memory
+  query`, a card's workspace and the hivemind messages of child projects were
+  filtered as if the children did not exist. The cached tree is now built from
+  the whole project index and dropped by every write to it.
+  (kanban 20261225210646-6196fc73)
+- A ling with a limited grant could spawn an unrestricted child by naming
+  another agent as `parent`. The child's grant, `max_depth` and `may_spawn`
+  now follow the agent that asked for the spawn (`:slave/spawned-by`), at spawn
+  and at every tool call; `parent` only routes shouts. A ling whose grant or
+  spawner cannot be read is refused with the reason and can still use
+  `hivemind ask`. Coordinators are unaffected. Spawns that do not go through
+  `agent spawn` (`agent dag start`, `swarm spawn`) take the same decision. A
+  ling's name may no longer contain `:` or start with `coordinator`. A client
+  that sets its own agent id (`BB_MCP_AGENT_ID`, `BB_MCP_CLIENT_ID`) and has no
+  registry row can still call tools but can no longer spawn. Keeping the grant
+  of a ling across a host restart needs hive-agent 1.0.67 or later (its boot
+  snapshot stores the new fields) and a restart, not a hot reload; with an older
+  one a restored ling is read as before.
+  (kanban 20261222210523-7aaf290e)
 - `git stage`/`commit`/`batch-commit` when the Emacs bridge is down or racing.
   A fast "bridge entrypoints failed to load" (a load race) is retried once on
   the editor before the op fails over to the git CLI; a slow one, an open
