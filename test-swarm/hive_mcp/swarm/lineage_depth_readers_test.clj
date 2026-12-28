@@ -64,7 +64,7 @@
   (testing "a grandchild whose run ended IS removed, the coordinator stays"
     (ds-lings/add-slave! "ling-ended" {:status :idle :depth 2 :parent "ling-d1"})
     (with-redefs [heard/end-of
-                  (fn [id] (when (= id "ling-ended") {:ended-at 1000 :how :completed}))]
+                  (fn [id] (when (= id "ling-ended") {:ended-at (+ 60000 (System/currentTimeMillis)) :how :completed}))]
       (let [res (json/read-str (:text (agent-lifecycle/handle-cleanup {})) :key-fn keyword)]
         (is (= #{"ling-ended"} (set (:removed-ids res))))
         (is (some? (queries/get-slave "coordinator:t1")))))))

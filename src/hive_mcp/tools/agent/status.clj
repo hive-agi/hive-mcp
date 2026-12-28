@@ -11,7 +11,8 @@
             [hive-spi.addon.headless :as headless]
             [malli.core :as m]
             [hive-mcp.tools.result-bridge :as rb]
-            [hive-mcp.channel.heard-ledger :as heard]))
+            [hive-mcp.channel.heard-ledger :as heard]
+            [hive-mcp.tools.agent.reconcile :as reconcile]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -67,35 +68,32 @@
        (headless/headless-status backend {:id (:slave/id row)} nil)))))
 
 (defn- with-hidden
-  "ANSWER with the rows left out of it (dead orphans, rows whose run has a
-   recorded end) counted and named under :hidden, so \"none\" and \"hidden\"
-   read differently; unchanged when none was."
+  "ANSWER with the editor rows left out of it (`helpers/split-elisp-lings`)
+   counted and named under :hidden, so \"none\" and \"hidden\" read
+   differently; unchanged when none was."
   [answer hidden]
   (cond-> answer
     (seq hidden)
     (assoc :hidden {:count (count hidden)
                     :ids   (mapv :slave/id hidden)
-                    :note  "rows with a recorded end of their run or no live agent known behind them; include_stale=true lists them"})))
+                    :note  "rows whose run ended or went on under a later name, or with no live agent known behind them; include_stale=true lists them"})))
 
 (defn- ended-message
-  "The answer for an agent_id whose run has a recorded end (G4): it says
-   that the run ended, how and when, and never \"Agent not found\". nil when
-   no end is recorded for the id."
+  "The answer for an agent_id without a registry row whose run ended, by the
+   rule of the list (`reconcile/ended-row?`): that it ended, how and when.
+   nil when that rule does not say so."
   [id]
-  (when-let [e (heard/end-of id)]
-    (let [how (when (keyword? (:how e)) (name (:how e)))
-          at  (when (:ended-at e)
-                (str (java.time.Instant/ofEpochMilli (long (:ended-at e)))))]
-      (str "Agent " id " ended"
-           (when how (str " (" how ")"))
-           (when at (str " at " at))
+  (when-let [{:keys [how ended-at]} (heard/end-of id)]
+    (when (reconcile/ended-row? (reconcile/live-evidence) {:slave/id id})
+      (str "Agent " id " ended (" (name how) ") at "
+           (java.time.Instant/ofEpochMilli ended-at)
            "; include_stale=true lists its row if it is an editor row"))))
 
 (defn handle-status
   "Get agent status, optionally filtered by agent_id, type, or project_id.
    Stale/zombie rows, and orphan rows with no live agent behind them, are
-   hidden by default; pass include_stale=true for diagnostics. A row is
-   hidden only on a recorded end of its run or when it is a dead orphan.
+   hidden by default; pass include_stale=true for diagnostics. An editor row
+   is hidden for the reasons `reconcile/reconcile-split` names.
 
    An agent_id whose run has a recorded end answers that the run ended, how
    and when, not \"Agent not found\".

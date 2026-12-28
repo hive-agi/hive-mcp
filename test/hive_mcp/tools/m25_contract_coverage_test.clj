@@ -73,7 +73,9 @@
     ;; + ended-row? and mark-unconfirmed (reconcile.clj, with their m/=>
     ;; contracts; a row is hidden only on a recorded end of its run, and the
     ;; unconfirmed mark and age of a silent row nothing knows): 75.
-    (is (= 75 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; - lifecycle/backed-status?, read by nothing since cleanup goes by the
+    ;; recorded end: 74.
+    (is (= 74 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

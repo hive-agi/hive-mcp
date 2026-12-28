@@ -9,7 +9,10 @@
             [hive-spi.addon.headless :as headless]
             [hive-mcp.tools.agent.status :as status]
             [hive-mcp.channel.heard-ledger :as heard]
-            [clojure.data.json :as json]))
+            [clojure.data.json :as json]
+            [hive-spi.editor.services :as svc]
+            [hive-mcp.tools.swarm.core :as swarm-core]
+            [clojure.string :as str]))
 
 (use-fixtures :each (fn [t] (heard/reset-ledger!) (t) (heard/reset-ledger!)))
 
@@ -135,7 +138,7 @@
 (defn- editor-row
   [id & {:as m}]
   (merge {:slave/id id :slave/name id :slave/status :working :slave/depth 1
-          :slave/cwd nil :slave/project-id nil :slave/presets nil :slave/buffer nil}
+          :slave/cwd nil :slave/project-id nil :slave/presets nil}
          m))
 
 (defn- stub-backend
@@ -177,18 +180,25 @@
 (deftest a-tmux-ling-is-listed-not-hidden
   (let [id    "tmux-ling"
         row   (editor-row id :slave/status :idle :ling/spawn-mode "tmux"
+                          :slave/created-at (minutes-ago 45)
                           :slave/last-active-at (minutes-ago 31))
         known (stub-backend (constantly nil))]
     (with-terminal true
       (fn []
+        (heard/record! {:agent-id id :event-type :completed :data {:termination :completed}}
+                       (minutes-ago 60))
         (is (= [id] (kept-over {:a known} [row]))
-            "a terminal-mode ling the headless backends do not know stays listed")
+            "the end recorded for its predecessor does not hide it")
         (testing "and it never carries the unconfirmed mark"
           (let [probe (assoc (reconcile/->known-agents [] [] {})
                              :loop-fn (constantly :none)
                              :sign-age-fn (constantly (inc reconcile/silence-bound-ms)))]
-            (is (empty? (filter :slave/unconfirmed?
-                                (reconcile/reconcile probe [row] {}))))))))))
+            (with-redefs [headless-registry/registered-headless (constantly #{:tmux :stub})]
+              (is (empty? (filter :slave/unconfirmed? (reconcile/reconcile probe [row] {})))
+                  "a mode both registries know is a terminal mode")
+              (is (= [true] (map :slave/unconfirmed?
+                                 (reconcile/reconcile probe [(assoc row :ling/spawn-mode "stub")] {})))
+                  "the same row on a headless mode is marked"))))))))
 
 (deftest a-parked-ling-is-listed-not-hidden
   (let [id  "parked-ling"
@@ -204,16 +214,23 @@
 
 (deftest a-coordinator-session-is-listed-not-hidden
   (let [id    "coordinator:89918cd6"
-        row   (editor-row id :slave/status :working :ling/spawn-mode "stub")
-        known (stub-backend (constantly nil))]
-    (heard/record! {:agent-id id :event-type :progress} (minutes-ago 67))
-    (with-redefs [queries/get-all-slaves (constantly [])
-                  headless-registry/registered-headless (constantly #{:stub})
-                  headless-registry/get-headless-backend (constantly known)]
-      (let [ev (reconcile/live-evidence)]
-        (is (= [id] (mapv :slave/id (reconcile/reconcile ev [row] {}))))
-        (testing "a coordinator never gets the unconfirmed mark"
-          (is (empty? (filter :slave/unconfirmed? (reconcile/reconcile ev [row] {})))))))))
+        rows  [(editor-row id :ling/spawn-mode "stub") (editor-row "a-ling" :ling/spawn-mode "stub")]
+        known (stub-backend (constantly nil))
+        reconciled (fn []
+                     (with-redefs [queries/get-all-slaves (constantly [])
+                                   headless-registry/registered-headless (constantly #{:stub})
+                                   headless-registry/get-headless-backend (constantly known)]
+                       (reconcile/reconcile (reconcile/live-evidence) rows {})))]
+    (testing "a recorded end hides the ling and never the coordinator"
+      (doseq [{sid :slave/id} rows]
+        (heard/record! {:agent-id sid :event-type :completed :data {:termination :completed}}
+                       (minutes-ago 67)))
+      (is (= [id] (mapv :slave/id (reconciled)))))
+    (testing "silence marks the ling and never the coordinator"
+      (doseq [{sid :slave/id} rows]
+        (heard/record! {:agent-id sid :event-type :progress} (minutes-ago 67)))
+      (is (= [[id nil] ["a-ling" true]]
+             (mapv (juxt :slave/id :slave/unconfirmed?) (reconciled)))))))
 
 (deftest an-id-used-again-after-its-end-is-listed-again
   (let [id  "reused-id"
@@ -245,7 +262,7 @@
     (testing "no end recorded, no hiding, however long the silence"
       (is (= [id] (mapv :slave/id (reconcile/reconcile (reconcile/->known-agents [] []) [row] {})))))))
 
-(deftest only-a-known-silent-headless-row-carries-the-unconfirmed-mark
+(deftest only-a-known-silent-row-carries-the-unconfirmed-mark
   (let [silent (editor-row "es22-mem-o-wg6" :ling/spawn-mode "stub" :slave/status :idle)
         fresh  (editor-row "fresh-ling" :ling/spawn-mode "stub")
         probe  (fn [loop]
@@ -254,7 +271,8 @@
                         :sign-age-fn (fn [id]
                                        (if (= id "es22-mem-o-wg6")
                                          (inc reconcile/silence-bound-ms)
-                                         1000))))]
+                                         1000))))
+        marks  (fn [probe row] (mapv :slave/unconfirmed? (reconcile/reconcile probe [row] {})))]
     (with-redefs [headless-registry/registered-headless (constantly #{:stub})
                   terminal-registry/registered-terminals (constantly #{})]
       (let [out (reconcile/reconcile (probe :none) [silent fresh] {})]
@@ -262,18 +280,15 @@
         (is (nil? (:slave/unconfirmed? (first out))))
         (is (true? (:slave/unconfirmed? (second out))))
         (is (= (inc reconcile/silence-bound-ms) (:slave/silence-age-ms (second out)))))
-      (testing "a backend that holds it keeps the mark off"
-        (is (empty? (filter :slave/unconfirmed? (reconcile/reconcile (probe :held) [silent] {})))))
-      (testing "a live awaiter keeps the mark off"
-        (let [p (assoc (probe :none) :awaiter-ids #{"es22-mem-o-wg6"})]
-          (is (empty? (filter :slave/unconfirmed? (reconcile/reconcile p [silent] {}))))))
-      (testing "a row with no registered headless spawn mode is never marked"
-        (is (empty? (filter :slave/unconfirmed?
-                            (reconcile/reconcile (probe :none) [(dissoc silent :ling/spawn-mode)] {})))))
-      (testing "a terminal-mode row is never marked, however silent"
-        (is (empty? (filter :slave/unconfirmed?
-                            (reconcile/reconcile (probe :none)
-                                                 [(assoc silent :ling/spawn-mode "tmux")] {}))))))))
+      (is (= [nil] (marks (probe :held) silent)) "a backend holds it")
+      (is (= [nil] (marks (probe :unknown) silent)) "no backend could answer")
+      (is (= [nil] (marks (assoc (probe :none) :awaiter-ids #{"es22-mem-o-wg6"}) silent)) "a live awaiter")
+      (is (= [nil] (marks (probe :none) (assoc silent :slave/status :parked))) "a parked row")
+      (is (= [nil] (marks (probe :none) (assoc silent :ling/spawn-mode "tmux")))
+          "a known mode that is no registered headless backend")
+      (is (= [true] (marks (probe :none) (dissoc silent :ling/spawn-mode))) "a mode nobody knows")
+      (is (= [true] (marks (probe :none) (assoc silent :ling/spawn-mode "headless")))
+          "the abstract mode names no backend"))))
 
 (deftest an-unreadable-registry-is-not-an-empty-one
   (heard/record! {:agent-id "es22-mem-o-wg6" :event-type :progress} (minutes-ago 90))
@@ -298,6 +313,89 @@
           (is (= ["fix"] (mapv :slave/id out)))
           (is (nil? (:slave/unconfirmed? (first out)))
               "the name collision of the other row never hides or marks fix"))))))
+
+(deftest the-name-of-a-retired-row-never-stands-for-a-live-id
+  (let [live    {:slave/id "fix" :slave/name "fix" :slave/status :working :slave/alive? true}
+        retired {:slave/id "swarm-fix-1" :slave/name "fix" :slave/status :zombie :slave/alive? false}
+        statuses (fn [registry row]
+                   (with-redefs [queries/get-all-slaves (constantly registry)
+                                 headless-registry/registered-headless (constantly #{})]
+                     (mapv :slave/status (reconcile/reconcile (reconcile/live-evidence) [row] {}))))]
+    (doseq [registry [[live retired] [retired live]]]
+      (is (= [:working] (statuses registry (editor-row "fix"))))
+      (is (= [:working] (statuses (mapv #(if (= % retired) (assoc % :slave/name "old") %) registry)
+                                  (editor-row "fix" :slave/name "old")))
+          "nor does the editor's own name for the row"))
+    (is (= [:orphaned] (statuses [retired] (editor-row "fix")))
+        "with no live row the retired one still answers for its name")))
+
+(defn- marked-from-editor
+  "{id marked?} of the rows the status merge keeps when the editor's list-lings
+   answers `lings` ([id spawn-mode] pairs) as JSON, over the stale `registry`
+   rows. `asked` collects the ids the one headless backend, :stub, is asked for."
+  [lings registry asked]
+  (with-redefs [swarm-core/swarm-addon-available? (constantly true)
+                svc/invoke (fn [& _]
+                             {:success true
+                              :result (json/write-str
+                                       (for [[id mode] lings]
+                                         {:slave-id id :name id :presets nil :cwd nil
+                                          :status "working" :spawn-mode mode :buffer nil}))})
+                queries/get-all-slaves (constantly registry)
+                reconcile/live-awaiter-ids (constantly #{"waiting"})
+                headless-registry/registered-headless (constantly #{:stub})
+                headless-registry/get-headless-backend
+                {:stub (stub-backend (fn [id] (swap! asked conj id) nil))}
+                terminal-registry/registered-terminals (constantly #{:vterm :tmux})]
+    (into {} (map (juxt :slave/id (comp boolean :slave/unconfirmed?)))
+          (helpers/merge-with-elisp-lings []))))
+
+(deftest the-mark-works-on-the-raw-answer-of-the-editor
+  (let [lings    [["stale-headless" "headless"] ["nobody-knows" "headless"] ["no-mode" nil]
+                  ["coordinator:abc" "headless"] ["waiting" "headless"] ["parked" "headless"]
+                  ["in-tmux" "headless"] ["in-vterm" "vterm"] ["fresh" "headless"]]
+        registry [{:slave/id "stale-headless" :ling/spawn-mode :stub :slave/status :idle}
+                  {:slave/id "parked" :ling/spawn-mode :stub :slave/status :parked}
+                  {:slave/id "in-tmux" :ling/spawn-mode :tmux :slave/status :idle}]
+        asked    (atom [])]
+    (doseq [[id] lings]
+      (heard/record! {:agent-id id :event-type :progress} (minutes-ago (if (= id "fresh") 1 40))))
+    (is (= {"stale-headless" true "nobody-knows" true "no-mode" true
+            "coordinator:abc" false "waiting" false "parked" false
+            "in-tmux" false "in-vterm" false "fresh" false}
+           (marked-from-editor lings registry asked)))
+    (is (= #{"stale-headless" "nobody-knows" "no-mode"} (set @asked))
+        "a backend is asked only for a row that could get the mark")))
+
+(deftest an-id-never-heard-is-silent-since-the-ledger-began
+  (let [marked? (fn [since]
+                  (with-redefs-fn {(ns-resolve 'hive-mcp.channel.heard-ledger 'listening-since) since}
+                    #(get (marked-from-editor [["unheard" "headless"]] [] (atom [])) "unheard")))]
+    (is (true? (marked? (minutes-ago 31))))
+    (is (false? (marked? (minutes-ago 29))))))
+
+(deftest all-backend-questions-of-one-status-call-share-one-bound
+  (let [rows   (mapv #(editor-row (str "ghost-" %) :ling/spawn-mode "stub") (range 12))
+        ages   (atom {})
+        answer (promise)
+        start  (System/currentTimeMillis)]
+    (doseq [{id :slave/id} rows]
+      (heard/record! {:agent-id id :event-type :progress} (minutes-ago 40)))
+    (with-redefs [queries/get-all-slaves (constantly [])
+                  headless-registry/registered-headless (constantly #{:stub})
+                  headless-registry/get-headless-backend
+                  (constantly (stub-backend (fn [_] @answer)))]
+      (let [ev  (reconcile/live-evidence)
+            age (:sign-age-fn ev)
+            out (try
+                  (reconcile/reconcile
+                   (assoc ev :sign-age-fn (fn [id] (swap! ages update id (fnil inc 0)) (age id)))
+                   rows {})
+                  (finally (deliver answer nil)))]
+        (is (= (mapv :slave/id rows) (mapv :slave/id out)))
+        (is (not-any? :slave/unconfirmed? out) "no answer in time, no mark")
+        (is (< (- (System/currentTimeMillis) start) 3000) "12 rows at 500 ms each took 6 s")
+        (is (= #{1} (set (vals @ages))) "the age is computed once per row")))))
 
 (defn- status-response
   [{:keys [fresh stale backends rows]} params]
@@ -341,6 +439,16 @@
         (is (not (contains? all :hidden)))))
     (testing "unknown id is still not found"
       (is (re-find #"Agent not found" (str (:text (status-response world {:agent_id "nope"}))))))))
+
+(deftest an-id-the-list-keeps-is-never-said-to-have-ended
+  (let [ids   ["coordinator:abc" "waiting" "a-ling"]
+        text  (fn [id] (str (:text (status-response {:rows []} {:agent_id id}))))]
+    (doseq [id ids]
+      (heard/record! {:agent-id id :event-type :completed :data {:termination :completed}}
+                     (minutes-ago 30)))
+    (with-redefs [reconcile/live-awaiter-ids (constantly #{"waiting"})]
+      (is (= {"coordinator:abc" false "waiting" false "a-ling" true}
+             (into {} (map (juxt identity #(str/includes? (text %) " ended "))) ids))))))
 
 (deftest status-marks-a-silent-unknown-row-unconfirmed-after-the-others
   (let [silent (editor-row "ghost-row" :ling/spawn-mode "stub" :slave/status :idle)

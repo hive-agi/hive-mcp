@@ -16,9 +16,8 @@
   (fanout/fanout! {:agent-id "local" :event-type :progress :via :local-origin})
   (fanout/fanout! {:agent-id "remote" :event-type :progress :via :nats-inbound})
   (fanout/fanout! {:event-type :progress})
-  (is (false? (:remote? (heard/last-heard "local"))))
-  (is (true? (:remote? (heard/last-heard "remote"))))
-  (is (< (- (System/currentTimeMillis) (:at (heard/last-heard "local"))) 60000))
+  (doseq [id ["local" "remote"]]
+    (is (< (- (System/currentTimeMillis) (:at (heard/last-heard id))) 60000) id))
   (is (nil? (heard/last-heard "never")))
   (is (nil? (heard/last-heard ""))))
 
@@ -27,22 +26,15 @@
   (heard/record! {:agent-id "a" :event-type :progress} 90000000)
   (is (= 90000000 (:at (heard/last-heard "a")))))
 
-(deftest an-id-once-heard-over-the-backbone-stays-remote
-  (heard/record! {:agent-id "a" :event-type :progress :via :nats-inbound} 1)
-  (heard/record! {:agent-id "a" :event-type :progress :via :local-origin} 2)
-  (is (true? (:remote? (heard/last-heard "a")))))
-
 (deftest past-the-limit-the-id-heard-longest-ago-is-forgotten
-  (let [hear @#'heard/hear]
-    (is (= #{"a" "c"}
-           (set (keys (-> {}
-                          (hear "a" 1 false nil false 2)
-                          (hear "b" 2 false nil false 2)
-                          (hear "a" 3 false nil false 2)
-                          (hear "c" 4 false nil false 2))))))))
+  (with-redefs [heard/max-ids 2]
+    (doseq [[id at] [["a" 1] ["b" 2] ["a" 3] ["c" 4]]]
+      (heard/record! {:agent-id id :event-type :progress} at))
+    (is (= {"a" 3 "b" nil "c" 4}
+           (into {} (map (juxt identity (comp :at heard/last-heard))) ["a" "b" "c"])))))
 
 (deftest a-terminal-exit-records-the-end-of-the-run
-  (doseq [etype [:completed :truncated :error :context-death :aborted]]
+  (doseq [etype [:completed :truncated :error :context-death :aborted :killed]]
     (heard/reset-ledger!)
     (heard/record! {:agent-id "a" :event-type etype :data {:termination etype}} 100)
     (is (= {:ended-at 100 :how etype} (heard/end-of "a")) (name etype))))
@@ -57,10 +49,32 @@
   (heard/record! {:agent-id "a" :event-type :completed} 300)
   (is (nil? (heard/end-of "a")) "a terminal shout without :termination is no exit"))
 
-(deftest a-later-start-clears-the-recorded-end
-  (heard/record! {:agent-id "a" :event-type :completed :data {:termination :completed}} 100)
-  (is (= 100 (:ended-at (heard/end-of "a"))))
-  (heard/record! {:agent-id "a" :event-type :progress} 150)
-  (is (= 100 (:ended-at (heard/end-of "a"))) "progress keeps the recorded end")
-  (heard/record! {:agent-id "a" :event-type :started} 200)
-  (is (nil? (heard/end-of "a")) "a new start clears the end"))
+(deftest the-end-of-another-run-is-no-end-of-this-one
+  (let [start (fn [run] {:agent-id "a" :event-type :started :data (when run {:run-id run})})
+        end   (fn [run] {:agent-id "a" :event-type :completed
+                         :data (cond-> {:termination :completed} run (assoc :run-id run))})
+        ended-after (fn [& events]
+                      (heard/reset-ledger!)
+                      (doseq [[at event] (map-indexed vector events)] (heard/record! event at))
+                      (some? (heard/end-of "a")))]
+    (is (not (ended-after (start "r1") (start "r2") (end "r1")))
+        "the late end of the predecessor")
+    (is (not (ended-after (start "r2") {:agent-id "a" :event-type :progress} (end "r1")))
+        "the run of the last start is remembered over other events")
+    (is (ended-after (start "r2") (end "r2")))
+    (is (ended-after (start "r2") (end "r2") (end "r1")) "nor does it erase the end of this one")
+    (is (ended-after (start "r2") (end nil)) "an end that names no run")
+    (is (ended-after (start nil) (end "r1")) "a start that named no run")
+    (is (ended-after (start "r1") (start nil) (end "r2")) "a new start forgets the old run")))
+
+(deftest whatever-is-heard-after-an-end-erases-it
+  (doseq [event [{:event-type :started}
+                 {:event-type :progress}
+                 {:event-type :parked :data {:termination :parked}}
+                 {:event-type :completed :deliberate? true :data {:termination :completed}}
+                 {:event-type :completed}]]
+    (heard/reset-ledger!)
+    (heard/record! {:agent-id "a" :event-type :completed :data {:termination :completed}} 100)
+    (is (= 100 (:ended-at (heard/end-of "a"))))
+    (heard/record! (assoc event :agent-id "a") 150)
+    (is (nil? (heard/end-of "a")) (str "a ling that speaks is alive: " event))))

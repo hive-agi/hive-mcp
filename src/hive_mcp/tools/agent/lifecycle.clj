@@ -55,22 +55,6 @@
   [slave-id]
   (:success (svc/invoke :vessel :dispatch {:op :swarm/kill :slave-id slave-id} 5000)))
 
-(def ^:private terminal-headless-statuses
-  "Headless statuses that mean the ling's loop is gone for good. Every other
-   status a backend answers (:running, :idle, :aborting -- a loop told to
-   stop that is still finishing its turn -- or any status a backend adds)
-   means something in this JVM still holds the ling, so cleanup keeps it.
-   A destructive sweep treats the unknown as alive."
-  #{:done :error :killed :dead :terminated :exited})
-
-(defn backed-status?
-  "Pure: true when a headless backend's STATUS for a ling means its loop
-   still exists. nil (the backend does not know the id) is not backed; a
-   terminal status is not backed; anything else, :aborting included, is."
-  [status]
-  (boolean (and (some? status)
-                (not (contains? terminal-headless-statuses (keyword status))))))
-
 (defn- orphan-ling-ids
   "The ling rows of DS-AGENTS whose run has a recorded END (G10): ONE rule
    with and without an editor answering. A row goes only when its end is
@@ -381,8 +365,6 @@
 (m/=> handle-interrupt LifecycleHandler)
 
 (m/=> handle-cleanup [:=> [:cat :any] rb/McpResponse])
-
-(m/=> backed-status? [:=> [:cat [:maybe [:or :keyword :string]]] :boolean])
 
 (m/=> handle-claims LifecycleHandler)
 

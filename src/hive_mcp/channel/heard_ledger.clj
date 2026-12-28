@@ -5,11 +5,12 @@
    delivers it, shouts made in this process and shouts that arrive over the
    backbone alike. An id the ledger does not hold is unknown, never dead.
 
-   A row is hidden only on a recorded END of its run: a terminal exit of that
-   id (:completed :truncated :error :context-death :aborted) that is not a
-   deliberate mid-run shout and not a :parked end. A later start of the same
-   id (:started) clears the end, so an id used again after its end is live
-   again. Nothing else clears or records an end: silence is not an end."
+   An END is a terminal exit (`ending-events`) whose :data carries a
+   :termination other than :parked, and that is not a :deliberate? shout. It
+   is stamped with the time it arrived here. An end that names another run
+   (:run-id in :data) than the last start did is the late end of a
+   predecessor and changes nothing. Whatever else is heard of an id erases
+   its recorded end: a ling that speaks is alive."
   (:require [clojure.string :as str]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -23,21 +24,20 @@
 (def ending-events
   "Terminal exit event types that END a run. :parked is not one: a parked run
    is resumed at its chat-point tip."
-  #{:completed :truncated :error :context-death :aborted})
+  #{:completed :truncated :error :context-death :aborted :killed})
 
 (def End
   "The recorded end of a run: when (epoch ms) and how (the terminal event)."
   [:map [:ended-at :int] [:how :keyword]])
 
 (def Heard
-  "The last time an id was heard (epoch ms). `:remote?` stays true once the id
-   was heard over the backbone: it runs in another process, whose shouts can
-   be lost on the way. `:end` is the recorded end of its last run, absent
-   while none is recorded."
+  "The last time an id was heard (epoch ms). `:run-id` is the run its last
+   start named, absent when it named none. `:end` is the recorded end of its
+   last run, absent while none is recorded."
   [:map
    [:at :int]
-   [:remote? :boolean]
-   [:end {:optional true} [:maybe End]]])
+   [:run-id {:optional true} :string]
+   [:end {:optional true} End]])
 
 (def Ledger
   "agent id -> Heard."
@@ -54,52 +54,70 @@
   [{:keys [event-type event_type]}]
   (kw (or event-type event_type)))
 
+(defn- event-datum
+  "The value of `k` in the :data of `event`, under a keyword or string key."
+  [event k]
+  (let [data (:data event)]
+    (when (map? data)
+      (or (get data k) (get data (name k))))))
+
 (defn- end-of-event
-  "The End `event` records, or nil when it records none. A terminal exit is
-   an event of `ending-events` carrying :termination in its :data and not
-   marked :deliberate? (a ling that shouts \"completed\" mid-run must not end
-   itself). A :parked end is not an end."
+  "How `event` ends the run of its sender, or nil when it does not: a
+   terminal exit carries :termination in its :data and is not :deliberate? (a
+   ling that shouts \"completed\" mid-run must not end itself)."
   [event]
   (let [etype (event-type event)
-        data  (:data event)
-        term  (when (map? data) (kw (or (:termination data) (get data "termination"))))]
+        term  (kw (event-datum event :termination))]
     (when (and (contains? ending-events etype)
                (not (:deliberate? event))
                (some? term)
                (not= :parked term))
-      {:how etype})))
+      etype)))
+
+(defn- heard-after
+  "The Heard entry of an id after `event`, heard at `now`, from its entry
+   `old` (nil when unknown). Pure."
+  [old event now]
+  (let [run     (some-> (event-datum event :run-id) str not-empty)
+        started (:run-id old)
+        how     (end-of-event event)]
+    (cond
+      (= :started (event-type event))
+      (cond-> {:at now} run (assoc :run-id run))
+
+      (and how run started (not= run started))
+      old
+
+      :else
+      (cond-> {:at now}
+        started (assoc :run-id started)
+        how     (assoc :end {:ended-at now :how how})))))
 
 (defn- hear
-  "`ledger` with `id` heard at `now`, holding at most `limit` ids. `end` (an
-   End or nil) records the end of its run; `clear?` drops any recorded end
-   (a new start of the id). Pure."
-  [ledger id now remote? end clear? limit]
-  (let [old     (get ledger id)
-        base    {:at now :remote? (boolean (or remote? (:remote? old)))}
-        entry   (cond
-                  clear?     base
-                  (some? end) (assoc base :end end)
-                  (:end old) (assoc base :end (:end old))
-                  :else      base)
-        ledger' (assoc ledger id entry)]
+  "`ledger` with the `event` of `id` heard at `now`, holding at most `limit`
+   ids. Pure."
+  [ledger id event now limit]
+  (let [ledger' (update ledger id heard-after event now)]
     (if (> (count ledger') limit)
       (dissoc ledger' (key (apply min-key (comp :at val) ledger')))
       ledger')))
 
 (defonce ^:private ledger (atom {}))
 
+(defonce ^{:doc "When this process began to record (epoch ms). An id it has never heard has
+   been silent at least since then."}
+  listening-since
+  (System/currentTimeMillis))
+
 (defn record!
-  "Record that the sender of the delivery `event` was heard (at `now`). A
-   :started event clears the end recorded for the id; a terminal exit records
-   the end of its run. An event that names no agent is ignored."
+  "Record that the sender of the delivery `event` was heard (at `now`), and
+   the end of its run when `event` is one (ns docstring). An event that names
+   no agent is ignored."
   ([event] (record! event (System/currentTimeMillis)))
-  ([{:keys [agent-id via] :as event} now]
+  ([{:keys [agent-id] :as event} now]
    (let [id (str agent-id)]
      (when-not (str/blank? id)
-       (let [etype   (event-type event)
-             started? (= :started etype)
-             end      (when-let [e (end-of-event event)] (assoc e :ended-at now))]
-         (swap! ledger hear id now (= :nats-inbound via) end started? max-ids))))
+       (swap! ledger hear id event now max-ids)))
    nil))
 
 (m/=> record! [:function

@@ -17,7 +17,9 @@
             [hive-mcp.swarm.registry :as registry]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
             [hive-spi.addon.headless :as headless]
-            [hive-spi.editor.services :as svc]))
+            [hive-spi.editor.services :as svc]
+            [hive-mcp.channel.heard-ledger :as heard]
+            [hive-mcp.tools.agent.reconcile :as reconcile]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -184,10 +186,22 @@
       (is (empty? removed)
           "no recorded end, nothing removed: the editor is not the judge without one"))))
 
-(deftest backed-status-treats-the-unknown-as-alive
-  (is (true? (lifecycle/backed-status? :aborting)))
-  (is (true? (lifecycle/backed-status? :idle)))
-  (is (true? (lifecycle/backed-status? :some-new-status)))
-  (is (false? (lifecycle/backed-status? :done)))
-  (is (false? (lifecycle/backed-status? :killed)))
-  (is (false? (lifecycle/backed-status? nil))))
+(deftest cleanup-removes-an-ended-row-and-names-it
+  (let [row     (fn [id & {:as m}] (merge {:slave/id id :slave/depth 1 :slave/status :idle} m))
+        rows    [(row "ended") (row "no-end") (row "waiting") (row "coordinator:abc")
+                 (row "parked" :slave/status :parked)]
+        removed (atom [])]
+    (try
+      (doseq [id ["ended" "waiting" "coordinator:abc" "parked"]]
+        (heard/record! {:agent-id id :event-type :completed :data {:termination :completed}}))
+      (doseq [editor [nil [] rows]]
+        (reset! removed [])
+        (with-redefs [queries/get-all-slaves     (constantly rows)
+                      helpers/query-elisp-lings  (constantly editor)
+                      reconcile/live-awaiter-ids (constantly #{"waiting"})
+                      registry/remove-slave!     #(swap! removed conj %)]
+          (let [resp (body (lifecycle/handle-cleanup {}))]
+            (is (= ["ended"] @removed) "never a parked ling, a live awaiter or a coordinator")
+            (is (= ["ended"] (:removed-ids resp)))
+            (is (= 1 (:orphans-removed resp))))))
+      (finally (heard/reset-ledger!)))))

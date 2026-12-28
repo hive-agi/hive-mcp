@@ -77,9 +77,8 @@
    while an empty sequence means a successful, empty membership query.
    The vessel is asked only when one is registered (`swarm-core/vessel-registered?`),
    so a headless host with no editor answers nil at once instead of waiting
-   out a vessel timeout. A row carries `:slave/buffer` only when the editor
-   sent `buffer`: null means the ling has no buffer, a missing field means the
-   editor does not say."
+   out a vessel timeout. A row carries `:ling/spawn-mode` only when the editor
+   names a real one: it says \"headless\" for any id it merely heard shout."
   []
   (when (swarm-core/swarm-addon-available?)
     (let [{:keys [success result timed-out]}
@@ -90,15 +89,16 @@
             (when (sequential? parsed)
               (->> parsed
                    (map (fn [ling]
-                          (cond-> {:slave/id (or (:slave-id ling) (:slave_id ling))
-                                   :slave/name (:name ling)
-                                   :slave/status (keyword (or (:status ling) "idle"))
-                                   ;; Emacs reports no parent: an elisp-only ling is depth 1.
-                                   :slave/depth 1
-                                   :slave/cwd (:cwd ling)
-                                   :slave/project-id (:project-id ling)
-                                   :slave/presets (:presets ling)}
-                            (contains? ling :buffer) (assoc :slave/buffer (:buffer ling)))))
+                          (let [mode (some-> (:spawn-mode ling) not-empty keyword)]
+                            (cond-> {:slave/id (or (:slave-id ling) (:slave_id ling))
+                                     :slave/name (:name ling)
+                                     :slave/status (keyword (or (:status ling) "idle"))
+                                     ;; Emacs reports no parent: an elisp-only ling is depth 1.
+                                     :slave/depth 1
+                                     :slave/cwd (:cwd ling)
+                                     :slave/project-id (:project-id ling)
+                                     :slave/presets (:presets ling)}
+                              (and mode (not= :headless mode)) (assoc :ling/spawn-mode mode)))))
                    (filter :slave/id))))
           (catch Exception e
             (log/debug "Failed to parse elisp lings:" (ex-message e))
@@ -107,8 +107,10 @@
 (defn split-elisp-lings
   "Merge DataScript agents with elisp lings, DataScript taking precedence, as
    {:agents rows :hidden rows}. Elisp rows are reconciled against `:probe` (an
-   ILivenessEvidence, default: live registries); the dead orphans and ghosts it
-   leaves out are under `:hidden`, and in `:agents` with `:include-stale?`."
+   ILivenessEvidence, default: live registries). `:hidden` holds what
+   `reconcile/reconcile-split` leaves out: dead orphans, rows whose run has a
+   recorded end, and orphaned rows continued under a later name. With
+   `:include-stale?` they are in `:agents` instead."
   [ds-agents {:keys [probe include-stale? elisp-lings]}]
   (try
     (let [elisp-lings (or elisp-lings (query-elisp-lings) [])
