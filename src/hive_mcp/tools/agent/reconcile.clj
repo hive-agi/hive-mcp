@@ -14,10 +14,11 @@
    can never pass for a `:working` ling.
 
    Besides dead orphans, a row is HIDDEN for one of two reasons: the END of
-   its run is recorded (hive-mcp.channel.heard-ledger) and its run did not
-   start after it; or it is an `:orphaned` row whose run was continued under a
-   later generation name (-wgN). Silence, an idle row or a backend that does
-   not know the id never hides one. Such a row stays listed and carries the
+   its run is recorded (hive-mcp.channel.heard-ledger), its run did not start
+   after it, and its backend no longer holds the ling (`ended-row?`); or it
+   is an `:orphaned` row whose run was continued under a later generation
+   name (-wgN). Silence, an idle row or a backend that does not know the id
+   never hides one by itself. Such a row stays listed and carries the
    mark `:unconfirmed` with its age, after the others (`mark-unconfirmed`).
    Whatever is unknown keeps the row: one ghost too many beats one hidden
    ling."
@@ -74,10 +75,12 @@
 
 (defprotocol ILoopEvidence
   (loop-evidence [this agent-id]
-    "Whether a registered headless backend holds a session of `agent-id`:
-     :held, :none (every backend answered that it does not know the id), or
-     :unknown when one could not answer or none is registered. Only :none
-     lets a silent row carry the `:unconfirmed` mark."))
+    "What the registered headless backends say of a session of `agent-id`:
+     :held (one holds it and its run is not over), :over (one still knows it,
+     but its run is over), :none (every backend asked answered that it does
+     not know the id), or :unknown when one could not answer or none is
+     registered. Only :none lets a silent row carry the `:unconfirmed` mark;
+     only :none and :over let a recorded end count (`ended-row?`)."))
 
 (def silence-bound-ms
   "How long a row must show no sign of life before it is marked
@@ -121,14 +124,14 @@
   (loop-evidence [_ agent-id]
     (if loop-fn
       (let [answer (rescue :unknown (loop-fn agent-id))]
-        (if (contains? #{:held :none} answer) answer :unknown))
+        (if (contains? #{:held :over :none} answer) answer :unknown))
       :unknown)))
 
 (defn ->known-agents
   "Evidence over two id sets and an optional id -> retired registry row map.
    It knows nothing more until these are set: `:rows` (id -> registry row),
    `:end-fn` (id -> {:ended-at :how}), `:sign-age-fn` (id -> ms since its last
-   sign of life, nil when unknown), `:loop-fn` (id -> :held, :none or
+   sign of life, nil when unknown), `:loop-fn` (id -> :held, :over, :none or
    :unknown) and `:awaiter-ids` (the ling ids with a live awaiter)."
   ([registered heard] (->known-agents registered heard {}))
   ([registered heard retired]
@@ -265,14 +268,48 @@
         (= :parked (:slave/status row))
         (= :parked (:slave/status (own-registry-row probe id))))))
 
+(defn- may-be-headless?
+  "False when the spawn mode of `row` is known and is a terminal mode or no
+   registered headless backend: such a ling is not expected to be known to a
+   headless backend. The mode is that of its registry row, else its own.
+   :headless names no backend and counts as unknown."
+  [probe row]
+  (let [mode (some-> (or (:ling/spawn-mode (own-registry-row probe (:slave/id row)))
+                         (:ling/spawn-mode row))
+                     keyword)]
+    (or (nil? mode)
+        (= :headless mode)
+        (and (not (contains? (terminal-registry/registered-terminals) mode))
+             (contains? (headless-registry/registered-headless) mode)))))
+
+(defn- let-go?
+  "True when the backend of `row` answered that it no longer holds the ling:
+   it does not know the id, or the run it knows is over. False while it holds
+   the ling, also one told to stop that is still inside a tool call, and false
+   when nobody can answer: a throw, a timeout, no backend registered, or a
+   spawn mode that names no registered headless backend."
+  [probe row]
+  (and (satisfies? ILoopEvidence probe)
+       (may-be-headless? probe row)
+       (contains? #{:none :over} (loop-evidence probe (:slave/id row)))))
+
 (defn ended-row?
-  "True when `probe` records the END of `row`'s run: a terminal exit
-   (`heard/ending-events`) recorded after the run started. The start is the
-   row's own or that of its registry row; with neither known, the recorded end
-   alone decides, because the ledger drops it as soon as the id is heard
-   again. Never true for a coordinator id, a row with a live awaiter, or a
-   parked ling. Whatever is unknown is false: only positive evidence hides or
-   removes a row."
+  "THE rule by which `agent cleanup` removes a row and `agent status` hides
+   one: the END of its run is recorded AND its backend answers that it no
+   longer holds the ling (`let-go?`).
+
+   An end alone is only what somebody announced: a killed ling is announced
+   ended while it is still inside a tool call, and a refused second dispatch
+   is announced as an :error that names no run while the first run goes on. So
+   no recorded end, with or without a run id, ends a ling its backend holds or
+   cannot answer for.
+
+   The end is a terminal exit (`heard/ending-events`) recorded after the run
+   started. The start is the row's own or that of its registry row; with
+   neither known the time is not compared, because the ledger drops an end as
+   soon as the id is heard again. Never true for a coordinator id, a row with
+   a live awaiter, or a parked ling. Whatever is unknown is false. The backend
+   is asked last, so only about a row that meets every other condition."
   [probe row]
   (let [id (:slave/id row)]
     (boolean
@@ -287,7 +324,8 @@
                             (row-start-ms (own-registry-row probe id)))]
            (and (contains? heard/ending-events (:how e))
                 (some? ended-at)
-                (or (nil? start) (< start ended-at)))))))))
+                (or (nil? start) (< start ended-at))
+                (let-go? probe row))))))))
 
 (defn- continued-under-later-name?
   "True when ID was continued under a later generation of its lineage: an id
@@ -308,20 +346,6 @@
   (when (satisfies? ILastSign probe)
     (let [age (last-sign-age probe id)]
       (when (number? age) age))))
-
-(defn- may-be-headless?
-  "False when the spawn mode of `row` is known and is a terminal mode or no
-   registered headless backend: such a ling is not expected to be known to a
-   headless backend. The mode is that of its registry row, else its own.
-   :headless names no backend and counts as unknown."
-  [probe row]
-  (let [mode (some-> (or (:ling/spawn-mode (own-registry-row probe (:slave/id row)))
-                         (:ling/spawn-mode row))
-                     keyword)]
-    (or (nil? mode)
-        (= :headless mode)
-        (and (not (contains? (terminal-registry/registered-terminals) mode))
-             (contains? (headless-registry/registered-headless) mode)))))
 
 (defn- unconfirmed-age
   "Milliseconds since the last sign of life of `row` when it must carry the
@@ -359,11 +383,11 @@
 
 (defn reconcile-split
   "Reconciled elisp rows as {:kept [...] :hidden [...]}. A row is hidden
-   when it is a dead orphan, when the END of its run is recorded
-   (`ended-row?`), or when it is an `:orphaned` row from a previous JVM
-   whose run was continued under a later generation name; with
-   `:include-stale?` none is hidden. The kept rows carry
-   the mark of `mark-unconfirmed`; `:orphaned` rows are otherwise kept, so
+   when it is a dead orphan, when its run ended (`ended-row?`: a recorded
+   end and a backend that let the ling go), or when it is an `:orphaned` row
+   from a previous JVM whose run was continued under a later generation name;
+   with `:include-stale?` none is hidden. The kept rows carry the mark of
+   `mark-unconfirmed`; `:orphaned` rows are otherwise kept, so
    status names them as dead."
   [probe rows {:keys [include-stale?]}]
   (let [reconciled (vec (keep #(reconcile-row probe %) rows))
@@ -441,12 +465,33 @@
    its rows, not one per row."
   1000)
 
+(def ^:private over-statuses
+  "The statuses a headless backend answers for a run that is over. Every other
+   one (:running, :idle, :aborting, one a backend adds later) means that
+   something still holds the ling."
+  (into dead-statuses #{:done :completed :error :killed :exited}))
+
+(defn- session-evidence
+  "What one `backend` says of `id`, as `loop-evidence` words it. nil is its
+   \"I do not know this id\"; a throw, or an answer without a status, is
+   :unknown."
+  [backend id]
+  (rescue :unknown
+          (let [answer (headless/headless-status backend {:id id} nil)
+                status (some-> (:slave/status answer) keyword)]
+            (cond
+              (nil? answer)                     :none
+              (nil? status)                     :unknown
+              (contains? over-statuses status)  :over
+              :else                             :held))))
+
 (defn- held-by-backend-fn
-  "id -> :held / :none / :unknown over the registered headless backends: the
-   one its registry row in `rows` (id -> row) names, every registered one
-   otherwise. All questions share `backends-bound-ms`, counted from the first;
-   a throw, a timeout and a question after the bound are :unknown, never
-   :none. nil when no headless backend is registered."
+  "id -> what `loop-evidence` answers, over the registered headless backends:
+   the one its registry row in `rows` (id -> row) names, every registered one
+   otherwise. Of several answers the one that keeps a row wins: :held, then
+   :unknown, then :over, then :none. All questions share `backends-bound-ms`,
+   counted from the first; a throw, a timeout and a question after the bound
+   are :unknown, never :none. nil when no headless backend is registered."
   [rows]
   (when-let [registered (seq (headless-registry/registered-headless))]
     (let [deadline (delay (+ (System/currentTimeMillis) backends-bound-ms))]
@@ -461,9 +506,9 @@
             :unknown
             (let [answer (weave/safe-future-call
                           {:timeout-ms left :name "agent-status/backends"}
-                          #(boolean (some (fn [b] (some? (headless/headless-status b {:id id} nil)))
-                                          backends)))]
-              (case (:ok answer) true :held false :none :unknown))))))))
+                          #(some (set (map (fn [b] (session-evidence b id)) backends))
+                                 [:held :unknown :over :none]))]
+              (or (:ok answer) :unknown))))))))
 
 (defn- sign-age-fn
   "id -> ms since its last sign of life: the latest of the heard ledger's

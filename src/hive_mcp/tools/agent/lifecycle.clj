@@ -56,27 +56,29 @@
   (:success (svc/invoke :vessel :dispatch {:op :swarm/kill :slave-id slave-id} 5000)))
 
 (defn- orphan-ling-ids
-  "The ling rows of DS-AGENTS whose run has a recorded END (G10): ONE rule
-   with and without an editor answering. A row goes only when its end is
-   recorded (`reconcile/ended-row?`, G1): never a parked ling, a row with a
-   live awaiter, or a coordinator. The editor's membership is not the judge
-   of a headless ling's liveness; an absent editor and a present one decide
-   the same way. `probe` is the evidence the rule reads."
+  "The ling rows of DS-AGENTS that `reconcile/ended-row?` names ended: ONE
+   rule with and without an editor answering. A recorded end is not enough:
+   the ling's backend must also answer that it no longer holds it. The
+   editor's membership is not the judge of a headless ling's liveness; an
+   absent editor and a present one decide the same way. `probe` is the
+   evidence the rule reads. Eager: every backend is asked before the first
+   row goes."
   [ds-agents probe]
   (->> ds-agents
        (filter grant/ling-row?)
        (filter #(reconcile/ended-row? probe %))
-       (map :slave/id)))
+       (mapv :slave/id)))
 
 (defn handle-cleanup
   "Reconcile the DataScript registry with the lings that actually exist,
-   removing lings whose END is recorded (G10; `orphan-ling-ids`), and drop
-   editor-side lings orphaned by a JVM restart (their registry row is retired
-   and no loop in this JVM backs them).
+   removing lings whose run ended (`orphan-ling-ids`), and drop editor-side
+   lings orphaned by a JVM restart (their registry row is retired and no loop
+   in this JVM backs them).
 
-   One rule with and without an editor: a ling row is removed only when its
-   run has a recorded end, never a parked ling, a row with a live awaiter or
-   a coordinator. The answer names what it removed."
+   One rule with and without an editor (`reconcile/ended-row?`): a ling row is
+   removed only when its run has a recorded end AND its backend no longer
+   holds the ling, never a parked ling, a row with a live awaiter or a
+   coordinator. The answer names what it removed."
   [_params]
   (try
     (let [ds-agents (queries/get-all-slaves)

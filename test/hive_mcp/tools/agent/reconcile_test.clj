@@ -248,19 +248,30 @@
         "a start after the end makes the id live again")))
 
 (deftest a-recorded-end-newer-than-the-start-hides-a-row
-  (let [id   "ended-ling"
-        row  (editor-row id :ling/spawn-mode "stub" :slave/created-at (minutes-ago 120))
-        probe (assoc (reconcile/->known-agents [] [] {})
-                     :end-fn (constantly {:ended-at (minutes-ago 30) :how :completed}))]
-    (is (= [] (reconcile/reconcile probe [row] {})))
-    (is (= [id] (mapv :slave/id (reconcile/reconcile probe [row] {:include-stale? true}))))
-    (testing "an end older than the start is no end of this run"
-      (is (= [id] (mapv :slave/id
-                        (reconcile/reconcile
-                         (assoc probe :end-fn (constantly {:ended-at (minutes-ago 150) :how :completed}))
-                         [row] {})))))
-    (testing "no end recorded, no hiding, however long the silence"
-      (is (= [id] (mapv :slave/id (reconcile/reconcile (reconcile/->known-agents [] []) [row] {})))))))
+  (with-redefs [headless-registry/registered-headless  (constantly #{:stub})
+                terminal-registry/registered-terminals (constantly #{:tmux})]
+    (let [id    "ended-ling"
+          row   (editor-row id :ling/spawn-mode "stub" :slave/created-at (minutes-ago 120))
+          probe (assoc (reconcile/->known-agents [] [] {})
+                       :loop-fn (constantly :none)
+                       :end-fn (constantly {:ended-at (minutes-ago 30) :how :completed}))
+          kept  (fn [probe row] (mapv :slave/id (reconcile/reconcile probe [row] {})))]
+      (is (= [] (kept probe row)))
+      (is (= [id] (mapv :slave/id (reconcile/reconcile probe [row] {:include-stale? true}))))
+      (testing "an end older than the start is no end of this run"
+        (is (= [id] (kept (assoc probe :end-fn (constantly {:ended-at (minutes-ago 150) :how :completed}))
+                          row))))
+      (testing "no end recorded, no hiding, however long the silence"
+        (is (= [id] (kept (assoc probe :end-fn nil) row))))
+      (testing "the end counts only when the backend let the ling go"
+        (is (= [] (kept (assoc probe :loop-fn (constantly :over)) row)))
+        (doseq [answer [:held :unknown nil :something-new]]
+          (is (= [id] (kept (assoc probe :loop-fn (constantly answer)) row)) (pr-str answer)))
+        (is (= [id] (kept (assoc probe :loop-fn (fn [_] (throw (ex-info "down" {})))) row)))
+        (is (= [id] (kept (assoc probe :loop-fn nil) row)) "nobody to ask"))
+      (testing "a mode that names no registered headless backend has nobody who can answer"
+        (doseq [mode ["tmux" "unmounted"]]
+          (is (= [id] (kept probe (assoc row :ling/spawn-mode mode))) mode))))))
 
 (deftest only-a-known-silent-row-carries-the-unconfirmed-mark
   (let [silent (editor-row "es22-mem-o-wg6" :ling/spawn-mode "stub" :slave/status :idle)
@@ -420,7 +431,7 @@
         _      (heard/record! {:agent-id id :event-type :completed
                                :data {:termination :completed}}
                               (minutes-ago 30))
-        world  {:backends {:a (stub-backend (constantly nil))}
+        world  {:backends {:stub (stub-backend (constantly nil))}
                 :rows [row (editor-row "kept" :ling/spawn-mode "stub")]}]
     (let [answer (status-answer world {})]
       (is (= ["kept"] (listed answer)))
@@ -441,13 +452,14 @@
       (is (re-find #"Agent not found" (str (:text (status-response world {:agent_id "nope"}))))))))
 
 (deftest an-id-the-list-keeps-is-never-said-to-have-ended
-  (let [ids   ["coordinator:abc" "waiting" "a-ling"]
-        text  (fn [id] (str (:text (status-response {:rows []} {:agent_id id}))))]
+  (let [ids   ["coordinator:abc" "waiting" "still-running" "a-ling"]
+        world {:rows [] :backends {:stub (stub-backend {"still-running" {:slave/status :running}})}}
+        text  (fn [id] (str (:text (status-response world {:agent_id id}))))]
     (doseq [id ids]
       (heard/record! {:agent-id id :event-type :completed :data {:termination :completed}}
                      (minutes-ago 30)))
     (with-redefs [reconcile/live-awaiter-ids (constantly #{"waiting"})]
-      (is (= {"coordinator:abc" false "waiting" false "a-ling" true}
+      (is (= {"coordinator:abc" false "waiting" false "still-running" false "a-ling" true}
              (into {} (map (juxt identity #(str/includes? (text %) " ended "))) ids))))))
 
 (deftest status-marks-a-silent-unknown-row-unconfirmed-after-the-others

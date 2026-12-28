@@ -10,7 +10,12 @@
    is stamped with the time it arrived here. An end that names another run
    (:run-id in :data) than the last start did is the late end of a
    predecessor and changes nothing. Whatever else is heard of an id erases
-   its recorded end: a ling that speaks is alive."
+   its recorded end: a ling that speaks is alive.
+
+   An END is what was announced, not proof that nothing runs: an end that
+   names no run may be that of a refused second dispatch. Who removes or hides
+   a row on it asks the ling's backend too
+   (`hive-mcp.tools.agent.reconcile/ended-row?`)."
   (:require [clojure.string :as str]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>

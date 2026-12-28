@@ -108,8 +108,8 @@
   "Merge DataScript agents with elisp lings, DataScript taking precedence, as
    {:agents rows :hidden rows}. Elisp rows are reconciled against `:probe` (an
    ILivenessEvidence, default: live registries). `:hidden` holds what
-   `reconcile/reconcile-split` leaves out: dead orphans, rows whose run has a
-   recorded end, and orphaned rows continued under a later name. With
+   `reconcile/reconcile-split` leaves out: dead orphans, rows whose run ended
+   (`reconcile/ended-row?`), and orphaned rows continued under a later name. With
    `:include-stale?` they are in `:agents` instead."
   [ds-agents {:keys [probe include-stale? elisp-lings]}]
   (try

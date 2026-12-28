@@ -21,7 +21,9 @@
             [clojure.data.json :as json]
             [hive-test.isolation :as iso]
             [hive-mcp.isolation-methods]
-            [hive-mcp.channel.heard-ledger :as heard]))
+            [hive-mcp.channel.heard-ledger :as heard]
+            [hive-mcp.agent.ling.headless-registry :as headless-registry]
+            [hive-spi.addon.headless :as headless]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -55,7 +57,7 @@
     (is (false? (boolean (terminal? (row "coordinator:t1" 0)))))))
 
 (deftest cleanup-removes-an-orphaned-grandchild
-  (testing "with an editor answering, a ling row goes only when its END is recorded (G10), at any depth; the coordinator stays"
+  (testing "a ling row goes only when its run ended, at any depth; the coordinator stays"
     (seed!)
     (let [res (json/read-str (:text (agent-lifecycle/handle-cleanup {})) :key-fn keyword)]
       (is (empty? (:removed-ids res))
@@ -64,7 +66,15 @@
   (testing "a grandchild whose run ended IS removed, the coordinator stays"
     (ds-lings/add-slave! "ling-ended" {:status :idle :depth 2 :parent "ling-d1"})
     (with-redefs [heard/end-of
-                  (fn [id] (when (= id "ling-ended") {:ended-at (+ 60000 (System/currentTimeMillis)) :how :completed}))]
+                  (fn [id] (when (= id "ling-ended") {:ended-at (+ 60000 (System/currentTimeMillis)) :how :completed}))
+                  headless-registry/registered-headless  (constantly #{:stub})
+                  headless-registry/get-headless-backend {:stub (reify headless/IHeadlessBackend
+                                                                  (headless-id [_] :stub)
+                                                                  (headless-spawn! [_ _ _] nil)
+                                                                  (headless-dispatch! [_ _ _] nil)
+                                                                  (headless-status [_ _ _] nil)
+                                                                  (headless-kill! [_ _] nil)
+                                                                  (headless-interrupt! [_ _] nil))}]
       (let [res (json/read-str (:text (agent-lifecycle/handle-cleanup {})) :key-fn keyword)]
         (is (= #{"ling-ended"} (set (:removed-ids res))))
         (is (some? (queries/get-slave "coordinator:t1")))))))

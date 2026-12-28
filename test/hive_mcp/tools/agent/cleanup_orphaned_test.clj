@@ -23,23 +23,25 @@
       (is (= [] (reap! rows probe (fn [id] (if (= id "a") false (throw (ex-info "boom" {}))))))))))
 
 (deftest cleanup-removes-only-rows-with-a-recorded-end
-  ;; G10: one rule with and without an editor. A row goes only when its run
-  ;; has a recorded end; never a coordinator, a parked ling, or a row with a
-  ;; live awaiter, and never on the editor's membership alone.
+  ;; One rule with and without an editor. A row goes only when its run has a
+  ;; recorded end and its backend let the ling go; never a coordinator, a
+  ;; parked ling, or a row with a live awaiter, and never on the editor's
+  ;; membership alone.
   (let [orphan-ids @#'lifecycle/orphan-ling-ids
         rows [{:slave/id "ended" :slave/status :idle :slave/depth 1}
+              {:slave/id "held" :slave/status :error :slave/depth 1}
               {:slave/id "waiting" :slave/status :idle :slave/depth 1}
               {:slave/id "coordinator:abc" :slave/status :idle :slave/depth 0}
               {:slave/id "no-end" :slave/status :working :slave/depth 1}]
         probe (assoc (reconcile/->known-agents [] [] {})
                      :end-fn (fn [id]
-                               (case id
-                                 "ended"     {:ended-at 1000 :how :completed}
-                                 "waiting"   {:ended-at 1000 :how :completed}
-                                 "coordinator:abc" {:ended-at 1000 :how :completed}
-                                 nil))
+                               (when (not= "no-end" id) {:ended-at 1000 :how :completed}))
+                     :loop-fn {"ended" :none "held" :held "waiting" :none
+                               "coordinator:abc" :none "no-end" :none}
                      :awaiter-ids #{"waiting"})]
     (is (= ["ended"] (vec (orphan-ids rows probe)))
-        "an id with no recorded end stays, as does a coordinator and a live awaiter")
-    (is (= [] (vec (orphan-ids rows (reconcile/->known-agents [] [] {}))))
-        "with no end evidence nothing goes, editor or not")))
+        "an id with no recorded end stays, as does a held ling, a coordinator and a live awaiter")
+    (is (= [] (vec (orphan-ids rows (assoc probe :end-fn nil))))
+        "with no end evidence nothing goes, editor or not")
+    (is (= [] (vec (orphan-ids rows (assoc probe :loop-fn nil))))
+        "with no backend to ask nothing goes")))

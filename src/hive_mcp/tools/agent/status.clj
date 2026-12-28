@@ -95,8 +95,8 @@
    hidden by default; pass include_stale=true for diagnostics. An editor row
    is hidden for the reasons `reconcile/reconcile-split` names.
 
-   An agent_id whose run has a recorded end answers that the run ended, how
-   and when, not \"Agent not found\".
+   An agent_id without a registry row whose run ended (`reconcile/ended-row?`)
+   answers that it ended, how and when, not \"Agent not found\".
 
    A ling on a registered headless backend also carries `:liveness-age-ms`,
    the time since its loop last made progress, so a stalled ling no longer
