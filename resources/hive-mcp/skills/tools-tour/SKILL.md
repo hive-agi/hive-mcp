@@ -56,7 +56,7 @@ entry: skill kanban-and-memory, "Long-term memory".
 
 ### Turn a team's memory back into a skill
 
-1. Pick a hub and walk it: `kg traverse start_node=<hub> max_depth=2`.
+1. Pick a hub and walk it: `memory kg traverse start_node=<hub> direction=incoming relations=["refines"] max_depth=2`.
 2. Write one `<name>/SKILL.md` per area in the Agent Skills format
    (agentskills.io/specification): front matter with only `name` (equal to
    the directory name), `description` (what it does AND when to use it) and,
