@@ -37,6 +37,10 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Added
 
+- `config doctor` asks every active addon for its health. An addon that is
+  `:degraded` or `:down` is a problem (`addon-degraded`) with the reason the
+  addon gives, and one that does not answer within 3 seconds is
+  `addon-silent`. The report has them under `:addons`.
 - `services.mcp-http.oauth` in config.edn turns the HTTP endpoint `/mcp` into an
   OAuth resource server (MCP authorization, 2026-07-28): it accepts access
   tokens the named issuer signed (RS256) for this endpoint, checks issuer,

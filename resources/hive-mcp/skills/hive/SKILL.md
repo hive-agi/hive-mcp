@@ -74,6 +74,8 @@ Each row is a problem `config doctor` can report; its `id` appears in the doctor
 
 | Symptom | Doctor id | Fix |
 |---|---|---|
+| an addon is mounted, and part of what it does is off | `addon-degraded` | act on the reason `config doctor` gives; `hot lifecycle` lists the mounted addons |
+| an addon is mounted and its tools hang | `addon-silent` | check the process or service behind the addon, then remount it |
 | a backend is mounted but never chosen for a provider | `backend-no-providers` | name it in config.edn [:headless :default-backend], or have its addon declare :provides |
 | spawn refused with :spawn/backend-unavailable | `configured-backend-missing` | remount the addon that contributes it, or set [:headless :default-backend] :auto |
 | a spawn with no spawn_mode hangs or is refused when no Emacs runs | `default-spawn-needs-editor` | `config set ling.default-spawn-mode :headless`, or start emacs --daemon |
