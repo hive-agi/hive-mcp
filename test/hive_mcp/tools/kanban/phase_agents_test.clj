@@ -478,6 +478,14 @@
             (is (nil? refused) (pr-str refused))
             (is (str/includes? brief "Phase agents:\n- plan: effort=high model=opus provider=anthropic\n- review: ref=card-reviewer"))))))))
 
+(deftest a-spawned-brief-lists-the-live-cards-attachments
+  (with-live-store [(live-card {"attachments" [{"sha256" "ab12" "path" "/p/ab12" "caption" "the bug" "role" "evidence"}]})]
+    (fn [_]
+      (binding [spawn/*card-edges* (fn [_] [])
+                spawn/*card-plans* (fn [_ _] [])]
+        (is (str/includes? (str (:brief (spawn/default-card-brief live-card-id {})))
+                           "Attached images (open the file to see one):\n- /p/ab12 (evidence): the bug"))))))
+
 (deftest agent-for-reads-a-raw-store-entry
   (testing "the read helper answers for the entry as the store returns it (content a JSON string)"
     (let [entry (live-card {"phase-agents" {"plan" {"provider" "anthropic"} "review" {"ref" "card-reviewer"}}})]
