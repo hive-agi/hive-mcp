@@ -152,7 +152,9 @@ oom_run_scoped() {
 
 # oom_supervise <name> <preference|off> <cmd>...: run cmd in the background
 # with the caller's stdin, restart it after an OOM death (exit 137 = SIGKILL,
-# 3 = -XX:+ExitOnOutOfMemoryError), and return its status on any other exit.
+# 3 = -XX:+ExitOnOutOfMemoryError) or a native crash (134 = SIGABRT, how the
+# JVM ends after its hs_err report; 139 = SIGSEGV), and return its status on
+# any other exit. Both kinds of restart share one budget.
 # Every launch gets a fresh scope (see oom_scope_prefix); a scope that fails
 # to start falls back to a bare launch instead of ending the supervisor.
 # Knobs: OOM_MAX_RESTARTS (5) within OOM_RESTART_WINDOW seconds (600),
@@ -167,7 +169,7 @@ _oom_launch() {
   return "$c"
 }
 oom_supervise() {
-  local name="$1" pref="$2" code now t
+  local name="$1" pref="$2" code now t why
   shift 2
   local max="${OOM_MAX_RESTARTS:-5}" window="${OOM_RESTART_WINDOW:-600}" delay="${OOM_RESTART_DELAY:-5}"
   local restarts=() recent=()
@@ -184,9 +186,11 @@ oom_supervise() {
       code=0
       _oom_launch "$@" || code=$?
     fi
-    if [[ "$code" != 137 && "$code" != 3 ]]; then
-      return "$code"
-    fi
+    case "$code" in
+      137|3)   why="OOM" ;;
+      134|139) why="native crash" ;;
+      *)       return "$code" ;;
+    esac
     now=$SECONDS
     recent=()
     for t in ${restarts[@]+"${restarts[@]}"}; do
@@ -197,7 +201,7 @@ oom_supervise() {
       echo "$name: exit $code, $max restarts within ${window}s, giving up" >&2
       return "$code"
     fi
-    echo "$name: exit $code (OOM) at $(date -Is), restart ${#restarts[@]}/$max in ${delay}s" >&2
+    echo "$name: exit $code ($why) at $(date -Is), restart ${#restarts[@]}/$max in ${delay}s" >&2
     sleep "$delay"
   done
 }
