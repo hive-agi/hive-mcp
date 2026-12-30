@@ -17,10 +17,11 @@
 (defn channel-opts
   "Start options for the WebSocket channel on `port`. :on-message routes what
    a client sends (an answer to a hivemind ask); without it every client
-   message was read and dropped."
+   message was read and dropped. It is the var, not the function, so a running
+   channel follows a reload of the handler."
   [port]
   {:port port
-   :on-message inbound/handle-client-message!})
+   :on-message #'inbound/handle-client-message!})
 
 (defn- bind-exception?
   "True when `cause` (or any nested cause) is a java.net.BindException —

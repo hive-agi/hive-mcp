@@ -1,5 +1,5 @@
 {:case-0
- {:out ["q-kw" "Let it ship" "pedro"],
+ {:out ["q-kw" "Let it ship"],
   :in
   {:type "hivemind-response",
    :ask-id :q-kw,
@@ -10,7 +10,7 @@
  :case-10 {:out nil, :in "text"},
  :case-11 {:out nil, :in {}},
  :case-12
- {:out ["q-kw" "approve" "pedro"],
+ {:out ["q-kw" "approve"],
   :in
   {:type "hivemind-response",
    :ask-id :q-kw,
@@ -29,7 +29,7 @@
  :case-7 {:out nil, :in {:type "other"}},
  :case-8 {:out nil, :in {:type "hivemind-response", :answer nil}},
  :case-9
- {:out ["no" "emacs" "no"],
+ {:out ["no" "emacs"],
   :in
   {"type" "hivemind-response",
    "ask-id" "no",
