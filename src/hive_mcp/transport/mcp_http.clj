@@ -5,8 +5,10 @@
    application/json response, a notification with 202. No SSE stream is
    offered, so GET /mcp is 405, which the transport allows.
 
-   Exposure policy: without a token the server binds loopback only. With a
-   token every /mcp call must carry `Authorization: Bearer <token>`."
+   Exposure policy: without authentication the server binds loopback only. With
+   a shared token every /mcp call must carry `Authorization: Bearer <token>`.
+   With an OAuth configuration it must carry an access token the named
+   authorization server issued for this endpoint (hive-mcp.transport.oauth)."
   (:require [aleph.http :as http]
             [aleph.netty :as netty]
             [clojure.data.json :as json]
@@ -186,67 +188,91 @@
   (let [b (:body req)]
     (cond (nil? b) "" (string? b) b :else (slurp b))))
 
-(defn- ring [{:keys [status body]}]
-  (cond-> {:status status :headers {"Content-Type" "application/json"}}
+(defn- ring [{:keys [status headers body]}]
+  (cond-> {:status status :headers (merge {"Content-Type" "application/json"} headers)}
     (some? body) (assoc :body (json/write-str body))))
+
+(defn- mcp-reply
+  "The reply to a request on /mcp that the gate let through."
+  [dispatch req]
+  (if (not= :post (:request-method req))
+    {:status 405 :headers {"Allow" "POST"} :body {:error "POST only"}}
+    (let [parsed (parse-message (read-body req))]
+      (or (:error parsed) (answer dispatch (:ok parsed))))))
+
+(defn gated-handler
+  "Ring handler over DISPATCH behind GATE. Only /health and what the gate
+   itself publishes are answered before the gate has judged the request."
+  [dispatch gate]
+  (fn [{:keys [request-method uri] :as req}]
+    (ring
+     (cond
+       (and (= :get request-method) (= "/health" uri))
+       {:status 200 :body {:status "healthy" :service "mcp-http"}}
+
+       (not= "/mcp" uri)
+       (or (exposure/public-reply gate req)
+           {:status 404 :body {:error "not found"}})
+
+       :else
+       (or (exposure/refuse gate req)
+           (mcp-reply dispatch req))))))
 
 (defn make-handler
   "Ring handler over DISPATCH, gated by TOKEN."
   [dispatch token]
-  (fn [req]
-    (let [method (:request-method req)
-          uri    (:uri req)]
-      (cond
-        (and (= :get method) (= "/health" uri))
-        (ring {:status 200 :body {:status "healthy" :service "mcp-http"}})
-
-        (not= "/mcp" uri)
-        (ring {:status 404 :body {:error "not found"}})
-
-        (not (bearer-ok? token (get-in req [:headers "authorization"])))
-        (assoc-in (ring {:status 401 :body {:error "Invalid or missing bearer token"}})
-                  [:headers "WWW-Authenticate"] "Bearer")
-
-        (not= :post method)
-        (assoc-in (ring {:status 405 :body {:error "POST only"}})
-                  [:headers "Allow"] "POST")
-
-        :else
-        (let [parsed (parse-message (read-body req))]
-          (ring (if-let [reply (:error parsed)]
-                  reply
-                  (answer dispatch (:ok parsed)))))))))
+  (gated-handler dispatch (exposure/secret-gate token)))
 
 (def RingHandler
   "A ring handler: request map -> ring response."
   [:=> [:cat :map] [:map [:status :int] [:headers [:map-of :string :string]]
                     [:body {:optional true} :string]]])
 
-(m/=> make-handler
-      [:=> [:cat Dispatch exposure/Secret]
-       [:fn {:gen/fmap (fn [_] (fn [_] {:status 404 :headers {}}))
-             :gen/schema :nil}
-        ifn?]])
+(def ^:private Handler
+  [:fn {:gen/fmap (fn [_] (fn [_] {:status 404 :headers {}}))
+        :gen/schema :nil}
+   ifn?])
+
+(m/=> gated-handler [:=> [:cat Dispatch exposure/Gate] Handler])
+
+(m/=> make-handler [:=> [:cat Dispatch exposure/Secret] Handler])
 
 (defonce ^:private server-atom (atom nil))
 
+(defn- gate-for
+  "{:gate :mode} of a listener. OAUTH, when configured, is the only way in: a
+   shared token beside it would be a second door nobody asked for. Its
+   namespace loads on demand, and an invalid configuration throws."
+  [token oauth]
+  (cond
+    (some? oauth)      {:mode :oauth
+                        :gate ((requiring-resolve 'hive-mcp.transport.oauth/resource-server) oauth)}
+    (str/blank? token) {:mode :none :gate (exposure/secret-gate nil)}
+    :else              {:mode :bearer :gate (exposure/secret-gate token)}))
+
 (defn start!
   "Start the MCP HTTP server. Opts: :dispatch (IRpcDispatch, required), :port
-   (default 7921), :token, :bind. Returns the actual port, nil on failure."
-  [{:keys [dispatch port token bind]}]
+   (default 7921), :token, :oauth (`hive-mcp.transport.oauth/Config`), :bind.
+   With :oauth, :token is ignored. Returns the actual port, nil on failure; an
+   :oauth map that is not valid is a failure, never an open listener."
+  [{:keys [dispatch port token oauth bind]}]
   (if-let [running @server-atom]
     (do (log/warn "MCP HTTP already running on port" (:port running))
         (:port running))
     (result/rescue nil
-      (let [token  (when-not (str/blank? token) token)
-            host   (bind-host token bind)
+      (let [{:keys [gate mode]} (gate-for token oauth)
+            auth?  (not= :none mode)
+            host   (exposure/listen-host auth? bind)
             server (http/start-server
-                    (make-handler dispatch token)
+                    (gated-handler dispatch gate)
                     {:socket-address (InetSocketAddress. ^String host (int (or port 7921)))})
             actual (netty/port server)]
-        (reset! server-atom {:server server :port actual :bind host :auth? (some? token)})
+        (reset! server-atom {:server server :port actual :bind host :auth? auth?})
         (log/info "MCP HTTP started on" (str host ":" actual)
-                  (if token "(bearer auth)" "(no auth, loopback only)"))
+                  (case mode
+                    :oauth  "(OAuth access tokens)"
+                    :bearer "(bearer auth)"
+                    "(no auth, loopback only)"))
         actual))))
 
 ;; The bound port, nil when the server could not start.
@@ -254,6 +280,7 @@
       [:=> [:cat [:map [:dispatch {:optional true} [:maybe Dispatch]]
                   [:port {:optional true} [:maybe Port]]
                   [:token {:optional true} exposure/Secret]
+                  [:oauth {:optional true} [:maybe :map]]
                   [:bind {:optional true} [:maybe :string]]]]
        [:maybe Port]])
 

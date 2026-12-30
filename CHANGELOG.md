@@ -37,6 +37,13 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Added
 
+- `services.mcp-http.oauth` in config.edn turns the HTTP endpoint `/mcp` into an
+  OAuth resource server (MCP authorization, 2026-07-28): it accepts access
+  tokens the named issuer signed (RS256) for this endpoint, checks issuer,
+  audience, expiry, scopes and roles, and publishes its metadata under
+  `/.well-known/oauth-protected-resource`. Absent, nothing changes. Present, the
+  shared `HIVE_MCP_HTTP_TOKEN` is no longer accepted, and a map that is not
+  valid keeps the endpoint closed.
 - The brief of an agent spawned on a card lists the images attached to the
   card: path, role and caption. (kanban 20261211164053-171d4df3)
 - `kanban release` (`task_id`, `expected_owner`) clears a card's claim, and

@@ -46,7 +46,9 @@
    Enabled by the system component config, or by the runtime config /
    HIVE_MCP_HTTP_ENABLED. Port and bind host come from the component config
    first, the runtime config second. The token comes only from the runtime
-   config / HIVE_MCP_HTTP_TOKEN, never from a profile file.
+   config / HIVE_MCP_HTTP_TOKEN, never from a profile file. A runtime config
+   `services.mcp-http.oauth` map (`hive-mcp.transport.oauth/Config`) replaces
+   the token: the endpoint then takes OAuth access tokens only.
 
    Returns nil when not enabled, {:status :running :port n} when listening,
    {:status :failed :port n} when the start failed. Never throws."
@@ -71,6 +73,7 @@
                        {:dispatch (build-dispatch)
                         :port     port
                         :bind     bind
+                        :oauth    (config/get-service-value :mcp-http :oauth)
                         :token    (config/get-service-value :mcp-http :token
                                                             :env "HIVE_MCP_HTTP_TOKEN")}))]
          (if actual
