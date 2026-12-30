@@ -37,6 +37,8 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Added
 
+- The brief of an agent spawned on a card lists the images attached to the
+  card: path, role and caption. (kanban 20261211164053-171d4df3)
 - `kanban release` (`task_id`, `expected_owner`) clears a card's claim, and
   `kanban transfer` (plus `new_owner`) hands it over in one commit. Both leave
   the status alone, read the holder under the per-card lock and refuse, naming
