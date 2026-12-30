@@ -49,7 +49,7 @@
   ;; (trace-meta->args, request-trace, carry-trace-meta, install-trace-meta!)
   ;; + emit-observation! (the tool-observer fan-out)
   ;; + wrap-handler-warmup (the boot warm-up gate, hive-mcp.server.warmup).
-  (is (= 54 (count (:universe (coverage/coverage {:paths batch-paths}))))))
+  (is (= 57 (count (:universe (coverage/coverage {:paths batch-paths}))))))
 
 (deftest every-routes-contract-generates-both-sides
   (doseq [ns-sym '[hive-mcp.server.routes hive-mcp.server.routes.async-ack
