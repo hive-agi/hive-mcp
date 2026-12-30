@@ -37,6 +37,27 @@ and `memory edit` it.
 
 - `memory add` is async by default; pass `async=false` when you need the id now. `memory edit` is synchronous.
 - Types: `convention` (how we work), `decision` (what was chosen and why), `knowledge` (how something works), `note` (short-lived), `plan`. `axiom` is only a nomination a human reviews.
-- Link it: `kg_refines=[<hub id>]` on add, or `memory kg edge`. Hubs: `memory query tags=["memory-map"]`.
-- Read: `memory search query=...` (semantic), `memory query tags=[...]` (structured), `memory get id=...`, `kg traverse start_node=<hub> max_depth=2`.
 - Hand-off between sessions: one memory tagged `resume-state`.
+
+Write:
+
+- Search first and edit the entry that exists; do not add a near copy.
+- One subject per entry, answer first, below about 20 KB. The end of a very long entry is not embedded, so search cannot find it.
+- A fact changed: add the new entry with `kg_supersedes=[<old id>]` in the same call, and start the old title with `OUTDATED since <date>, see <new id>`.
+- `tags` replaces the whole set; use `add_tags` and `remove_tags`.
+- Several writes to one entry go one after the other with `async=false`; two queued writes can lose one.
+
+Link, with the relation that is true:
+
+- `kg_supersedes`, new to old: the old entry is no longer true. The wrong direction hides the correction.
+- `kg_refines`: both are true, the new one adds or narrows. It also hangs an entry under a hub (`kg_refines=[<hub id>]`; hubs: `memory query tags=["memory-map"]`), so it never means "outdated".
+- `kg_depends_on`, `kg_implements`: what the entry rests on. When the base is superseded, check the entry too.
+- `memory kg edge relation=contradicts`: both cannot be true.
+- Edges a machine made (confidence below 1.0) are hints.
+
+Read:
+
+- Known tag, type or date: `memory query tags=[...]`. Unknown words: `memory search query=...`, short and concrete. Known id: `memory get id=...`. Around a hub: `memory kg traverse start_node=<hub> max_depth=2`.
+- One project: pass `directory=<repo>`. `scope=all` also brings ingested texts; leave them out with `exclude_tags=["ingestion","ingestion-document","ingestion-chunk","carto","rss"]`. Your list replaces the default one.
+- An entry says what was true when it was written. For a state ("is X released?"), compare dates, look for a newer entry with `memory kg traverse start_node=<id> direction=both max_depth=1`, and check the thing itself when that is cheap.
+- An error, or a count of 0 with dropped hits, does not mean that nothing is known.

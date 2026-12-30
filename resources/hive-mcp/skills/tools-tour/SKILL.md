@@ -49,6 +49,10 @@ these files, so the guidance is never empty.
    Pick the hub from `memory query tags=["memory-map"]` (the seed hub is `seed-hive-memory-map`).
 3. Write for a reader with no context: the rule, why, how to apply, and the evidence (ids, dates).
 4. A hub is a `knowledge` entry tagged `memory-map` that lists one entry per line with its id.
+5. When a fact changed, add the new entry with `kg_supersedes=["<old id>"]`; `kg_refines` says that both are still true.
+
+How to search, which relation to use and what to check before you believe an
+entry: skill kanban-and-memory, "Long-term memory".
 
 ### Turn a team's memory back into a skill
 
