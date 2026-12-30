@@ -11,6 +11,7 @@
             [hive-mcp.await.resumers.hive-agent-run :as har]
             [hive-mcp.await.sources.manual]
             [hive-mcp.tools.agent.dispatch :as dispatch]
+            [hive-mcp.tools.consolidated.agent :as agent-tool]
             [hive-mcp.transport.delivery :as delivery]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -111,6 +112,46 @@
       (is (nil? (forward/forward! reg {:agent_id "ling-z" :prompt "p"}))))))
 
 (defn- body [resp] (json/read-str (:text resp) :key-fn keyword))
+
+(deftest a-run-resumed-by-hand-ends-its-wait
+  ;; The awaiter of a quota park used to stay armed
+  ;; after a coordinator resumed the run, woke later and started a second
+  ;; successor; a dispatch to the live ling was kept for that awaiter.
+  (with-temp-registry
+    (fn [reg d]
+      (let [spawned (atom []) late (atom [])]
+        (reset! har/spawn-fn (fn [params] (swap! spawned conj params) {:success true}))
+        (reset! registry/late-forward-sink (fn [succ entries] (swap! late conj [succ (mapv :prompt entries)])))
+        (try
+          (park! reg d "aw5" "ling-r")
+          (park! reg d "aw6" "ling-other")
+          (forward/forward! reg {:agent_id "ling-r" :prompt "kept while parked"})
+          (with-redefs [registry/current-registry (constantly reg)]
+            (testing "a fork, a refusal and an unknown run end nothing"
+              (doseq [[resume answer] [[{:run_id "run-aw5" :at {:turn 3}} {:success true :agent-id "x"}]
+                                       [{:run_id "run-aw5"} {:success false :deferred true}]
+                                       [{:run_id "run-none"} {:success true :agent-id "x"}]]]
+                (let [resp {:type "text" :text (json/write-str answer)}]
+                  (is (= resp (agent-tool/end-parked-wait! {:resume resume} resp)))))
+              (is (= :armed (:status (registry/lookup reg "aw5")))))
+            (let [resp (agent-tool/end-parked-wait!
+                        {:resume {:run_id "run-aw5"}}
+                        {:type "text" :text (json/write-str {:success true :agent-id "ling-r"})})]
+              (is (= ["aw5"] (:superseded-awaiters (body resp))))
+              (is (= "ling-r" (:agent-id (body resp))))))
+          (is (= :woken (:status (registry/lookup reg "aw5"))))
+          (is (= [["ling-r" ["kept while parked"]]] @late) "what it kept goes to the live ling")
+          (is (nil? (registry/deliver! reg "aw5" {:reason :timeout :at 2})) "it cannot wake any more")
+          (is (empty? @spawned) "so no second successor starts")
+          (is (nil? (forward/forward! reg {:agent_id "ling-r" :prompt "now"}))
+              "a dispatch to the live ling is delivered, not kept or redirected to itself")
+          (is (= :armed (:status (registry/lookup reg "aw6"))) "another run keeps waiting")
+          (testing "resumed under a new name: the old name leads there"
+            (is (= ["aw6"] (registry/supersede! reg "run-aw6" "ling-new")))
+            (is (= {:op :redirect :awaiter-id "aw6" :to "ling-new"}
+                   (forward/forward! reg {:agent_id "ling-other" :prompt "go"}))))
+          (finally (reset! har/spawn-fn nil)
+                   (reset! registry/late-forward-sink forward/late-deliver!)))))))
 
 (deftest agent-dispatch-records-then-redirects
   (with-temp-registry

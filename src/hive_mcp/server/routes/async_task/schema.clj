@@ -67,7 +67,14 @@
 
 (def Lane
   "The execution lane a task runs on (`async-task.lane/lanes`)."
-  [:enum :batch :short])
+  [:enum :batch :short :ask])
+
+(def WaitsBehind
+  "The calls a new one waits for when every slot of its lane is taken."
+  [:map {:closed true}
+   [:lane    Lane]
+   [:running nat-int?]
+   [:queued  nat-int?]])
 
 (def TaskEntry
   "One registry row, as the pure layer sees it."

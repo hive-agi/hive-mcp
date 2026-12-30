@@ -10,7 +10,9 @@
 
    A lane is a separate pool. `:batch` is the default and keeps the old pool's
    shape; `:short` is a small pool for bounded verbs a caller is waiting on, so
-   long work cannot starve them. Which verbs are short is DATA
+   long work cannot starve them. `:ask` holds the calls that wait for a human:
+   eight open asks used to hold every :batch slot, and all other queued calls
+   waited until somebody answered. Which verbs ride which lane is DATA
    (`declared-lanes`), not a branch in the middleware."
   (:require [malli.core :as m]
             [hive-mcp.server.routes.async-task.schema :as s]))
@@ -25,7 +27,7 @@
 
 (def lanes
   "Every lane with a pool behind it."
-  #{:batch :short})
+  #{:batch :short :ask})
 
 (defn known-lane
   "`lane` when it has a pool, else `default-lane`, so a typo or a nil never
@@ -36,15 +38,24 @@
 (def declared-lanes
   "tool name -> command string -> lane, for every call NOT on `default-lane`.
 
-   Only bounded verbs belong here: the short lane is small, and a verb that
+   Only bounded verbs belong on :short: that lane is small, and a verb that
    can run for hours would starve it exactly as ingest starved the batch lane.
    The git verbs are the ones `hive-git.default-async/verbs` queues by
    default; each waits on a forge for a bounded time (land's no-CI wait is
-   `hive-git.ship-wait/budget`, at most 30 s)."
-  {"git" {"ship land"    :short
-          "ship watch"   :short
-          "ship release" :short
-          "live sync"    :short}})
+   `hive-git.ship-wait/budget`, at most 30 s).
+
+   :ask is for a call that only waits for a human. It is named under every
+   spelling that reaches the handler: the swarm root, the hivemind tool, and
+   `multi`, which hands its own name to the wrapper."
+  {"git"      {"ship land"    :short
+               "ship watch"   :short
+               "ship release" :short
+               "live sync"    :short}
+   "swarm"    {"hivemind ask" :ask
+               "ask"          :ask}
+   "hivemind" {"ask" :ask}
+   "multi"    {"hivemind ask" :ask
+               "ask"          :ask}})
 
 (defn- command-string
   [command]
