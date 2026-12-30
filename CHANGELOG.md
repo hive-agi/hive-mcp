@@ -66,6 +66,9 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   `newer-not-shown` each newest entry that is not among the results;
   `include_superseded=true` shows them. `memory get` and `memory query` do not
   change.
+- The shipped skills kanban-and-memory and tools-tour say how to write, link
+  and read memory: one subject per entry, which relation means what, how to
+  record a fact that changed, and what to check before believing an entry.
 
 ### Changed
 
