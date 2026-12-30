@@ -124,6 +124,25 @@ got="$( PATH="$TMP/probe-ok:$PATH" OOM_RESTART_DELAY=0
         echo "rc=$? runs=$(wc -l < "$runs")" )"
 expect "supervise: unstarted scope -> bare launch, rc 0" "$got" "rc=0 runs=1"
 
+# 9b. A native crash is restarted like an OOM death, within the same budget:
+#     134 is the JVM's abort after its crash report, 139 a bare SIGSEGV. The
+#     log names the crash. SIGTERM (143) and a plain failure end the run.
+for want in "134:2:0:native crash" "139:2:0:native crash" "137:2:0:OOM" "143:1:143:" "1:1:1:"; do
+  IFS=: read -r code launches rc_want word <<<"$want"
+  runs="$TMP/runs9b-$code"
+  OOM_RESTART_DELAY=0 oom_supervise x off \
+    sh -c 'echo run >> "$1"; [ "$(wc -l < "$1")" -gt 1 ] || exit "$2"' sh "$runs" "$code" 2>"$TMP/err9b" </dev/null; rc=$?
+  expect "supervise: first exit $code" "rc=$rc launches=$(wc -l < "$runs")" "rc=$rc_want launches=$launches"
+  if [[ -n "$word" ]]; then
+    case "$(cat "$TMP/err9b")" in *"exit $code ($word)"*) ok "supervise: exit $code is logged as $word" ;;
+      *) bad "supervise: exit $code logged as [$(cat "$TMP/err9b")]" ;; esac
+  fi
+done
+runs="$TMP/runs9c"
+OOM_RESTART_DELAY=0 OOM_MAX_RESTARTS=2 oom_supervise x off \
+  sh -c 'echo run >> "$1"; exit 134' sh "$runs" 2>/dev/null </dev/null; rc=$?
+expect "supervise: a crash loop stops at the budget" "rc=$rc launches=$(wc -l < "$runs")" "rc=134 launches=3"
+
 # 10. Restart with the previous scope still loaded: the first launch leaves an
 #     orphan in its scope and dies with 137; the restart must get a NEW scope
 #     (a reused --unit name fails "already loaded") and run inside it.

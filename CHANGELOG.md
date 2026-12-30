@@ -73,6 +73,9 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
+  native crash (exit 134 or 139), as it does after an OOM death, and within
+  the same restart budget. (kanban 20261123192927-04283564)
 - Inbox mail stays pending when its block does not fit a tool answer. An
   oversized message is identified by sequence with instructions to recover
   it whole using `swarm inbox read inbox=… seq=…`. Send receipts point to
