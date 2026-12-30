@@ -667,14 +667,91 @@
                           [:caller-id {:optional true} :string]
                           [:verified-caller-id {:optional true} :string]]])
 
+(defonce ^:private guard-floor*
+  (atom {:seen? false :refused 0 :let-through 0}))
+
+(def GuardFloor
+  "What the floor remembers for the life of the process: whether a guard was
+   ever registered, and how many calls it then refused, or let through as part
+   of the way back, while none was."
+  [:map [:seen? :boolean] [:refused nat-int?] [:let-through nat-int?]])
+
+(defn guard-floor
+  "The floor's memory (`GuardFloor`)."
+  []
+  @guard-floor*)
+
+(m/=> guard-floor [:=> [:cat] GuardFloor])
+
+(defn reset-guard-floor!
+  "Forget that a guard was ever registered. For tests that register one and
+   take it away."
+  []
+  (reset! guard-floor* {:seen? false :refused 0 :let-through 0})
+  nil)
+
+(m/=> reset-guard-floor! [:=> [:cat] :nil])
+
+(def guard-recovery-commands
+  "The `hot` commands that answer while a guard this process once had is
+   missing: they read the mounted addons or load one of them again, which is
+   how the guard comes back. `inject` is not one: it mounts code nobody judged."
+  #{"help" "list" "status" "strategies" "lifecycle" "reload" "reload-all"})
+
+(defn missing-guard-decision
+  "Pure: the floor's answer to a call no guard can judge. nil, the call
+   proceeds, when no guard was `seen?` in this process: a server that mounts
+   none is not guarded. Otherwise a guard is gone that was there, and only the
+   way back to it (`guard-recovery-commands`) proceeds."
+  [seen? tool-name args]
+  (when seen?
+    (if (and (= "hot" tool-name)
+             (contains? guard-recovery-commands (str/trim (str (:command args)))))
+      {:guard/verdict :allow :guard/gap :no-guard}
+      {:guard/verdict :deny
+       :guard/gap     :no-guard
+       :guard/rule-id :guard/missing
+       :guard/reason  (str "This server had a guard and has none now, so nobody can judge this call. "
+                           "The call itself may be fine. `hot reload` of the guard addon brings the "
+                           "guard back, and `hot status` and `hot list` still answer; otherwise tell "
+                           "the operator.")})))
+
+(m/=> missing-guard-decision [:=> [:cat :boolean ToolName [:maybe :map]] [:maybe :map]])
+
+(defn- unguarded!
+  "Boundary: `missing-guard-decision` for this call, counted in `guard-floor`
+   and logged when a guard should have been there."
+  [tool-name args]
+  (when-let [d (missing-guard-decision (:seen? @guard-floor*) tool-name args)]
+    (let [refused? (= :deny (:guard/verdict d))]
+      (swap! guard-floor* update (if refused? :refused :let-through) inc)
+      (log/error "guard: the guard this server had is not registered; the call was NOT judged"
+                 {:tool tool-name :refused? refused?}))
+    d))
+
+(defn- judge!
+  "Boundary: ask `decide` about this call. nil when it threw: a broken guard
+   must not brick every tool on the server."
+  [decide tool-name args]
+  (when-not (:seen? @guard-floor*)
+    (swap! guard-floor* assoc :seen? true))
+  (metrics/timed [:mcp/mw :guard]
+    (try
+      (decide :mcp (guard-raw-context tool-name args))
+      (catch Exception e
+        (log/error e "guard: seam threw; call NOT judged"
+                   {:tool tool-name})
+        nil))))
+
 (defn wrap-handler-guard
   "Gate the call through the `:guard/decide` seam before the handler runs.
 
    The vendor-independent FLOOR: every client speaks MCP, so a rule enforced
    here holds under clients that have no hook system of their own.
 
-   Soft seam — core does not depend on the guard addon. With no
-   `:guard/decide` extension registered the call proceeds untouched.
+   Soft seam — core does not depend on the guard addon. A server that never
+   had a `:guard/decide` extension lets the call proceed untouched. One that
+   had it and has it no longer refuses (`missing-guard-decision`).
 
    The seam is handed `guard-raw-context`: tool, input, cwd and every known
    identity source (verified caller id, transport caller id, agent-id arg).
@@ -690,14 +767,9 @@
    brick every tool on the server. The decision is recorded as [:mcp/mw :guard]."
   [handler tool-name]
   (fn [args]
-    (let [decision (when-let [decide (ext/get-extension gp/decide-ext-key)]
-                     (metrics/timed [:mcp/mw :guard]
-                       (try
-                         (decide :mcp (guard-raw-context tool-name args))
-                         (catch Exception e
-                           (log/error e "guard: seam threw; call NOT judged"
-                                      {:tool tool-name})
-                           nil))))]
+    (let [decision (if-let [decide (ext/get-extension gp/decide-ext-key)]
+                     (judge! decide tool-name args)
+                     (unguarded! tool-name args))]
       (case (:guard/verdict decision)
         :deny (do (log/warn "guard: refused a tool call"
                             {:tool tool-name :rule (:guard/rule-id decision)})
