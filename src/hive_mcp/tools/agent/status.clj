@@ -10,7 +10,9 @@
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
             [hive-spi.addon.headless :as headless]
             [malli.core :as m]
-            [hive-mcp.tools.result-bridge :as rb]))
+            [hive-mcp.tools.result-bridge :as rb]
+            [hive-mcp.channel.heard-ledger :as heard]
+            [hive-mcp.tools.agent.reconcile :as reconcile]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -65,18 +67,45 @@
      (when-let [backend (some-> (:ling/spawn-mode row) backend-for)]
        (headless/headless-status backend {:id (:slave/id row)} nil)))))
 
+(defn- with-hidden
+  "ANSWER with the editor rows left out of it (`helpers/split-elisp-lings`)
+   counted and named under :hidden, so \"none\" and \"hidden\" read
+   differently; unchanged when none was."
+  [answer hidden]
+  (cond-> answer
+    (seq hidden)
+    (assoc :hidden {:count (count hidden)
+                    :ids   (mapv :slave/id hidden)
+                    :note  "rows whose run ended or went on under a later name, or with no live agent known behind them; include_stale=true lists them"})))
+
+(defn- ended-message
+  "The answer for an agent_id without a registry row whose run ended, by the
+   rule of the list (`reconcile/ended-row?`): that it ended, how and when.
+   nil when that rule does not say so."
+  [id]
+  (when-let [{:keys [how ended-at]} (heard/end-of id)]
+    (when (reconcile/ended-row? (reconcile/live-evidence) {:slave/id id})
+      (str "Agent " id " ended (" (name how) ") at "
+           (java.time.Instant/ofEpochMilli ended-at)
+           "; include_stale=true lists its row if it is an editor row"))))
+
 (defn handle-status
   "Get agent status, optionally filtered by agent_id, type, or project_id.
    Stale/zombie rows, and orphan rows with no live agent behind them, are
-   hidden by default; pass include_stale=true for diagnostics.
+   hidden by default; pass include_stale=true for diagnostics. An editor row
+   is hidden for the reasons `reconcile/reconcile-split` names.
+
+   An agent_id without a registry row whose run ended (`reconcile/ended-row?`)
+   answers that it ended, how and when, not \"Agent not found\".
 
    A ling on a registered headless backend also carries `:liveness-age-ms`,
    the time since its loop last made progress, so a stalled ling no longer
-   reads as plain \"working\"."
+   reads as plain \"working\". A silent row no headless backend knows carries
+   `:unconfirmed true` and `:age-ms` (G2)."
   [{:keys [agent_id type project_id include_stale]}]
   (let [eid    (when (and agent_id (not= agent_id "coordinator")) agent_id)
         stale? (boolean include_stale)
-        merge-elisp #(helpers/merge-with-elisp-lings % {:include-stale? stale?})
+        merge-elisp #(helpers/split-elisp-lings % {:include-stale? stale?})
         status-fn (backend-status-fn)
         with-age  #(annotate-liveness status-fn %)]
     (try
@@ -84,24 +113,28 @@
         eid
         (if-let [agent-data (queries/get-slave eid)]
           (mcp-json {:agent (helpers/format-agent (first (with-age [agent-data])))})
-          (mcp-error (str "Agent not found: " eid)))
+          (if-let [msg (ended-message eid)]
+            (mcp-error msg)
+            (mcp-error (str "Agent not found: " eid))))
         type
         (let [agent-type (keyword type)
               depth (when (agent-type-registry/valid-type? agent-type)
                       (agent-type-registry/type-depth agent-type))
-              all-agents (if project_id
-                           (queries/get-slaves-by-project project_id :include-stale? stale?)
-                           (if (= agent-type :ling)
-                             (merge-elisp (queries/get-all-slaves :include-stale? stale?))
-                             (queries/get-all-slaves :include-stale? stale?)))
+              {all-agents :agents :keys [hidden]}
+              (if project_id
+                {:agents (queries/get-slaves-by-project project_id :include-stale? stale?)}
+                (if (= agent-type :ling)
+                  (merge-elisp (queries/get-all-slaves :include-stale? stale?))
+                  {:agents (queries/get-all-slaves :include-stale? stale?)}))
               filtered (if depth
                          (filter #(= depth (:slave/depth %)) all-agents)
                          all-agents)]
-          (mcp-json (helpers/format-agents (with-age filtered))))
+          (mcp-json (with-hidden (helpers/format-agents (with-age filtered)) hidden)))
         project_id
         (mcp-json (helpers/format-agents (with-age (queries/get-slaves-by-project project_id :include-stale? stale?))))
         :else
-        (mcp-json (helpers/format-agents (with-age (merge-elisp (queries/get-all-slaves :include-stale? stale?))))))
+        (let [{:keys [agents hidden]} (merge-elisp (queries/get-all-slaves :include-stale? stale?))]
+          (mcp-json (with-hidden (helpers/format-agents (with-age agents)) hidden))))
       (catch Exception e
         (log/error "Failed to get agent status" {:error (ex-message e)})
         (mcp-error (str "Failed to get status: " (ex-message e)))))))

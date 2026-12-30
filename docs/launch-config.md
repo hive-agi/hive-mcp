@@ -64,7 +64,7 @@ sources) reads today. `:launch path` is where the same value lives in
 | `HIVE_MCP_RESTART_LOCK_FILE` | `:restart-lock :file` | path | `${XDG_DATA_HOME:-$HOME/.local/share}/hive-mcp/restart-<port>.lock` | The lock file. The port comes from `HIVE_MCP_NREPL_PORT`, so a second instance on another port is not blocked. Holder and `restarts.log` sit beside it. |
 | `HIVE_MCP_RESTART_BY` | `:restart-lock :by` | string | `ppid <pid> (<comm>)` | Who is launching, recorded in the holder file and `restarts.log`. hivemind lives inside the JVM being restarted, so this out-of-band file is how everyone learns who is restarting and why. |
 | `HIVE_MCP_NREPL_PORT` | `:nrepl-port` | integer | `nil` (server reads its own default, `7910`) | nREPL port. The launcher only uses it to name the restart-lock file; the server component reads the same variable. |
-| `HIVE_MCP_SUPERVISE` | `:supervise :enabled?` | boolean | `true` | Restart the JVM after an OOM death (exit 137, or 3 from `-XX:+ExitOnOutOfMemoryError`). `false` gives one launch, `exec`-shaped, which is what an unsupervised caller (systemd, docker) wants. |
+| `HIVE_MCP_SUPERVISE` | `:supervise :enabled?` | boolean | `true` | Restart the JVM after an OOM death (exit 137, or 3 from `-XX:+ExitOnOutOfMemoryError`) or a native crash (exit 134 or 139). `false` gives one launch, `exec`-shaped, which is what an unsupervised caller (systemd, docker) wants. |
 | `HIVE_MCP_MAX_RESTARTS` | `:supervise :max-restarts` | integer | `5` | How many OOM restarts are allowed inside the window before the supervisor gives up and returns the exit status. |
 | `HIVE_MCP_RESTART_WINDOW` | `:supervise :window-s` | integer | `600` | The window, in seconds, those restarts are counted over. |
 

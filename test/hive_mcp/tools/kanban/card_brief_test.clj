@@ -114,6 +114,24 @@
     (is (not (str/includes? b "Card description")))
     (is (not (str/includes? b "kg_refines")))))
 
+(deftest render-lists-the-attachments
+  (let [shot {:sha256 "ab12" :path "/p/.hive/artifacts/kanban-images/ab12" :name "shot.png"
+              :caption "the broken\nrow" :role "evidence" :mime "image/png"}
+        b    (cb/render (assoc card :attachments [shot {:sha256 "cd34" :path "/p/cd34"}]) opts)]
+    (is (str/includes? b (str "Attached images (open the file to see one):\n"
+                              "- /p/.hive/artifacts/kanban-images/ab12 (evidence): the broken row\n"
+                              "- /p/cd34\n")))
+    (is (< (str/index-of b "Do, in order") (str/index-of b "Attached images")
+           (str/index-of b "Linked memories"))))
+  (is (not (str/includes? (cb/render card opts) "Attached images")))
+  (testing "many attachments are cut on their own, the description keeps its room"
+    (let [many (repeat 200 {:path (str "/p/" (apply str (repeat 64 "a")))})
+          b    (cb/render (assoc card :attachments many) opts)]
+      (is (<= (count b) cb/max-chars))
+      (is (str/includes? b "kanban attachments task_id=20261206143627-77e4f3e0"))
+      (is (str/includes? b "Do, in order"))
+      (is (str/ends-with? b workspace-line)))))
+
 (deftest render-names-what-was-left-out
   (let [b (cb/render card (assoc opts :omitted ["linked memories" "plan rules"]))]
     (is (str/includes? b "Left out of this brief (not read in time): linked memories, plan rules."))))

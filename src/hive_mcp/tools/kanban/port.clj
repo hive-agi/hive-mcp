@@ -19,7 +19,8 @@
             [hive-mcp.tools.memory-kanban.query :as query]
             [hive-mcp.vectordb.kanban-facade :as kanban-facade]
             [malli.core :as m]
-            [hive-mcp.tools.kanban.phase-agents :as pa]))
+            [hive-mcp.tools.kanban.phase-agents :as pa]
+            [hive-mcp.tools.kanban.attachments :as attachments]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -50,17 +51,20 @@
    reads keys off a map. A card that declares a CBC triple also carries its
    content :requires and :establishes (the card brief renders them), and a
    card that declares :phase-agents carries that map too (normalised, only
-   when it is a valid value — the card brief renders the phase-agents block)."
+   when it is a valid value — the card brief renders the phase-agents block).
+   A card with images carries their listing under :attachments."
   [entry]
   (let [content (kt/entry-content entry)
         triple  (fn [k] (kt/content-val content k nil))
-        pa      (pa/shape (kt/content-val content :phase-agents nil))]
+        pa      (pa/shape (kt/content-val content :phase-agents nil))
+        images  (attachments/listing (attachments/attachments-of content))]
     (cond-> (-> (kt/task->detail entry true)
                 ->task
                 (assoc :tags (vec (:tags entry))))
       (some? (triple :requires))    (assoc :requires (triple :requires))
       (some? (triple :establishes)) (assoc :establishes (triple :establishes))
-      (some? pa)                    (assoc :phase-agents pa))))
+      (some? pa)                    (assoc :phase-agents pa)
+      (seq images)                  (assoc :attachments images))))
 
 
 ;; =============================================================================
