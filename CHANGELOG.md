@@ -85,6 +85,18 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- `memory tags`, `promote`, `demote`, `duration` and the tier promotion write
+  an entry back under the same per-entry lock as `memory edit`, and so do
+  `feedback` and the access counter. Two of them on one entry at the same time
+  no longer lose one change. (kanban 20260929170637-2b07b237)
+- The same tools announce their write. A catchup block that waits for a tag to
+  go was still served from the cache for up to 10 minutes after the tag was
+  removed. An update event names the removed tags under `:tags-removed`.
+  (kanban 20261223164530-63ca0f9c)
+- A catchup block that is moved out of the answer to stay under the byte budget
+  keeps its `ask` line in the answer. In 123 of the 160 sessions that were sent
+  emerged memories to decide on, nothing in the answer said that a decision was
+  waiting. (kanban 20261223164530-63ca0f9c)
 - The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
   native crash (exit 134 or 139), as it does after an OOM death, and within
   the same restart budget. (kanban 20261123192927-04283564)

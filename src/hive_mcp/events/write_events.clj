@@ -22,7 +22,9 @@
    `hive-mcp.events.bridge/hook->event`; this namespace derives the hive-events
    vector from it and never restates the table.
 
-   Payload keys (all optional): :id :memory-type :tags :project-id :fields."
+   Payload keys (all optional): :id :memory-type :tags :tags-removed
+   :project-id :fields. :tags is the set after the write; :tags-removed names
+   the tags the write took away."
   (:require [malli.core :as m]
             [hive-mcp.events.bridge :as bridge]
             [hive-mcp.dns.result :refer [rescue]]
@@ -46,7 +48,7 @@
   (vec (vals op->channel-type)))
 
 (def ^:private payload-keys
-  [:id :memory-type :tags :project-id :fields])
+  [:id :memory-type :tags :tags-removed :project-id :fields])
 
 (defn ->event
   "Channel event map for `op` + `payload`: the payload keys plus :type."
@@ -127,9 +129,9 @@
 
 (defn notify!
   "Announce a memory write. `op` is :added, :updated or :deleted; `payload`
-   carries any of :id :memory-type :tags :project-id :fields. Listeners run
-   first, synchronously; then the channel bus and hive-events receive the
-   event. Never throws; returns nil."
+   carries any of the payload keys (see the ns doc). Listeners run first,
+   synchronously; then the channel bus and hive-events receive the event.
+   Never throws; returns nil."
   [op payload]
   (if-not (contains? op->channel-type op)
     (log/warn "write-events/notify!: unknown op" op)

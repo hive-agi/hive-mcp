@@ -1,0 +1,142 @@
+(ns hive-mcp.tools.memory.entry-writes-test
+  "Every tool that writes an entry back holds the entry's lock and announces
+   the write, so no writer loses another's change and no cached catchup block
+   outlives a decision."
+  (:require [clojure.data.json :as json]
+            [clojure.test :refer [deftest is testing]]
+            [hive-mcp.events.write-events :as write-events]
+            [hive-mcp.protocols.memory :as proto]
+            [hive-mcp.test-support.registry-isolation :as isolation]
+            [hive-mcp.tools.catchup.block-cache :as block-cache]
+            [hive-mcp.tools.memory.analytics :as analytics]
+            [hive-mcp.tools.memory.core :as core]
+            [hive-mcp.tools.memory.crud.edit :as edit]
+            [hive-mcp.tools.memory.crud.retrieve :as retrieve]
+            [hive-mcp.tools.memory.lifecycle :as lifecycle]
+            [hive-mcp.tools.memory.promotion :as promotion]))
+;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
+;;
+;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
+
+(defn- whole-row-store
+  "A store over the atom `state` that writes like a vector store: it reads the
+   row, takes `pause-ms`, and puts the whole merged row back."
+  [state pause-ms]
+  (reify proto/IMemoryStore
+    (connect! [_ _] {:success? true})
+    (disconnect! [_] nil)
+    (connected? [_] true)
+    (health-check [_] {:healthy? true})
+    (add-entry! [_ entry] (:id entry))
+    (get-entry [_ id] (when (= id (:id @state)) @state))
+    (update-entry! [_ _ updates]
+      (let [row @state]
+        (when (pos? pause-ms) (Thread/sleep (long pause-ms)))
+        (reset! state (merge row updates))))
+    (delete-entry! [_ _] nil)
+    (query-entries [_ _] [])
+    (search-similar [_ _ _] [])
+    (supports-semantic-search? [_] false)
+    (cleanup-expired! [_] {:cleaned 0})
+    (entries-expiring-soon [_ _ _] [])
+    (find-duplicate [_ _ _ _] nil)
+    (store-status [_] {})
+    (reset-store! [_] nil)))
+
+(defn- entry []
+  {:id "e1" :type "principle" :content "body" :duration "short"
+   :tags ["emerged" "emerged-pending"] :project-id "p"})
+
+(defn- with-entry-store
+  "Run (f state) with `whole-row-store` over a fresh `entry` as the store."
+  [pause-ms f]
+  (let [state (atom (entry))]
+    (isolation/with-restored-store-registry
+      (fn []
+        (proto/set-store! (whole-row-store state pause-ms))
+        (f state)))))
+
+(defn- announced
+  "The writes announced while `f` runs."
+  [f]
+  (let [seen (atom [])]
+    (write-events/register-listener! ::seen #(swap! seen conj %))
+    (try (f) @seen
+         (finally (write-events/unregister-listener! ::seen)))))
+
+(deftest writers-of-one-entry-never-lose-a-change
+  (with-entry-store 2
+    (fn [state]
+      (let [new-tags (mapv #(str "t" %) (range 8))
+            calls    (concat
+                      (map (fn [t] #(retrieve/handle-update-tags {:id "e1" :add_tags [t]})) new-tags)
+                      (repeat 8 #(analytics/handle-feedback {:id "e1" :feedback "helpful"}))
+                      (repeat 4 #(analytics/handle-log-access {:id "e1"}))
+                      (repeat 2 #(lifecycle/handle-promote {:id "e1"}))
+                      [#(edit/handle-edit {:id "e1" :find "body" :replace "text"})])
+            running  (doall (map (fn [f] (future (f))) (shuffle calls)))]
+        (run! #(is (not= ::late (deref % 20000 ::late))) running)
+        (is (= (into #{"emerged" "emerged-pending"} new-tags) (set (:tags @state))))
+        (is (= 8 (:helpful-count @state)))
+        (is (= 4 (:access-count @state)))
+        (is (= "long" (:duration @state)))
+        (is (= "text" (:content @state)))))))
+
+(deftest every-write-back-is-announced
+  (doseq [[label f fields]
+          [["tags" #(retrieve/handle-update-tags {:id "e1" :add_tags ["x"]}) [:tags]]
+           ["promote" #(lifecycle/handle-promote {:id "e1"}) [:duration :expires]]
+           ["demote" #(lifecycle/handle-demote {:id "e1"}) [:duration :expires]]
+           ["duration" #(lifecycle/handle-set-duration {:id "e1" :duration "long"}) [:duration :expires]]
+           ["tier promotion" #(promotion/promote-entry-by-tiers! (entry) 1) [:duration :expires]]]]
+    (testing label
+      (with-entry-store 0
+        (fn [_]
+          (let [[write & more] (announced f)]
+            (is (nil? more))
+            (is (= {:op :updated :id "e1" :memory-type "principle" :project-id "p"}
+                   (select-keys write [:op :id :memory-type :project-id])))
+            (is (= (set fields) (set (:fields write))))))))))
+
+(deftest a-write-that-changes-nothing-is-not-announced
+  (with-entry-store 0
+    (fn [state]
+      (swap! state assoc :duration "permanent")
+      (is (= [] (announced #(lifecycle/handle-promote {:id "e1"}))))
+      (is (= [] (announced #(retrieve/handle-update-tags {:id "e1"}))))
+      (is (= [] (announced #(lifecycle/handle-set-duration {:id "absent" :duration "long"})))))))
+
+(deftest a-removed-tag-is-named
+  (doseq [f [#(retrieve/handle-update-tags {:id "e1" :remove_tags ["emerged-pending"]})
+             #(edit/handle-edit {:id "e1" :tags ["emerged"]})]]
+    (with-entry-store 0
+      (fn [_]
+        (is (= [{:tags ["emerged"] :tags-removed ["emerged-pending"]}]
+               (map #(select-keys % [:tags :tags-removed]) (announced f))))))))
+
+(deftest a-decision-drops-the-cached-block
+  (block-cache/reset-cache!)
+  (try
+    (with-entry-store 0
+      (fn [state]
+        (let [policy {:fresh-ms 60000 :max-age-ms 600000 :drop-tags #{"emerged-pending"}}
+              read!  #(block-cache/cached [:block :waiting "p"] policy
+                                          (fn [] (count (filter #{"emerged-pending"} (:tags @state)))))]
+          (is (= 1 (read!)))
+          (retrieve/handle-update-tags {:id "e1" :remove_tags ["emerged-pending"]})
+          (is (= 0 (read!)) "the block is computed again, not served from the cache"))))
+    (finally (block-cache/reset-cache!))))
+
+(deftest the-lock-is-reentrant-and-lets-a-throw-out
+  (is (= :inner (core/with-entry-lock "e1" (core/with-entry-lock "e1" :inner))))
+  (is (= "boom" (try (core/with-entry-lock "e1" (throw (ex-info "boom" {})))
+                     (catch Exception e (ex-message e)))))
+  (is (= :free (deref (future (core/with-entry-lock "e1" :free)) 2000 :held))))
+
+(deftest the-tags-answer-is-unchanged
+  (with-entry-store 0
+    (fn [_]
+      (is (= {:id "e1" :tags ["emerged" "x"]}
+             (json/read-str (:text (retrieve/handle-update-tags
+                                    {:id "e1" :add_tags ["x"] :remove_tags ["emerged-pending"]}))
+                            :key-fn keyword))))))

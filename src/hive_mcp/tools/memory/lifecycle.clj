@@ -8,7 +8,7 @@
 
    Re-exports handle-decay and handle-xpoll-promote for backward compatibility
    with tools/memory.clj facade."
-  (:require [hive-mcp.tools.memory.core :refer [with-store with-entry]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! with-entry with-entry-lock with-store]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.memory.duration :as dur]
@@ -40,16 +40,25 @@
 ;; Duration Management
 ;; =============================================================================
 
+(defn- write-duration!
+  "Write `duration` and its expiry on `entry` and announce it. Returns the
+   store's answer."
+  [id entry duration]
+  (let [updates {:duration duration
+                 :expires  (or (dur/calculate-expires duration) "")}
+        updated (with-resilience
+                  (mem-proto/update-entry! (mem-proto/get-store) id updates))]
+    (announce-update! id entry (merge entry updates) (keys updates))
+    updated))
+
 (defn handle-set-duration
   "Set duration category for a memory entry."
   [{:keys [id duration]}]
   (log/info "mcp-memory-set-duration:" id duration)
   (with-store
-    (with-resilience
-      (let [store (mem-proto/get-store)
-            expires (dur/calculate-expires duration)
-            updated (mem-proto/update-entry! store id {:duration duration
-                                                       :expires (or expires "")})]
+    (with-entry-lock id
+      (let [entry   (with-resilience (mem-proto/get-entry (mem-proto/get-store) id))
+            updated (when entry (write-duration! id entry duration))]
         (if updated
           {:type "text" :text (json/write-str (fmt/entry->json-alist updated))}
           (mcp-error "Entry not found"))))))
@@ -57,17 +66,14 @@
 (defn- shift-entry-duration
   "Shift entry duration by delta steps."
   [id delta boundary-msg]
-  (with-entry [entry id]
-    (let [{:keys [new-duration changed?]} (dur/shift-duration (:duration entry) delta)]
-      (if-not changed?
-        {:type "text" :text (json/write-str {:message boundary-msg
-                                             :duration new-duration})}
-        (let [store (mem-proto/get-store)
-              expires (dur/calculate-expires new-duration)
-              updated (with-resilience
-                        (mem-proto/update-entry! store id {:duration new-duration
-                                                           :expires (or expires "")}))]
-          {:type "text" :text (json/write-str (fmt/entry->json-alist updated))})))))
+  (with-entry-lock id
+    (with-entry [entry id]
+      (let [{:keys [new-duration changed?]} (dur/shift-duration (:duration entry) delta)]
+        (if-not changed?
+          {:type "text" :text (json/write-str {:message boundary-msg
+                                               :duration new-duration})}
+          {:type "text" :text (json/write-str (fmt/entry->json-alist
+                                               (write-duration! id entry new-duration)))})))))
 
 (defn handle-promote
   "Promote memory entry to longer duration."
