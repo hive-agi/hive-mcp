@@ -76,6 +76,8 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 - The `by` in the answer of `hivemind ask` names the responder: the request
   caller for `hivemind respond`, `client:<id>` for a WebSocket client.
+- Tier 3 escalation and the executor's approval prompt take an approval only
+  from an answer with `human-surface?` true.
 
 - The embedding-space id no longer depends on `embeddings.query-template`: a
   query template changes no stored vector. Ids of stamped collections stay.

@@ -38,7 +38,7 @@
     (swap! *hivemind-asks* conj {:agent-id agent-id
                                  :question question
                                  :options options}))
-  {:decision (first options) :by "test"})
+  {:decision (first options) :by "test" :human-surface? true})
 
 (defn mock-ask-deny
   "Mock hivemind/ask! that denies."
