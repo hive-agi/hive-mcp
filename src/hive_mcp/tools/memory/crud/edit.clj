@@ -330,6 +330,19 @@
                 (or (ex-message t) (str (class t)))))))
 
 
+(defn- store-failure-text
+  "What the store said about a refused update, from its answer `raw`: the error
+   key, its own message when it gave one, and for content over the size limit
+   what to do about it. nil when the store named no error."
+  [raw]
+  (when-let [err (and (map? raw) (:error raw))]
+    (let [{:keys [message oversize]} (:detail raw)]
+      (str "; store said " (pr-str err)
+           (when-not (str/blank? (str message)) (str ": " message))
+           (when (some #(= :content (:field %)) oversize)
+             (str ". Shorten the content or split the entry; sealed content is"
+                  " about a third larger than its text"))))))
+
 (defn- apply-edit!
   "Apply a single edit to whichever registered store holds the entry. Returns a
    result map describing the outcome, or nil when no store has the id. Does not
@@ -354,8 +367,7 @@
               (when-not updated
                 (throw (ex-info (str "Memory store update failed for " id
                                      " (not visible on read-back after one retry"
-                                     (when-let [err (and (map? raw) (:error raw))]
-                                       (str "; store said " (pr-str err)))
+                                     (store-failure-text raw)
                                      ")")
                                 {:type :memory-update-failed
                                  :id id
