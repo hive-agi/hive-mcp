@@ -696,9 +696,9 @@
    a holder even when `parent` names another agent. `steal_claim` true
    takes the card over. A card held by the parked run that a wake continues with
    this spawn goes to the new ling (`take-over-card`). A claim the card-triple
-   guard refuses (requires not met, ruling 20261219140226-1a2c6438 item 7a)
-   refuses the spawn with the guard's reason. No card, no owner, or a claim that
-   cannot be checked (store down, unknown card) never blocks a spawn."
+   guard refuses (requires not met) refuses the spawn with the guard's reason. No
+   card, no owner, or a claim that cannot be checked (store down, unknown card)
+   never blocks a spawn."
   [{:keys [kanban_task_id steal_claim name] :as params}]
   (when-not (str/blank? (str kanban_task_id))
     (when-let [owner (effective-parent params)]
