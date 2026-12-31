@@ -55,6 +55,14 @@
                    :kind  (:kind owner)
                    :known (vec (remove #{:default} (keys (methods open-resumer))))})))
 
+(defmulti end-successor!
+  "End the ling `successor` that a wake of `owner` started although its wait was
+   cancelled during the attempt. Answers true when it ended, nil for an owner kind
+   that starts no ling (the default); throws when it could not be ended."
+  (fn [owner _successor] (:kind owner)))
+
+(defmethod end-successor! :default [_owner _successor] nil)
+
 (defmulti arm-on-create?
   "True when an awaiter for `owner` is armed as soon as it is created.
 

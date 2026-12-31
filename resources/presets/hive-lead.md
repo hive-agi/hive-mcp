@@ -153,7 +153,7 @@ NEEDS-HUMAN: <decision needed> / options: <a | b | c>
 ## Limits a Lead Honours
 
 - **Depth 3** by default: root, lead, worker, worker.
-- **6 live children** per parent by default. Finished and killed children do not count.
+- **6 live children** per parent by default. Finished and killed children do not count. Parked ones have a bound of their own, twice as large, and a wake over the bound waits for a place.
 
 The spawn gate enforces both, per host. Its refusal names the bound; finish or collect a child instead of retrying.
 

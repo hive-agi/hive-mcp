@@ -151,6 +151,31 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 - The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
   native crash (exit 134 or 139), as it does after an OOM death, and within
   the same restart budget. (kanban 20261123192927-04283564)
+- The wake of a parked run asks the extension `:await/wake-gate`, when an addon
+  registers one, whether it may start its successor now. A wake that has to wait
+  spends no attempt, says under `waiting` in `await list` what it waits for, and
+  asks again until it may go.
+- Resuming a run by hand also ends a wake of that run that waits for a place,
+  rests between two attempts or has given up. When an attempt is under way at
+  that moment and fails, no other follows. Each of them used to start a second
+  successor later, or to stay in `await list` for good.
+- The successor of a parked run takes over the kanban card that run holds, also
+  when the host restarted meanwhile. A spawn that only carries a successor's name
+  does not, and a second attempt of one wake does not take the card from the ling
+  of the first while that one is at work.
+- A run that somebody resumes by hand is reserved on disk before the ling starts.
+  Its wake waits until the spawn answered, and a host that stops in between starts
+  no second successor when it is up again. `agent spawn` with `resume.run_id` is
+  refused while a wake or another resume by hand is starting a ling for that run.
+- `await cancel` during a wake attempt also stops the ling of that attempt: it is
+  not started any more, or is ended when it was. `await list status=cancelled`
+  says so under `resume`, and names a ling that could not be ended.
+- A wake survives an interrupt of the thread that saves it, and a save that fails.
+  Both used to lose the wake ("await: resume crashed" in the log).
+- A wake counts as done only when the spawn says it started a ling. One refused
+  under heap pressure, for want of a place or because no backend serves the
+  provider was taken for a started ling, and the parked run was never continued.
+  It is retried now.
 - Inbox mail stays pending when its block does not fit a tool answer. An
   oversized message is identified by sequence with instructions to recover
   it whole using `swarm inbox read inbox=… seq=…`. Send receipts point to
