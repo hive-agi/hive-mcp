@@ -96,6 +96,17 @@
       {:id id :promoted false :duration original}
       (persist-promotion! entry final-duration tiers-promoted))))
 
+(defn- promote-stored!
+  "`promote-entry-by-tiers!` for the row the store holds under `id` now, read
+   and written under the entry's lock: a scan may have seen the entry some time
+   ago, and a duration set since then is raised, not overwritten. nil when the
+   store does not answer with that row."
+  [id tiers]
+  (with-entry-lock id
+    (let [entry (with-resilience (mem-proto/get-entry (mem-proto/get-store) id))]
+      (when (and id (= id (:id entry)))
+        (promote-entry-by-tiers! entry tiers)))))
+
 ;; =============================================================================
 ;; MCP Handler
 ;; =============================================================================
@@ -115,10 +126,7 @@
             plans       (mapv build-xpoll-plan candidates)
             results     (if dry_run
                           plans
-                          (vec (for [plan plans
-                                     :let [entry (mem-proto/get-entry store (:id plan))]
-                                     :when entry]
-                                 (promote-entry-by-tiers! entry (:tiers_to_promote plan)))))
+                          (into [] (keep #(promote-stored! (:id %) (:tiers_to_promote %))) plans))
             promoted-ct (count (filter :promoted results))
             plan-keys   [:id :duration :cross_projects :cross_project_count :next_duration]
             result-keys [:id :promoted :old_duration :new_duration :tiers_promoted]
@@ -154,7 +162,8 @@
                                      :let [tiers (crystal/scope-tiers entry)]
                                      :when (pos? tiers)]
                                  (try
-                                   (promote-entry-by-tiers! entry tiers)
+                                   (or (promote-stored! (:id entry) tiers)
+                                       {:id (:id entry) :promoted false})
                                    (catch Exception e
                                      (log/warn "run-xpoll-cycle!: failed to promote" (:id entry)
                                                ":" (.getMessage e))

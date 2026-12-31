@@ -4,6 +4,7 @@
    outlives a decision."
   (:require [clojure.data.json :as json]
             [clojure.test :refer [deftest is testing]]
+            [hive-mcp.crystal.core :as crystal]
             [hive-mcp.events.write-events :as write-events]
             [hive-mcp.protocols.memory :as proto]
             [hive-mcp.test-support.registry-isolation :as isolation]
@@ -97,6 +98,29 @@
             (is (= {:op :updated :id "e1" :memory-type "principle" :project-id "p"}
                    (select-keys write [:op :id :memory-type :project-id])))
             (is (= (set fields) (set (:fields write))))))))))
+
+(defn- with-stale-scan
+  "`store`, whose scan still answers `row` as it was before."
+  [store row]
+  (reify proto/IMemoryStore
+    (connected? [_] true)
+    (get-entry [_ id] (proto/get-entry store id))
+    (update-entry! [_ id updates] (proto/update-entry! store id updates))
+    (query-entries [_ _] [row])))
+
+(deftest a-tier-promotion-counts-from-the-duration-the-entry-has-now
+  (with-redefs [crystal/scope-eligible? (constantly true)
+                crystal/scope-tiers     (constantly 1)]
+    (doseq [[label promote!] [["cycle" #(promotion/run-xpoll-cycle! {})]
+                              ["tool" #(promotion/handle-xpoll-promote {})]]]
+      (testing label
+        (with-entry-store 0
+          (fn [state]
+            (proto/set-store! (with-stale-scan (proto/get-store) @state))
+            (lifecycle/handle-set-duration {:id "e1" :duration "long"})
+            (promote!)
+            (is (= "permanent" (:duration @state))
+                "raised from long, not from the short the scan saw")))))))
 
 (deftest a-write-that-changes-nothing-is-not-announced
   (with-entry-store 0
