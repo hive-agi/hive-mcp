@@ -9,7 +9,8 @@
             [taoensso.timbre :as log]
             [hive-mcp.swarm.datascript.schema :as s]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.channel.lineage :as lineage]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -23,7 +24,13 @@
   (delegate/ensure-adapters!)
   (impl sym))
 
-(defn add-slave! {:arglists '([slave-id {:keys [name status depth parent presets cwd project-id kanban-task-id], :or {status :idle, depth 1}}])} [& args] (apply (impl! 'add-slave!) args))
+(defn add-slave!
+  "Register a slave and journal who spawned it (`lineage/remember-spawn!`)."
+  {:arglists '([slave-id {:keys [name status depth parent presets cwd project-id kanban-task-id], :or {status :idle, depth 1}}])}
+  [& [slave-id opts :as args]]
+  (let [report (apply (impl! 'add-slave!) args)]
+    (lineage/remember-spawn! slave-id (:parent opts))
+    report))
 
 ;; Contracts transcribe hive-datascript.swarm.lings, where the behaviour lives.
 ;; A missing entity answers nil; a :pre the store asserts (a string id, a known

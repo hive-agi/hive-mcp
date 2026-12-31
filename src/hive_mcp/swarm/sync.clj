@@ -52,7 +52,8 @@
             [hive-spi.addon.headless :as headless]
             [malli.core :as m]
             [hive-mcp.swarm.bootstrap.protocol :as bp]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [hive-mcp.channel.lineage :as lineage]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -293,8 +294,10 @@
         (if existing
           (log/debug "Sync: slave" slave-id "already registered by JVM spawn (status:"
                      (:slave/status existing) ") — skipping add-slave! to preserve status")
-          (proto/add-slave! reg slave-id {:status :initializing :name name :depth depth
-                                          :parent parent-id :cwd cwd :project-id project-id}))
+          (do
+            (proto/add-slave! reg slave-id {:status :initializing :name name :depth depth
+                                            :parent parent-id :cwd cwd :project-id project-id})
+            (lineage/remember-spawn! slave-id parent-id)))
         ;; Write-through to durable bootstrap projection
         (snapshot-slave-write-through! slave-id
                                        {:name name
@@ -623,6 +626,8 @@
         parent-row? (boolean (some->> (:parent-id slave) (proto/get-slave reg)))]
     (proto/add-slave! reg slave-id {:status status :name name :depth depth
                                     :cwd cwd :project-id project-id})
+    ;; At 0: rows are restored in any order, a child may come before its parent.
+    (lineage/remember-spawn! slave-id (:parent-id slave) 0)
     (let [updates (restore-updates slave parent-row?)]
       (when (seq updates)
         (proto/update-slave! reg slave-id updates)))

@@ -12,8 +12,11 @@
 
    The event handlers and start-sync! need the swarm store (hive-datascript)
    and run in test-swarm/hive_mcp/swarm/sync_test.clj."
-  (:require [clojure.test :refer [deftest is use-fixtures]]
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [hive-mcp.agent.grant :as grant]
+            [hive-mcp.channel.lineage :as lineage]
             [hive-mcp.hooks.core :as hooks]
+            [hive-mcp.spi.emacs :as daemon-store]
             [hive-mcp.swarm.sync :as sync]
             [hive-schemas.test :as hst]
             [hive-spi.swarm.bootstrap :as bootstrap]
@@ -27,7 +30,9 @@
 (use-fixtures :each
   (fn [f]
     (let [before (sync/get-hooks-registry)]
-      (try (f) (finally (sync/set-hooks-registry! before))))))
+      (try
+        (with-redefs [lineage/spawn-journal (atom [])] (f))
+        (finally (sync/set-hooks-registry! before))))))
 
 (def ^:private Row
   [:map
@@ -164,3 +169,38 @@
     (is (= {:slave/restored-at now :slave/restored-status :idle :slave/parent-id "gone"}
            (select-keys (get updates "stray") restore-keys))
         "an absent parent is kept as an id, never as a dangling lookup ref")))
+
+(defn- journaled
+  "The journal's [parent known-time?] of agent ID, nil when it holds none."
+  [id]
+  (some #(when (= id (:id %)) [(:parent %) (pos? (:at %))]) (lineage/spawns [])))
+
+(deftest a-ling-this-server-did-not-spawn-is-journaled-too-test
+  (testing "restored from the snapshot, a child before its parent"
+    (restore-through-registry
+     [{:slave-id "journal-child" :status :idle :spawn-mode :headless :project-id "p"
+       :parent-id "journal-ling"}
+      {:slave-id "journal-ling" :status :idle :spawn-mode :headless :project-id "p"
+       :parent-id "coordinator:journal"}
+      {:slave-id "journal-orphan" :status :idle :spawn-mode :headless :project-id "p"}]
+     #{} #inst "2026-10-22T12:00:00Z")
+    (is (= ["journal-ling" false] (journaled "journal-child")))
+    (is (= ["coordinator:journal" false] (journaled "journal-ling")))
+    (is (nil? (journaled "journal-orphan")))
+    (is (= #{"coordinator:journal" "journal-ling" "journal-child"}
+           (:lineage (lineage/descent "coordinator:journal" (lineage/spawns []))))))
+  (testing "announced by the editor"
+    (let [slot   @#'sync/swarm-registry-atom
+          before @slot]
+      (sync/set-swarm-registry! (recording-registry (atom []) #{"journal-known"}))
+      (try
+        (with-redefs [grant/registry-get-slave (constantly nil)
+                      daemon-store/ensure-default-daemon! (constantly nil)
+                      daemon-store/select-daemon-for-ling (constantly {:daemon-id "d"})
+                      daemon-store/bind-ling! (constantly nil)]
+          (doseq [id ["journal-emacs" "journal-known"]]
+            (#'sync/handle-slave-spawned {:slave-id id :parent-id "coordinator:journal"})))
+        (finally (reset! slot before))))
+    (is (= ["coordinator:journal" true] (journaled "journal-emacs")))
+    (is (nil? (journaled "journal-known"))
+        "a row that is already there was journaled when it was registered")))
