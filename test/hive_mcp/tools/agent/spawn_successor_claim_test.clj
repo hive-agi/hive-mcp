@@ -9,6 +9,7 @@
             [hive-mcp.await.ports :as ports]
             [hive-mcp.await.resumers.hive-agent-run :as har]
             [hive-mcp.protocols.memory :as proto]
+            [hive-mcp.swarm.datascript.queries :as queries]
             [hive-mcp.tools.agent.spawn :as spawn]
             [hive-mcp.tools.kanban.events :as events]
             [hive-mcp.tools.kanban.handover :as handover]))
@@ -31,8 +32,10 @@
 
 (defn- holder [] (get-in @card [:content :claim :owner]))
 
-(def ^:private store
-  "A store that holds `card` and nothing else."
+(defn- new-store
+  "A store that holds `card` and nothing else. A new one per test, because the
+   kanban facade lays its last writes over what the same store answers."
+  []
   (reify proto/IMemoryStore
     (connect! [_ _] true) (disconnect! [_] nil) (connected? [_] true)
     (health-check [_] {:healthy? true}) (add-entry! [_ entry] (:id entry))
@@ -51,9 +54,10 @@
 (use-fixtures :each
   (fn [t]
     (let [previous (:default (proto/registered-stores))]
-      (proto/register-store! :default store)
+      (proto/register-store! :default (new-store))
       (reset! har/spawn-fn spawn!)
-      (try (t)
+      (try (binding [spawn/*get-slave* (constantly nil) spawn/*ling-parked?* (constantly false)]
+             (t))
            (finally
              (reset! har/spawn-fn nil)
              (proto/unregister-store! :default)
@@ -83,6 +87,36 @@
   (reset! har/spawn-fn spawn!)
   (is (= "lander-wg1a2" (:spawned (wake! "lander" 2))))
   (is (= "lander-wg1a2" (holder))))
+
+(deftest a-card-is-not-taken-from-an-earlier-attempt-that-is-at-work
+  (testing "its ling runs, though the answer of its spawn was lost"
+    (held-by! "lander-wg1")
+    (binding [spawn/*get-slave* {"lander-wg1" {:slave/id "lander-wg1" :slave/status :working
+                                               :slave/spawned-at 1}}]
+      (is (:refused (wake! "lander" 2)))
+      (is (= "lander-wg1" (holder)))))
+  (testing "its ling waits for a wake of its own"
+    (held-by! "lander-wg1")
+    (binding [spawn/*ling-parked?* (partial = "lander-wg1")]
+      (is (:refused (wake! "lander" 2)))
+      (is (= "lander-wg1" (holder))))))
+
+(defn- taken-from-an-attempt-with-row? [row]
+  (held-by! "lander-wg1")
+  (binding [spawn/*get-slave* {"lander-wg1" (assoc row :slave/id "lander-wg1")}]
+    (= "lander-wg1a2" (:spawned (wake! "lander" 2)) (holder))))
+
+(deftest a-card-is-taken-from-an-earlier-attempt-whose-ling-is-over
+  (is (taken-from-an-attempt-with-row? {:slave/status :terminated :slave/spawned-at 1})))
+
+(deftest a-card-is-taken-from-an-earlier-attempt-whose-ling-never-started
+  (is (taken-from-an-attempt-with-row? {:slave/status :working})))
+
+(deftest the-successor-takes-the-card-of-a-parked-run-whose-row-a-restart-ended
+  (held-by! "lander")
+  (with-redefs [queries/get-slave {"lander" {:slave/id "lander" :slave/status :terminated}}]
+    (is (= "lander-wg1" (:spawned (wake! "lander")))))
+  (is (= "lander-wg1" (holder))))
 
 (deftest a-card-that-changes-hands-meanwhile-stays-with-its-new-holder
   (held-by! "lander")

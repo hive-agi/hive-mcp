@@ -90,18 +90,33 @@
 
 (defn succeeds?
   "True when ling id `successor` continues the runs of ling id `earlier`: one
-   ROOT, and `earlier` at the same or an earlier generation. Unlike `same-ling?`
-   it does not read a bare -r<n> as a resume, so lander-r3-wg1 does not succeed
-   lander. Pure."
+   ROOT, and `earlier` at an earlier generation. Unlike `same-ling?` it does not
+   read a bare -r<n> as a resume, so lander-r3-wg1 does not succeed lander. Pure."
+  [successor earlier]
+  (let [s (parse successor) e (parse earlier)]
+    (boolean (and s e
+                  (= (:root s) (:root e))
+                  (< (:generation e) (:generation s))))))
+
+(defn- attempt-of
+  "The wake attempt that named ling id `id`: k of a trailing -wg<n>a<k>, else 1."
+  [id]
+  (or (some-> (re-find #"-wg\d+a(\d+)$" (str id)) second parse-long) 1))
+
+(defn retries?
+  "True when ling id `successor` is a later attempt of the wake that named ling id
+   `earlier`: one ROOT, one generation, a higher attempt (lander-wg1a2 after
+   lander-wg1). Says nothing about whether `earlier` ever started. Pure."
   [successor earlier]
   (let [s (parse successor) e (parse earlier)]
     (boolean (and s e
                   (pos? (:generation s))
-                  (= (:root s) (:root e))
-                  (<= (:generation e) (:generation s))))))
+                  (= s e)
+                  (< (attempt-of earlier) (attempt-of successor))))))
 
 (m/=> parse [:=> [:cat :any] [:maybe [:map [:root :string] [:generation :int]]]])
 (m/=> root-of [:=> [:cat :any] [:maybe :string]])
 (m/=> successor-id [:function [:=> [:cat :any] :string] [:=> [:cat :any :any] :string]])
 (m/=> succeeds? [:=> [:cat :any :any] :boolean])
+(m/=> retries? [:=> [:cat :any :any] :boolean])
 (m/=> same-ling? [:=> [:cat [:maybe :any] [:maybe :any]] :boolean])
