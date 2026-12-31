@@ -21,7 +21,9 @@
 
 (def ^:private spawns (atom []))
 
-(def ^:private spawn-answer (atom (fn [_p] {:type "text" :text "{}"})))
+(defn- a-started-ling [{:keys [name]}] (mcp-json {:success true :agent-id name}))
+
+(def ^:private spawn-answer (atom a-started-ling))
 
 (def owner {:kind :hive-agent-run :run-id "run-abc" :cwd "/tmp" :ling-id "ling-7"
             :model "sonnet" :parent "coord-1" :spawned-by "coord-1"
@@ -32,7 +34,7 @@
 (use-fixtures :each
   (fn [t]
     (reset! spawns [])
-    (reset! spawn-answer (fn [_p] {:type "text" :text "{}"}))
+    (reset! spawn-answer a-started-ling)
     (reset! har/spawn-fn (fn [p] (swap! spawns conj p) (@spawn-answer p)))
     (try (t) (finally (reset! har/spawn-fn nil)))))
 
@@ -140,7 +142,9 @@
   (doseq [[label answer] [["a bare map" {:success false :deferred true}]
                           ["the heap refusal of the spawn tool" (heap-refusal-of-the-spawn-tool)]
                           ["a refused spawn, as JSON text"
-                           (mcp-json {:success false :refused true :message "no place"})]]]
+                           (mcp-json {:success false :refused true :message "no place"})]
+                          ["a refusal that says only :error"
+                           (mcp-json {:error :spawn/provider-not-served :provider "x"})]]]
     (testing label
       (is (not (:isError answer)) "no MCP error, so the flag alone says nothing")
       (wake-answered-with! answer))))

@@ -125,9 +125,10 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   says so under `resume`, and names a ling that could not be ended.
 - A wake survives an interrupt of the thread that saves it, and a save that fails.
   Both used to lose the wake ("await: resume crashed" in the log).
-- A wake whose spawn is refused under heap pressure or for want of a place is
-  retried. The refusal comes as JSON text, was taken for a started ling, and the
-  parked run was never continued.
+- A wake counts as done only when the spawn says it started a ling. One refused
+  under heap pressure, for want of a place or because no backend serves the
+  provider was taken for a started ling, and the parked run was never continued.
+  It is retried now.
 - Inbox mail stays pending when its block does not fit a tool answer. An
   oversized message is identified by sequence with instructions to recover
   it whole using `swarm inbox read inbox=… seq=…`. Send receipts point to

@@ -143,17 +143,23 @@
 
 (m/=> answer-data [:=> [:cat :any] [:maybe :map]])
 
-(defn- answer-failed?
-  "True when a spawn answer is a refusal or a deferral: an MCP :isError
-   response, or one that says :success false. Heap pressure and a refused
-   spawn answer the second as JSON text and are NOT :isError, which is how a
-   wake used to be lost silently. Pure."
+(defn- error-answer?
+  "Is `resp` an MCP error? Pure."
   [resp]
-  (boolean
-   (or (and (map? resp) (:isError resp))
-       (false? (:success (answer-data resp))))))
+  (boolean (and (map? resp) (:isError resp))))
 
-(m/=> answer-failed? [:=> [:cat :any] :boolean])
+(m/=> error-answer? [:=> [:cat :any] :boolean])
+
+(defn- started?
+  "Did the answer `resp` of `agent spawn` start a ling? Only one that says
+   :success true did. A refusal is not always an MCP error: heap pressure says
+   :success false as JSON text, and a provider no backend serves says only
+   :error. Taking those for a started ling lost the wake silently. Pure."
+  [resp]
+  (and (not (error-answer? resp))
+       (true? (:success (answer-data resp)))))
+
+(m/=> started? [:=> [:cat :any] :boolean])
 
 (def ^:private kind
   "The owner kind this resumer serves."
@@ -183,7 +189,7 @@
       (let [params (spawn-params owner (:id awaiter) prompt attempt)
             resp   (binding [wake-gate/*successor* (:name params)]
                      ((resolve-spawn) params))]
-        (when (answer-failed? resp)
+        (when-not (started? resp)
           (throw (ex-info (str "await: resume spawn refused: "
                                (or (answer-text resp) (pr-str resp)))
                           {:error :await/resume-refused
@@ -201,7 +207,7 @@
    and still finishes its turn counts."
   [resp]
   (let [{:keys [killed? aborted?]}
-        (when-not (answer-failed? resp) (answer-data resp))]
+        (when-not (error-answer? resp) (answer-data resp))]
     (boolean (or killed? aborted?))))
 
 (m/=> ended? [:=> [:cat :any] :boolean])

@@ -49,7 +49,7 @@
 (defn- spawn! [params]
   (if-let [refusal (spawn/kanban-claim-refusal params)]
     {:isError true :text refusal}
-    {:type "text" :text "{}"}))
+    {:type "text" :text "{\"success\":true}"}))
 
 (use-fixtures :each
   (fn [t]
