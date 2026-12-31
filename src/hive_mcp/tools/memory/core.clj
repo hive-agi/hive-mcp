@@ -61,19 +61,46 @@
   [id & body]
   `(call-with-entry-lock ~id (fn [] ~@body)))
 
+(defn- shows-write?
+  "True when ENTRY, a fresh read, carries every field of UPDATES. Tags compare
+   as sets and no expiry equals a blank one: a store keeps neither as sent."
+  [entry updates]
+  (every? (fn [[k v]]
+            (let [now (get entry k)]
+              (case k
+                :tags    (= (set v) (set now))
+                :expires (= (str v) (str now))
+                (= v now))))
+          updates))
+
+(defn settled-write
+  "ANSWER, what STORE said to a write of UPDATES on the entry ID. When that is
+   a failure the entry is read once more, and the answer is that entry if it
+   shows every update: a write that timed out can still have landed."
+  [store id updates answer]
+  (or (when (contract/failure? answer)
+        (let [now (try (mem-proto/get-entry store id) (catch Exception _ nil))]
+          (when (and (contract/entry? now) (shows-write? now updates))
+            now)))
+      answer))
+
+(m/=> settled-write [:=> [:cat :any :any :map :any] :any])
+
 (defn write-refusal
   "The error text when ANSWER, what a store said to a write of the entry ID,
-   means that nothing was written; nil when the write landed. WHAT names the
-   part that was to change."
+   does not confirm the write; nil when it does. The text never claims that
+   nothing was written: a store that timed out may still save the change.
+   WHAT names the part that was to change."
   [what id answer]
   (cond
     (nil? answer)
     "Entry not found"
 
     (contract/failure? answer)
-    (str what " of " id " not changed; store said "
-         (pr-str (:error answer)) " "
-         (or (:message answer) (str/join "; " (:errors answer))))))
+    (let [{:keys [error message errors detail]} answer
+          reason (or message (:message detail) (not-empty (str/join "; " errors)))]
+      (str what " of " id " not confirmed; store said "
+           (str/join ": " (remove nil? [(some-> error pr-str) reason]))))))
 
 (m/=> write-refusal [:=> [:cat :string :any :any] [:maybe :string]])
 

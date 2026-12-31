@@ -1,6 +1,6 @@
 (ns hive-mcp.tools.memory.crud.write
   "Write operations for memory: add entry with KG edge creation."
-  (:require [hive-mcp.tools.memory.core :refer [with-store]]
+  (:require [hive-mcp.tools.memory.core :refer [settled-write with-store write-refusal]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.memory.duration :as dur]
@@ -911,15 +911,22 @@
                 merged-tags (dedup-merged-tags (:tags existing) tags-with-scope)
                 updated (if stored-retry?
                           existing
-                          (run-stage! progress :dedup-update
-                                      #(with-stage-resilience
-                                         (mem-proto/update-entry! store (:id existing) {:tags merged-tags}))))]
-            (when-not stored-retry?
-              (log/info "Duplicate found, merged tags:" (:id existing))
-              (write-events/notify! :updated {:id (:id existing) :memory-type type
-                                              :tags merged-tags :project-id project-id
-                                              :fields [:tags]}))
-            (mcp-json (fmt/entry->receipt updated)))
+                          (settled-write
+                           store (:id existing) {:tags merged-tags}
+                           (run-stage! progress :dedup-update
+                                       #(with-stage-resilience
+                                          (mem-proto/update-entry! store (:id existing) {:tags merged-tags})))))
+                refused (write-refusal "Tags" (:id existing) updated)]
+            (if refused
+              (mcp-error (str "This content is already stored as " (:id existing)
+                              ", but its tags were not merged: " refused))
+              (do
+                (when-not stored-retry?
+                  (log/info "Duplicate found, merged tags:" (:id existing))
+                  (write-events/notify! :updated {:id (:id existing) :memory-type type
+                                                  :tags merged-tags :project-id project-id
+                                                  :fields [:tags]}))
+                (mcp-json (fmt/entry->receipt updated)))))
           (let [_ (when (= type "plan") (validate-plan-gate! content))
                 _ (when (= type "role") (validate-role-gate! content))
                 record (when (and (not kanban-create?)

@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing]]
             [hive-mcp.crystal.core :as crystal]
             [hive-mcp.events.write-events :as write-events]
+            [hive-mcp.knowledge-graph.edges :as kg-edges]
             [hive-mcp.protocols.memory :as proto]
             [hive-mcp.test-support.registry-isolation :as isolation]
             [hive-mcp.tools.catchup.block-cache :as block-cache]
@@ -13,6 +14,7 @@
             [hive-mcp.tools.memory.core :as core]
             [hive-mcp.tools.memory.crud.edit :as edit]
             [hive-mcp.tools.memory.crud.retrieve :as retrieve]
+            [hive-mcp.tools.memory.crud.write :as write]
             [hive-mcp.tools.memory.lifecycle :as lifecycle]
             [hive-mcp.tools.memory.promotion :as promotion]
             [hive-mcp.tools.memory.review :as review]
@@ -143,6 +145,7 @@
   (reify proto/IMemoryStore
     (connected? [_] true)
     (get-entry [_ _] row)
+    (find-duplicate [_ _ _ _] row)
     (update-entry! [_ _ _] (swap! asked inc) answer)
     (delete-entry! [_ _] (swap! asked inc) answer)))
 
@@ -161,6 +164,9 @@
                      ["demote" #(lifecycle/handle-demote {:id "e1"})]
                      ["duration" #(lifecycle/handle-set-duration {:id "e1" :duration "long"})]
                      ["expire" #(lifecycle/handle-expire {:id "e1"})]
+                     ["access" #(analytics/handle-log-access {:id "e1"})]
+                     ["feedback" #(analytics/handle-feedback {:id "e1" :feedback "helpful"})]
+                     ["ratio" #(analytics/handle-helpfulness-ratio {:id "e1"})]
                      ["review" #(review/handle-review {:id "e1" :verdict "approve"})]]]
     (testing label
       (with-refusing-store outage outage
@@ -180,6 +186,12 @@
                            #(when (:isError %) (:text %))]
                           ["duration" #(lifecycle/handle-set-duration {:id "e1" :duration "long"})
                            #(when (:isError %) (:text %))]
+                          ["access" #(analytics/handle-log-access {:id "e1"})
+                           #(when (:isError %) (:text %))]
+                          ["feedback" #(analytics/handle-feedback {:id "e1" :feedback "helpful"})
+                           #(when (:isError %) (:text %))]
+                          ["add of a known content" #(write/handle-add {:type "note" :content "body"})
+                           #(when (:isError %) (:text %))]
                           ["tier promotion" #(promotion/promote-entry-by-tiers! (entry) 1)
                            #(when (false? (:promoted %)) (:error %))]]]
     (testing (str label ", " why)
@@ -190,6 +202,58 @@
             (is (= 1 @asked))
             (is (str/includes? (str (text @answer)) said))
             (is (= [] seen))))))))
+
+(deftest an-entry-the-store-did-not-delete-keeps-its-edges
+  (let [cleaned (atom [])]
+    (with-redefs [kg-edges/remove-edges-for-node! (fn [id] (swap! cleaned conj id) 1)]
+      (with-refusing-store (entry) outage
+        (fn [asked]
+          (let [answer (atom nil)
+                seen   (announced #(reset! answer (lifecycle/handle-expire {:id "e1"})))]
+            (is (= 1 @asked))
+            (is (:isError @answer))
+            (is (str/includes? (:text @answer) "Deletion of e1 not confirmed"))
+            (is (str/includes? (:text @answer) "connection refused"))
+            (is (= [] seen))
+            (is (= [] @cleaned)))))
+      (with-refusing-store (entry) true
+        (fn [_]
+          (is (= [:deleted] (map :op (announced #(lifecycle/handle-expire {:id "e1"})))))
+          (is (= ["e1"] @cleaned)))))))
+
+(defn- late-store
+  "`store`, which saves every update and then answers `answer`, like a store
+   whose reply was lost."
+  [store answer]
+  (reify proto/IMemoryStore
+    (connected? [_] true)
+    (get-entry [_ id] (proto/get-entry store id))
+    (find-duplicate [_ _ _ _] (proto/get-entry store "e1"))
+    (update-entry! [_ id updates] (proto/update-entry! store id updates) answer)))
+
+(deftest a-write-that-landed-behind-a-failed-answer-is-a-write
+  (doseq [[label f] [["tags" #(retrieve/handle-update-tags {:id "e1" :add_tags ["x"]})]
+                     ["promote" #(lifecycle/handle-promote {:id "e1"})]
+                     ["access" #(analytics/handle-log-access {:id "e1"})]
+                     ["feedback" #(analytics/handle-feedback {:id "e1" :feedback "helpful"})]
+                     ["add of a known content" #(write/handle-add {:type "note" :content "body" :tags ["x"]})]]]
+    (testing label
+      (with-entry-store 0
+        (fn [state]
+          (let [before @state]
+            (proto/set-store! (late-store (proto/get-store) {:error :store/timeout}))
+            (is (not (:isError (f))))
+            (is (not= before @state))))))))
+
+(deftest a-refusal-names-the-reason-and-never-says-nothing-was-written
+  (doseq [[answer text]
+          [[{:error :store/timeout} "Tags of e1 not confirmed; store said :store/timeout"]
+           [{:error :store/down :message "gone"} "Tags of e1 not confirmed; store said :store/down: gone"]
+           [{:error :store/size :detail {:message "too long"}} "Tags of e1 not confirmed; store said :store/size: too long"]
+           [outage "Tags of e1 not confirmed; store said connection refused"]
+           [nil "Entry not found"]
+           [(entry) nil]]]
+    (is (= text (core/write-refusal "Tags" "e1" answer)))))
 
 (deftest a-refused-tier-promotion-is-named-in-the-answer
   (with-redefs [crystal/scope-eligible? (constantly true)
