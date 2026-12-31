@@ -36,7 +36,9 @@
             [hive-spi.kanban.registry :as kanban-port]
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.tools.kanban.transitions :as kt]
-            [hive-mcp.plan.status :as plan-status]))
+            [hive-mcp.plan.status :as plan-status]
+            [hive-mcp.await.lineage :as lineage]
+            [hive-mcp.await.wake-gate :as wake-gate]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -671,6 +673,19 @@
   ([asked-by parent requested]
    (grant/spawn-decision *get-slave* *grant-domain* asked-by parent requested)))
 
+(defn- take-over-card
+  "RES, the answer to a claim of card `task-id`. When it refuses the claim for a
+   holder whose parked run a wake continues right now as `ling-name`, the card is
+   transferred from that holder to `ling-name` instead, and the answer is the
+   transfer's."
+  [{:keys [error holder] :as res} task-id ling-name]
+  (if (and (= :kanban/claim-refused error)
+           (wake-gate/starting? ling-name)
+           (lineage/succeeds? ling-name holder))
+    ((requiring-resolve 'hive-mcp.tools.kanban.handover/dispatch-transfer!)
+     {:task-id task-id :expected-owner holder :new-owner ling-name})
+    res))
+
 (defn kanban-claim-refusal
   "Claim card `kanban-task-id` for the spawner before the ling starts, and
    answer the refusal text when another live owner holds it, else nil. The
@@ -679,21 +694,23 @@
    holds the card and its ling works under that claim. The real caller travels
    beside it as `:_caller_id`, so the agent that took the card is on record as
    a holder even when `parent` names another agent. `steal_claim` true
-   takes the card over. A claim the card-triple guard refuses (requires not
-   met, ruling 20261219140226-1a2c6438 item 7a) refuses the spawn with the
-   guard's reason. No card, no owner, or a claim that cannot be checked
-   (store down, unknown card) never blocks a spawn."
-  [{:keys [kanban_task_id steal_claim] :as params}]
+   takes the card over. A card held by the parked run that a wake continues with
+   this spawn goes to the new ling (`take-over-card`). A claim the card-triple
+   guard refuses (requires not met, ruling 20261219140226-1a2c6438 item 7a)
+   refuses the spawn with the guard's reason. No card, no owner, or a claim that
+   cannot be checked (store down, unknown card) never blocks a spawn."
+  [{:keys [kanban_task_id steal_claim name] :as params}]
   (when-not (str/blank? (str kanban_task_id))
     (when-let [owner (effective-parent params)]
-      (let [res (try ((requiring-resolve 'hive-mcp.tools.kanban.events/dispatch-claim!)
-                      {:task-id kanban_task_id :owner owner
-                       :_caller_id (request-caller params)
-                       :steal-claim? (contains? #{true "true"} steal_claim)})
+      (let [res (try (-> ((requiring-resolve 'hive-mcp.tools.kanban.events/dispatch-claim!)
+                          {:task-id kanban_task_id :owner owner
+                           :_caller_id (request-caller params)
+                           :steal-claim? (contains? #{true "true"} steal_claim)})
+                         (take-over-card kanban_task_id name))
                      (catch Throwable e
                        (log/debug "kanban claim on spawn failed (non-fatal):" (ex-message e))
                        nil))]
-        (when (#{:kanban/claim-refused :kanban/triple-refused} (:error res))
+        (when (#{:kanban/claim-refused :kanban/triple-refused :kanban/handover-refused} (:error res))
           (:message res))))))
 
 (m/=> kanban-claim-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
