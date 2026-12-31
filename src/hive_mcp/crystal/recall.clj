@@ -8,7 +8,8 @@
             [hive-mcp.engine.bounded.protocol :as bp]
             [hive-mcp.extensions.delegate :refer [delegate-or-noop]]
             [hive-mcp.context.request :as ctx]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.crystal.ownership :as ownership]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -27,9 +28,11 @@
   "A CreatedEntry ADT value, one arm per variant."
   [:multi {:dispatch :adt/variant}
    [:entry/scoped [:map [:adt/variant [:= :entry/scoped]] [:id :string] [:timestamp :string]
-                   [:project-id :string] [:type {:optional true} :string]]]
+                   [:project-id :string] [:type {:optional true} :string]
+                   [:agent-id {:optional true} :string]]]
    [:entry/unscoped [:map [:adt/variant [:= :entry/unscoped]] [:id :string] [:timestamp :string]
-                     [:type {:optional true} :string]]]])
+                     [:type {:optional true} :string]
+                     [:agent-id {:optional true} :string]]]])
 
 ;; =============================================================================
 ;; Extension Delegation Helpers
@@ -183,9 +186,11 @@
 (defadt CreatedEntry
   "Session-tracked memory entry. Scoped or unscoped. `:type` is the memory
    type (\"decision\", \"convention\", …) when known — wrap synthesis breaks the
-   session delta down by type so the hivemind piggyback reports real counts."
-  [:entry/scoped   {:id string? :timestamp string? :project-id string? :type string?}]
-  [:entry/unscoped {:id string? :timestamp string? :type string?}])
+   session delta down by type so the hivemind piggyback reports real counts.
+   `:agent-id` is the writer when known: a wrap keeps only what its own session
+   wrote."
+  [:entry/scoped   {:id string? :timestamp string? :project-id string? :type string? :agent-id string?}]
+  [:entry/unscoped {:id string? :timestamp string? :type string? :agent-id string?}])
 
 ;; =============================================================================
 ;; Created IDs Tracking (Session-scoped)
@@ -217,31 +222,38 @@
 (defn register-created-id!
   "Register a created memory entry ID. Constructs CreatedEntry ADT.
    Optional `type` (the memory type string) is threaded onto the entry so
-   wrap synthesis can break the session delta down by type.
+   wrap synthesis can break the session delta down by type. Optional
+   `agent-id` names the writer, so a wrap can tell its own entries from those
+   of another session in the same project; without it the writer is the
+   session of the request in flight, resolved the way `create-recall-event`
+   resolves its reader.
    Bounded: retains at most `created-ids-cap` entries, dropping the oldest."
   ([entry-id project-id] (register-created-id! entry-id project-id nil))
-  ([entry-id project-id type]
+  ([entry-id project-id type] (register-created-id! entry-id project-id type nil))
+  ([entry-id project-id type agent-id]
    (when entry-id
-    (let [ts (.toString (java.time.Instant/now))
-          entry (if project-id
-                  (created-entry :entry/scoped
-                                 (cond-> {:id entry-id :timestamp ts :project-id project-id}
-                                   type (assoc :type type)))
-                  (created-entry :entry/unscoped
-                                 (cond-> {:id entry-id :timestamp ts}
-                                   type (assoc :type type))))]
-      (swap! created-ids-buffer
-             (fn [buf]
-               (let [buf' (conj buf entry)
-                     n    (count buf')]
-                 (if (> n created-ids-cap)
-                   ;; into [] copies into a fresh vector so the trimmed-off
-                   ;; head array is released (a raw/`vec`-wrapped subvec would
-                   ;; retain the parent array).
-                   (into [] (subvec buf' (- n created-ids-cap)))
-                   buf'))))))))
+     (let [author (or agent-id (ctx/current-session-agent-id))
+           fields (cond-> {:id entry-id :timestamp (.toString (java.time.Instant/now))}
+                    type   (assoc :type type)
+                    author (assoc :agent-id author))
+           entry  (if project-id
+                    (created-entry :entry/scoped (assoc fields :project-id project-id))
+                    (created-entry :entry/unscoped fields))]
+       (swap! created-ids-buffer
+              (fn [buf]
+                (let [buf' (conj buf entry)
+                      n    (count buf')]
+                  (if (> n created-ids-cap)
+                    ;; into [] copies into a fresh vector so the trimmed-off
+                    ;; head array is released (a raw/`vec`-wrapped subvec would
+                    ;; retain the parent array).
+                    (into [] (subvec buf' (- n created-ids-cap)))
+                    buf'))))))))
 
-(m/=> register-created-id! [:function [:=> [:cat [:maybe :string] [:maybe :string]] [:maybe [:vector CreatedEntryS]]] [:=> [:cat [:maybe :string] [:maybe :string] [:maybe :string]] [:maybe [:vector CreatedEntryS]]]])
+(m/=> register-created-id! [:function
+                            [:=> [:cat [:maybe :string] [:maybe :string]] [:maybe [:vector CreatedEntryS]]]
+                            [:=> [:cat [:maybe :string] [:maybe :string] [:maybe :string]] [:maybe [:vector CreatedEntryS]]]
+                            [:=> [:cat [:maybe :string] [:maybe :string] [:maybe :string] [:maybe :string]] [:maybe [:vector CreatedEntryS]]]])
 
 (defn get-created-ids
   "Get all created IDs without clearing."
@@ -273,20 +285,29 @@
 ;; Flush (Action — IO sandwich: read atom → pure partition → write atom)
 ;; =============================================================================
 
+(defn- drain-created!
+  "Take out of the buffer what SPLIT, a fn of the entries answering
+   [matched retained], matches, and answer it. One atomic swap: an entry
+   registered meanwhile is neither lost nor taken twice."
+  [split]
+  (first (split (first (swap-vals! created-ids-buffer (comp second split))))))
+
 (defn flush-created-ids!
-  "Flush created IDs. 0-arity: all. 1-arity: filtered by project-id."
-  ([]
-   (let [ids @created-ids-buffer]
-     (reset! created-ids-buffer [])
-     ids))
+  "Flush created IDs. 0-arity: all. 1-arity: filtered by project-id, whoever
+   wrote them. 2-arity: only those an agent of `lineage` wrote in `project-id`;
+   the entries of another session stay for that session's own wrap."
+  ([] (drain-created! (fn [entries] [entries []])))
   ([project-id]
    (if (nil? project-id)
      (flush-created-ids!)
-     (let [[matched retained] (partition-by-project @created-ids-buffer project-id)]
-       (reset! created-ids-buffer retained)
-       matched))))
+     (drain-created! #(partition-by-project % project-id))))
+  ([project-id lineage]
+   (drain-created! #(ownership/split-created % project-id lineage))))
 
-(m/=> flush-created-ids! [:function [:=> [:cat] [:vector CreatedEntryS]] [:=> [:cat [:maybe :string]] [:vector CreatedEntryS]]])
+(m/=> flush-created-ids! [:function
+                          [:=> [:cat] [:vector CreatedEntryS]]
+                          [:=> [:cat [:maybe :string]] [:vector CreatedEntryS]]
+                          [:=> [:cat [:maybe :string] ownership/Lineage] [:vector CreatedEntryS]]])
 
 (comment
   ;; Example usage

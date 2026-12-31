@@ -1,0 +1,28 @@
+{:case-0 {:in ([] #{}), :out []},
+ :case-1 {:in ([#:kg-edge{:id ""}] #{"c:2"}), :out []},
+ :case-2 {:in ([] #{"c:2"}), :out []},
+ :case-3 {:in ([#:kg-edge{:id "gLw"}] #{"c:1" "ling-1"}), :out []},
+ :case-4
+ {:in
+  ([#:kg-edge{:id "", :created-by "plan_to_kanban:ling-1"}
+    #:kg-edge{:id "J"}
+    #:kg-edge{:id "1"}
+    #:kg-edge{:id ""}]
+   #{"c:1" "ling-1"}),
+  :out [#:kg-edge{:id "", :created-by "plan_to_kanban:ling-1"}]},
+ :case-5
+ {:in
+  ([#:kg-edge{:id "5i1"}
+    #:kg-edge{:id "O", :created-by "system:batch-recall"}]
+   #{"c:2" "ling-1"}),
+  :out []},
+ :case-6
+ {:in ([#:kg-edge{:id "j2v1m", :created-by "wrap-chain"}] #{"c:1"}),
+  :out []},
+ :case-7
+ {:in
+  ([#:kg-edge{:id "tVGKr6"}
+    #:kg-edge{:id "fpwl", :created-by "wrap-chain"}
+    #:kg-edge{:id "Z", :created-by "c:1"}]
+   #{"c:2" "c:1"}),
+  :out [#:kg-edge{:id "Z", :created-by "c:1"}]}}

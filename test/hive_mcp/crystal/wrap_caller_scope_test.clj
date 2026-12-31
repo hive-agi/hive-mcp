@@ -19,7 +19,9 @@
             [clojure.data.json :as json]
             [hive-mcp.context.request :as ctx]
             [hive-mcp.channel.piggyback :as piggyback]
+            [hive-mcp.crystal.core :as crystal-core]
             [hive-mcp.crystal.hooks :as hooks]
+            [hive-mcp.knowledge-graph.edges :as kg-edges]
             [hive-mcp.crystal.recall :as recall]
             [hive-mcp.crystal.synthesis :as synthesis]
             [hive-mcp.crystal.harvest.collect :as collect]
@@ -137,7 +139,10 @@
              #(hooks/on-memory-accessed {:entry-ids ["mem-read-by-a"] :source "query"}))
   (as-caller "coordinator:BBB" dir-b
              #(hooks/on-memory-accessed {:entry-ids ["mem-read-by-b"] :source "query"}))
-  (recall/register-created-id! "mem-made-by-b" "proj-b" "note")
+  (as-caller "coordinator:BBB" dir-b
+             #(recall/register-created-id! "mem-made-by-b" "proj-b" "note"))
+  (as-caller "coordinator:BBB" dir-a
+             #(recall/register-created-id! "mem-made-by-b-in-a" "proj-a" "decision"))
   (recall/register-created-id! "mem-unscoped" nil "note"))
 
 (def ^:private slaves
@@ -150,7 +155,8 @@
                   ds/get-all-slaves (fn [& _] slaves)
                   synthesis/synthesize (fn [h] (reset! captured h) {:summary-id "sum-1"})]
       (record-two-sessions!)
-      (recall/register-created-id! "mem-made-by-a" "proj-a" "note")
+      (as-caller "coordinator:AAA" dir-a
+                 #(recall/register-created-id! "mem-made-by-a" "proj-a" "note"))
       (let [r (parse (as-caller "coordinator:AAA" dir-a
                                 #(crystal/handle-wrap-crystallize {:directory dir-a})))
             h @captured
@@ -163,11 +169,61 @@
         (testing "memory reads: only those made in the caller's project by its lineage"
           (is (= #{"mem-read-by-a"} (set (keys (:recalls h)))))
           (is (= ["mem-read-by-a"] (vec (:memory-ids-accessed h)))))
-        (testing "memory writes: only entries scoped to the caller's project"
+        (testing "memory writes: only those the caller's lineage made in the caller's project"
           (is (= #{"mem-made-by-a"} (set (map :id (:memory-ids-created h))))))
         (testing "the harvest names its scope for the synthesizer's own filter"
           (is (= "proj-a" (:project-id h)))
           (is (= #{"coordinator:AAA" "ling-a1"} (set (:coordination-agent-ids h)))))))))
+
+(def ^:private edges-in-a
+  "KG edges written in project A during the session, oldest first: the
+   neighbour's first, so a cap applied before the authors are known would hide
+   the caller's own."
+  (concat (for [i (range 250)]
+            {:kg-edge/id (str "b-" i) :kg-edge/relation :refines :kg-edge/created-by "agent:coordinator:BBB"})
+          [{:kg-edge/id "a-1" :kg-edge/relation :refines :kg-edge/created-by "agent:coordinator:AAA"}
+           {:kg-edge/id "a-ling" :kg-edge/relation :implements :kg-edge/created-by "agent:ling-a1"}
+           {:kg-edge/id "a-plan" :kg-edge/relation :depends-on :kg-edge/created-by "plan_to_kanban:coordinator:AAA"}
+           {:kg-edge/id "system" :kg-edge/relation :refines :kg-edge/created-by "wrap-chain"}
+           {:kg-edge/id "nobody" :kg-edge/relation :refines}]))
+
+(defn- wrap-as!
+  "Wrap project A as `caller-id` and answer the harvest its synthesis read."
+  [caller-id]
+  (let [captured (atom nil)]
+    (with-redefs [scope/get-current-project-id (fn ([] "global") ([d] (project-of d)))
+                  ds/get-all-slaves (fn [& _] slaves)
+                  crystal-core/get-session-start (constantly (java.time.Instant/parse "2026-12-23T09:00:00Z"))
+                  kg-edges/get-edges-since (fn [_since & {:keys [limit]}] (take limit edges-in-a))
+                  synthesis/synthesize (fn [h] (reset! captured h) {:summary-id (str "sum-" caller-id)})]
+      (as-caller caller-id dir-a #(crystal/handle-wrap-crystallize {:directory dir-a})))
+    @captured))
+
+(deftest two-sessions-of-one-project-each-wrap-their-own
+  (record-two-sessions!)
+  (as-caller "coordinator:AAA" dir-a
+             #(recall/register-created-id! "mem-made-by-a" "proj-a" "note"))
+  (let [a (wrap-as! "coordinator:AAA")
+        b (wrap-as! "coordinator:BBB")]
+    (testing "memories: the first wrap neither names nor swallows the neighbour's"
+      (is (= ["mem-made-by-a"] (mapv :id (:memory-ids-created a))))
+      (is (= {"note" 1} (get-in a [:summary :created-by-type])))
+      (is (= ["mem-made-by-b-in-a"] (mapv :id (:memory-ids-created b)))
+          "still there when its own session wraps later"))
+    (testing "KG edges: by author, however many the neighbour wrote before"
+      (is (= ["a-1" "a-ling" "a-plan"] (mapv :kg-edge/id (get-in a [:kg-edges-created :edges]))))
+      (is (= {:refines 1 :implements 1 :depends-on 1} (get-in a [:kg-edges-created :by-relation])))
+      (is (= 200 (get-in b [:kg-edges-created :count])) "the cap still holds")
+      (is (every? #(= "agent:coordinator:BBB" (:kg-edge/created-by %))
+                  (get-in b [:kg-edges-created :edges]))))))
+
+(deftest a-ling-that-went-quiet-still-belongs-to-its-coordinator
+  (let [asked (atom nil)]
+    (with-redefs [ds/get-all-slaves (fn [& {:keys [include-stale?]}]
+                                      (reset! asked include-stale?)
+                                      (if include-stale? slaves []))]
+      (is (= #{"coordinator:AAA" "ling-a1"} (collect/caller-lineage "coordinator:AAA")))
+      (is (true? @asked)))))
 
 (deftest wrap-writes-nothing-when-only-someone-elses-activity-exists
   (let [called (atom false)]

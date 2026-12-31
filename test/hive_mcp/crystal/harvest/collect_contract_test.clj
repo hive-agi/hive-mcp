@@ -32,16 +32,6 @@
    :num-tests 200
    :golden-path "test/golden/hive-mcp/crystal/harvest/lineage-agent-ids-contract.edn"})
 
-(hst/deftrifecta-from-schema scope-created-ids-contract
-  hive-mcp.crystal.harvest.collect/scope-created-ids
-  {:in  [:cat [:vector [:map [:id :string] [:project-id {:optional true} [:enum "hive" "funeraria"]]]]
-         [:enum "hive" "funeraria"]]
-   :out [:vector :map]
-   :rel (fn [[entries pid] out]
-          (= out (filterv #(= pid (:project-id %)) entries)))
-   :num-tests 200
-   :golden-path "test/golden/hive-mcp/crystal/harvest/scope-created-ids-contract.edn"})
-
 (hst/deftrifecta-from-schema scope-recalls-contract
   hive-mcp.crystal.harvest.collect/scope-recalls
   {:in  [:cat [:map-of [:enum "m1" "m2" "m3"]

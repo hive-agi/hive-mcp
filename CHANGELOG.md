@@ -122,6 +122,11 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 - A catchup block that is moved out of the answer to stay under the byte budget
   keeps its `ask` line in the answer. The block of emerged memories was moved
   out in 123 of 152 sessions, and 31 of those still named what was waiting.
+- `session wrap` takes only the memories and KG edges that its own session and
+  the lings below it wrote. Two sessions of one project shared one list, so the
+  first wrap took what the other had written. The rest now waits for the session
+  that wrote it, a write that lands during a wrap is no longer lost, and the
+  limit of 200 edges counts after the filter.
 - The `:repl` chain found no adapter, because nothing in hive-mcp loaded
   the namespace that registers them. Boot now loads the adapters of every
   shipped port before the chains are bound (`transport.adapters`); a namespace

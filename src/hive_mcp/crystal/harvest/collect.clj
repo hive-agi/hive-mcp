@@ -35,7 +35,8 @@
             [hive-mcp.crystal.harvest.git-scopes :as git-scopes]
             [malli.core :as m]
             [hive-mcp.crystal.harvest.by-scope :as bs]
-            [malli.util :as mu]))
+            [malli.util :as mu]
+            [hive-mcp.crystal.ownership :as ownership]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -505,9 +506,28 @@
                     :completed-count (count completed)
                     :project-id project-id})))
 
+(def ^:private harvested-edge-cap
+  "The most KG edges one harvest carries, oldest first."
+  200)
+
+(defn- session-edges
+  "Boundary: the KG edges written in PROJECT-ID since START, only those of
+   LINEAGE when there is one. The cap applies after the authors are known, so
+   the edges of a busy neighbour cannot crowd out the caller's own."
+  [start project-id lineage]
+  (let [since (fn [limit]
+                (kg-edges/get-edges-since start
+                                          :scope project-id
+                                          :limit limit
+                                          :exclude-relations #{:co-accessed}))]
+    (vec (if lineage
+           (take harvested-edge-cap (ownership/own-edges (since Integer/MAX_VALUE) lineage))
+           (since harvested-edge-cap)))))
+
 (defn- harvest-kg-edges-direct
-  "Harvest KG edges created since session start (no Emacs roundtrip)."
-  [{:keys [directory agent-id]}]
+  "Harvest the KG edges created since session start (no Emacs roundtrip), by
+   the agents of :lineage when it is given."
+  [{:keys [directory agent-id lineage]}]
   (result/rescue {:edges [] :count 0 :by-relation {}}
                  (let [dir (or directory (ctx/current-directory))
                        project-id (when dir (scope/get-current-project-id dir))
@@ -517,19 +537,12 @@
                                  (crystal/get-session-start nil))
                        t0 (System/currentTimeMillis)]
                    (if start
-                     (let [edges (kg-edges/get-edges-since start
-                                                           :scope project-id
-                                                           :limit 200
-                                                           :exclude-relations #{:co-accessed})
-                           by-relation (reduce (fn [acc e]
-                                                 (let [rel (keyword (or (:kg-edge/relation e) "unknown"))]
-                                                   (update acc rel (fnil inc 0))))
-                                               {}
-                                               edges)
+                     (let [edges (session-edges start project-id lineage)
+                           by-relation (frequencies (map #(keyword (or (:kg-edge/relation %) "unknown")) edges))
                            ms (- (System/currentTimeMillis) t0)]
                        (log/info "harvest-kg-edges-direct:" (count edges) "edges in" ms "ms"
                                  "by-relation:" by-relation)
-                       {:edges (vec edges)
+                       {:edges edges
                         :count (count edges)
                         :by-relation by-relation
                         :project-id project-id})
@@ -616,20 +629,14 @@
 (m/=> scope-recalls [:=> [:cat [:maybe [:map-of :any [:sequential [:maybe :map]]]] [:maybe [:set :string]] [:maybe :string]]
                      [:map-of :any [:vector :map]]])
 
-(defn scope-created-ids
-  "Keep the created entries scoped to `project-id`. Pure. An unscoped entry
-   names no project, so it is not this wrap's to summarize."
-  [entries project-id]
-  (filterv #(= project-id (:project-id %)) entries))
-
-(m/=> scope-created-ids [:=> [:cat [:maybe [:sequential [:maybe :map]]] [:maybe :string]] [:vector [:maybe :map]]])
-
 (defn caller-lineage
-  "Effectful: `lineage-agent-ids` of `agent-id` over the live swarm rows, the
-   value a wrap passes to `harvest-all` as :lineage. Never nil: a caller with
-   no resolvable id (blank, or the bare coordinator role) owns nothing."
+  "Effectful: `lineage-agent-ids` of `agent-id` over the swarm rows, the value
+   a wrap passes to `harvest-all` as :lineage. Rows of lings that went quiet
+   count too: a ling that finished before its coordinator wraps is still that
+   coordinator's ling. Never nil: a caller with no resolvable id (blank, or the
+   bare coordinator role) owns nothing."
   [agent-id]
-  (or (lineage-agent-ids agent-id (result/rescue [] (ds/get-all-slaves)))
+  (or (lineage-agent-ids agent-id (result/rescue [] (ds/get-all-slaves :include-stale? true)))
       #{}))
 
 (m/=> caller-lineage [:=> [:cat :any] [:set :string]])
@@ -774,7 +781,7 @@
                                  all)))
    :hivemind   (pool/with-io (harvest-hivemind-messages {:directory dir, :agent-id effective-agent, :lineage lineage}))
    :kanban     (pool/with-io (scope-kanban-activity (harvest-kanban-activity scoped) lineage))
-   :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent}))
+   :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent :lineage lineage}))
    :kanban-mvs (pool/with-io (scope-kanban-movements (harvest-kanban-movements-direct scoped) lineage))})
 
 (defn- await-harvest-sources
@@ -808,13 +815,14 @@
      (crystal/session-timing-metadata session-start (java.time.Instant/now)))))
 
 (defn- flush-created-ids!
-  "Boundary: drain the buffered created-memory ids for PROJECT-ID, narrowed to
-   the caller's lineage when it has one."
+  "Boundary: drain the buffered created-memory ids of PROJECT-ID. With a
+   LINEAGE only what its agents wrote is taken: another session working in the
+   same project keeps its entries for its own wrap."
   [project-id lineage]
-  (let [flushed (result/rescue [] (recall/flush-created-ids! project-id))]
-    (if lineage
-      (scope-created-ids flushed project-id)
-      flushed)))
+  (result/rescue []
+                 (if lineage
+                   (recall/flush-created-ids! project-id lineage)
+                   (recall/flush-created-ids! project-id))))
 
 (defn- harvest-world
   "Boundary: resolve who and where this harvest is for. The swarm world is read

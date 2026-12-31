@@ -1,0 +1,42 @@
+{:case-0 {:in ([] "hive" #{}), :out [[] []]},
+ :case-1
+ {:in ([{:id "", :project-id "other"}] "hive" #{"c:2"}),
+  :out [[] [{:id "", :project-id "other"}]]},
+ :case-2 {:in ([] "hive" #{"c:1"}), :out [[] []]},
+ :case-3
+ {:in ([{:id "gLw"}] "other" #{"c:2" "c:1"}), :out [[] [{:id "gLw"}]]},
+ :case-4
+ {:in
+  ([{:id "", :project-id "other"}
+    {:id "J"}
+    {:id "1", :project-id "hive", :agent-id "coordinator"}
+    {:id ""}]
+   "hive"
+   #{"c:1"}),
+  :out
+  [[]
+   [{:id "", :project-id "other"}
+    {:id "J"}
+    {:id "1", :project-id "hive", :agent-id "coordinator"}
+    {:id ""}]]},
+ :case-5
+ {:in
+  ([{:id "5i1", :agent-id ""} {:id "O", :project-id "hive"}]
+   "hive"
+   #{}),
+  :out [[{:id "O", :project-id "hive"}] [{:id "5i1", :agent-id ""}]]},
+ :case-6
+ {:in ([{:id "j2v1m"}] "other" #{"ling-1"}),
+  :out [[] [{:id "j2v1m"}]]},
+ :case-7
+ {:in
+  ([{:id "tVGKr6", :agent-id "coordinator"}
+    {:id "fpwl", :agent-id "c:2"}
+    {:id "Z"}]
+   "hive"
+   #{}),
+  :out
+  [[]
+   [{:id "tVGKr6", :agent-id "coordinator"}
+    {:id "fpwl", :agent-id "c:2"}
+    {:id "Z"}]]}}

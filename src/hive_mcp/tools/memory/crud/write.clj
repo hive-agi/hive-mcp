@@ -941,7 +941,8 @@
             (if (r/err? indexed)
               (mcp-error (:message indexed))
               (let [{:keys [entry-id receipt]} (:ok indexed)
-                    _ (recall/register-created-id! entry-id project-id type)
+                    _ (recall/register-created-id! entry-id project-id type
+                                                 (:id (ctx/current-attribution agent-id)))
                     _ (when (= type "plan")
                         (index-plan-entry! entry-id entry-ctx))
                     kg-params (kg-link-params kg-vecs)]
