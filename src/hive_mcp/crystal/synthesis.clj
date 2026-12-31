@@ -27,6 +27,7 @@
 
    DDD: Domain service — pure synthesis logic with effectful boundary."
   (:require [hive-mcp.crystal.core :as crystal]
+            [hive-mcp.crystal.summary-store :as summary-store]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.duration :as dur]
             [hive-mcp.extensions.registry :as ext]
@@ -410,9 +411,9 @@
     (if-let [summary (synthesized-summary harvested)]
       (let [{:keys [content tags]} (summary-entry summary harvested session-timing
                                                   scope-tag umbrella? [])
-            r (facade/update-entry! id {:content content
-                                        :tags tags
-                                        :content-hash (facade/content-hash content)})]
+            r (summary-store/rewrite! id {:content content
+                                          :tags tags
+                                          :content-hash (facade/content-hash content)})]
         (if (or (nil? r) (false? r) (and (map? r) (:error r)))
           {:upgraded? false :error (str "update refused: " (pr-str r))}
           {:upgraded? true}))
@@ -430,7 +431,11 @@
    FIRST (tagged wrap-mechanical) and the synthesis then rewrites that same
    entry; a synthesis that throws, times out or the process dying mid-call
    leaves the mechanical entry persisted. Without a synthesiser the summary
-   is mechanical already and is stored once."
+   is mechanical already and is stored once.
+
+   A failed embedding does not lose the summary: it waits in the outbox under
+   the :summary-id answered, and :embedding-deferred names the cause
+   (summary-store/store!)."
   [harvested project-id directory scope-tag umbrella?]
   (let [session-timing (or (:session-timing harvested)
                            (crystal/session-timing-metadata nil (java.time.Instant/now)))
@@ -445,7 +450,7 @@
         lifecycle-fut (pool/with-solo
                         (run-lifecycle-ops! project-id directory :harvested harvested))
         store-r (result/try-effect* :crystal/store-failed
-                                    (facade/index-memory-entry!
+                                    (summary-store/store!
                                      {:type "note"
                                       :content content
                                       :tags tags
@@ -454,7 +459,7 @@
                                       :project-id project-id
                                       :content-hash (facade/content-hash content)}))
         upgrade (when (and delegated? (result/ok? store-r))
-                  (upgrade-summary! (:ok store-r) harvested session-timing
+                  (upgrade-summary! (get-in store-r [:ok :id]) harvested session-timing
                                     scope-tag umbrella?))
         lifecycle (deref lifecycle-fut op-timeout
                          {:lifecycle-error "timeout"})]
@@ -467,13 +472,13 @@
       (try
         (when-let [rewrite-fn (ext/get-extension :crystal/claim-rewrite)]
           (future
-            (try (rewrite-fn (crystal/session-id) (:ok store-r) project-id)
+            (try (rewrite-fn (crystal/session-id) (get-in store-r [:ok :id]) project-id)
                  (catch Throwable t
                    (log/warn "claim-set rewrite hook failed:" (ex-message t))))))
         (catch Throwable t
           (log/warn "claim-set rewrite hook launch failed:" (ex-message t)))))
     (if (result/ok? store-r)
-      (merge {:summary-id (:ok store-r)
+      (merge {:summary-id (get-in store-r [:ok :id])
               :session (crystal/session-id)
               :project-id project-id
               :scope-tag scope-tag
@@ -481,6 +486,8 @@
               :session-timing session-timing
               :stats (:summary harvested)}
              (when upgrade {:synthesis upgrade})
+             (when-let [failure (get-in store-r [:ok :deferred])]
+               {:embedding-deferred failure})
              lifecycle)
       {:error (:message store-r)
        :project-id project-id

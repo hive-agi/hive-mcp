@@ -195,6 +195,8 @@
              :project-id (:project-id body)
              :cards-moved (vec (:cards-moved body))
              :message (:message body))
+      (:embedding-deferred body)
+      (assoc :embedding-deferred (:embedding-deferred body))
       (and (:isError resp) (string? (:text resp)))
       (assoc :message (:text resp)))))
 
@@ -258,7 +260,8 @@
                :wrap-id wrap-id
                :agent-id agent-id
                :directory directory
-               :message "Crystallization running in background. Completion notified via hivemind."})))
+               :message (str "Crystallization running in background. Completion notified via hivemind;"
+                             " a failure shows only in session wrap-status wrap_id=" wrap-id ".")})))
 
 (m/=> handle-wrap [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
 
