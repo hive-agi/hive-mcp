@@ -5,7 +5,7 @@
    - handle-xpoll-promote: MCP handler for xpoll scanning
    - run-xpoll-cycle!: Hook handler for crystallize-session
    - Pure helpers: walk-tiers, build-xpoll-plan"
-  (:require [hive-mcp.tools.memory.core :refer [announce-update! with-entry-lock with-store write-refusal]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! settled-write with-entry-lock with-store write-refusal]]
             [hive-mcp.tools.memory.duration :as dur]
             [hive-mcp.tools.core :as tcore :refer [mcp-json]]
             [hive-mcp.crystal.core :as crystal]
@@ -66,9 +66,11 @@
   [{:keys [id] original-duration :duration :as entry} final-duration tiers-promoted]
   (let [updates {:duration final-duration
                  :expires  (or (dur/calculate-expires final-duration) "")}
+        store   (mem-proto/get-store)
         updated (with-entry-lock id
-                  (with-resilience
-                    (mem-proto/update-entry! (mem-proto/get-store) id updates)))]
+                  (settled-write
+                   store id updates
+                   (with-resilience (mem-proto/update-entry! store id updates))))]
     (if-let [refused (write-refusal "Duration" id updated)]
       (do
         (log/warn "Cross-pollination auto-promote refused:" refused)

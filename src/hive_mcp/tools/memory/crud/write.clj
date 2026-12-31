@@ -1,6 +1,6 @@
 (ns hive-mcp.tools.memory.crud.write
   "Write operations for memory: add entry with KG edge creation."
-  (:require [hive-mcp.tools.memory.core :refer [with-store]]
+  (:require [hive-mcp.tools.memory.core :refer [settled-write with-store write-refusal]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.memory.duration :as dur]
@@ -35,6 +35,7 @@
             [hive-mcp.resilience.swallow :as swallow]
             [hive-dsl.result :as r]
             [hive-mcp.tools.memory.card-boundary :as card]
+            [hive-mcp.tools.memory.read-outcome :as read-outcome]
             [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 
 (def ^:const ^:private memory-write-timeout-ms
@@ -902,7 +903,14 @@
                                     (or (when reserved_id
                                           (mem-proto/get-entry store reserved_id))
                                         (mem-proto/find-duplicate store type content-hash
-                                                                  {:project-id project-id}))))]
+                                                                  {:project-id project-id}))))
+            ;; A failure map is not an entry: taken for one, the add would
+            ;; answer that this content is already stored.
+            _ (when-let [cause (read-outcome/entry-read-failure existing)]
+                (throw (ex-info (str "This add wrote nothing: the lookup for an entry with this"
+                                     " content failed (" cause "). Repeat it when the store answers."
+                                     (reserved-id-note reserved_id))
+                                {:type :dedup-lookup-failed})))]
         (if existing
           (let [stored-retry? (and kanban-create? reserved_id (= (:id existing) reserved_id))
                 _ (when-not stored-retry?
@@ -911,15 +919,22 @@
                 merged-tags (dedup-merged-tags (:tags existing) tags-with-scope)
                 updated (if stored-retry?
                           existing
-                          (run-stage! progress :dedup-update
-                                      #(with-stage-resilience
-                                         (mem-proto/update-entry! store (:id existing) {:tags merged-tags}))))]
-            (when-not stored-retry?
-              (log/info "Duplicate found, merged tags:" (:id existing))
-              (write-events/notify! :updated {:id (:id existing) :memory-type type
-                                              :tags merged-tags :project-id project-id
-                                              :fields [:tags]}))
-            (mcp-json (fmt/entry->receipt updated)))
+                          (settled-write
+                           store (:id existing) {:tags merged-tags}
+                           (run-stage! progress :dedup-update
+                                       #(with-stage-resilience
+                                          (mem-proto/update-entry! store (:id existing) {:tags merged-tags})))))
+                refused (write-refusal "Tags" (:id existing) updated)]
+            (if refused
+              (mcp-error (str "This content is already stored as " (:id existing)
+                              ", but its tags were not merged: " refused))
+              (do
+                (when-not stored-retry?
+                  (log/info "Duplicate found, merged tags:" (:id existing))
+                  (write-events/notify! :updated {:id (:id existing) :memory-type type
+                                                  :tags merged-tags :project-id project-id
+                                                  :fields [:tags]}))
+                (mcp-json (fmt/entry->receipt updated)))))
           (let [_ (when (= type "plan") (validate-plan-gate! content))
                 _ (when (= type "role") (validate-role-gate! content))
                 record (when (and (not kanban-create?)

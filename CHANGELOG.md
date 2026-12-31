@@ -129,7 +129,18 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   the store refused is answered as an error and is not announced.
 - `memory promote`, `demote`, `duration` and `expire` took the failure of a store
   that could not read for the entry itself and went on to write or delete. They
-  now answer that the read failed and change nothing, and so does `review`.
+  now answer that the read failed and change nothing, and so do `review`,
+  `log_access`, `feedback` and `helpfulness`.
+- A write whose answer was lost is read back once: when the entry shows the
+  change, the tool reports it as saved. Otherwise the answer says "not
+  confirmed" with the reason the store gave, for the tags of a duplicate `add`
+  too, which was reported as stored.
+- `memory expire` removed the KG edges first and reported a deletion the store
+  had refused. The edges now go only after the store confirmed the deletion. An
+  entry that is gone when read again counts as deleted, and edges the graph did
+  not remove are named under `kg_edges_error`.
+- `memory add` whose duplicate lookup failed says that it wrote nothing. It took
+  the failure for an existing entry.
 - A catchup block that is moved out of the answer to stay under the byte budget
   keeps its `ask` line in the answer. The block of emerged memories was moved
   out in 123 of 152 sessions, and 31 of those still named what was waiting.

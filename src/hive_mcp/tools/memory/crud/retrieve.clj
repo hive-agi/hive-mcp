@@ -1,7 +1,7 @@
 (ns hive-mcp.tools.memory.crud.retrieve
   "Retrieval operations for memory: get-full, batch-get, check-duplicate, update-tags."
   (:require [clojure.string :as str]
-            [hive-mcp.tools.memory.core :refer [announce-update! with-entry-lock with-store write-refusal]]
+            [hive-mcp.tools.memory.core :refer [announce-update! settled-write with-entry-lock with-store write-refusal]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
@@ -289,8 +289,10 @@
                   error (or error (card/refusal existing {:tags tags}))]
               (if error
                 (mcp-error error)
-                (let [updated (with-resilience
-                                (mem-proto/update-entry! store id {:tags tags}))]
+                (let [updated (settled-write
+                               store id {:tags tags}
+                               (with-resilience
+                                 (mem-proto/update-entry! store id {:tags tags})))]
                   (if-let [refused (write-refusal "Tags" id updated)]
                     (mcp-error refused)
                     (do
