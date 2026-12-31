@@ -5,7 +5,7 @@
    - handle-xpoll-promote: MCP handler for xpoll scanning
    - run-xpoll-cycle!: Hook handler for crystallize-session
    - Pure helpers: walk-tiers, build-xpoll-plan"
-  (:require [hive-mcp.tools.memory.core :refer [with-store]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! with-entry-lock with-store]]
             [hive-mcp.tools.memory.duration :as dur]
             [hive-mcp.tools.core :as tcore :refer [mcp-json]]
             [hive-mcp.crystal.core :as crystal]
@@ -60,12 +60,14 @@
 ;; =============================================================================
 
 (defn- persist-promotion!
-  "Persist a tier promotion to Chroma. Returns result map."
-  [id original-duration final-duration tiers-promoted]
-  (let [expires (dur/calculate-expires final-duration)]
-    (with-resilience
-      (mem-proto/update-entry! (mem-proto/get-store) id {:duration final-duration
-                                                         :expires (or expires "")}))
+  "Persist a tier promotion of `entry` and announce it. Returns result map."
+  [{:keys [id] original-duration :duration :as entry} final-duration tiers-promoted]
+  (let [updates {:duration final-duration
+                 :expires  (or (dur/calculate-expires final-duration) "")}]
+    (with-entry-lock id
+      (with-resilience
+        (mem-proto/update-entry! (mem-proto/get-store) id updates)))
+    (announce-update! id entry (merge entry updates) (keys updates))
     ;; Temporal dual-write: record duration promotion
     (temporal/record-mutation-silent!
      {:entry-id       id
@@ -92,7 +94,7 @@
         {:keys [final-duration tiers-promoted]} (walk-tiers original tiers)]
     (if (zero? tiers-promoted)
       {:id id :promoted false :duration original}
-      (persist-promotion! id original final-duration tiers-promoted))))
+      (persist-promotion! entry final-duration tiers-promoted))))
 
 ;; =============================================================================
 ;; MCP Handler

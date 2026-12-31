@@ -1,6 +1,6 @@
 (ns hive-mcp.tools.memory.analytics
   "Analytics handlers for memory feedback and usage tracking."
-  (:require [hive-mcp.tools.memory.core :refer [with-store]]
+  (:require [hive-mcp.tools.memory.core :refer [with-entry-lock with-store]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.core :as tcore :refer [mcp-json]]
@@ -41,69 +41,71 @@
   [{:keys [id directory]}]
   (log/info "mcp-memory-log-access:" id "directory:" directory)
   (with-store
-    (with-resilience
-      (let [store (mem-proto/get-store)]
-        (if-let [entry (mem-proto/get-entry store id)]
-          (let [new-count (inc (or (:access-count entry) 0))
-                accessing-project (when directory
-                                    (scope/get-current-project-id directory))
-                cross-project-id (detect-cross-project-access entry accessing-project)
-                base-updates {:access-count new-count
-                              :last-accessed (str (ZonedDateTime/now))}
-                updates (if (and cross-project-id
-                                 (not (has-xpoll-tag? entry cross-project-id)))
-                          ;; A vector, like every other update-entry! caller: a
-                          ;; joined string reads back as a string, and the next
-                          ;; access's (vec ...) splits it into characters.
-                          (let [new-tags (conj (vec (or (:tags entry) []))
-                                               (xpoll-tag cross-project-id))]
-                            (log/info "Scope transfer detected: entry" id
-                                      "accessed from project" cross-project-id
-                                      "(origin:" (:project-id entry) ")")
-                            (assoc base-updates :tags new-tags))
-                          base-updates)
-                updated (mem-proto/update-entry! store id updates)]
-          ;; Temporal dual-write: record access pattern
-            (temporal/record-mutation-silent!
-             {:entry-id   id
-              :op         :log-access
-              :data       {:access-count new-count
-                           :cross-project cross-project-id}
-              :project-id (or (:project-id entry) accessing-project)})
-            (mcp-json (merge (fmt/entry->json-alist updated)
-                             (when cross-project-id
-                               {:xpoll {:detected true
-                                        :accessing_project cross-project-id
-                                        :origin_project (:project-id entry)}}))))
-          (mcp-json {:error "Entry not found"}))))))
+    (with-entry-lock id
+      (with-resilience
+        (let [store (mem-proto/get-store)]
+          (if-let [entry (mem-proto/get-entry store id)]
+            (let [new-count (inc (or (:access-count entry) 0))
+                  accessing-project (when directory
+                                      (scope/get-current-project-id directory))
+                  cross-project-id (detect-cross-project-access entry accessing-project)
+                  base-updates {:access-count new-count
+                                :last-accessed (str (ZonedDateTime/now))}
+                  updates (if (and cross-project-id
+                                   (not (has-xpoll-tag? entry cross-project-id)))
+                            ;; A vector, like every other update-entry! caller: a
+                            ;; joined string reads back as a string, and the next
+                            ;; access's (vec ...) splits it into characters.
+                            (let [new-tags (conj (vec (or (:tags entry) []))
+                                                 (xpoll-tag cross-project-id))]
+                              (log/info "Scope transfer detected: entry" id
+                                        "accessed from project" cross-project-id
+                                        "(origin:" (:project-id entry) ")")
+                              (assoc base-updates :tags new-tags))
+                            base-updates)
+                  updated (mem-proto/update-entry! store id updates)]
+              ;; Temporal dual-write: record access pattern
+              (temporal/record-mutation-silent!
+               {:entry-id   id
+                :op         :log-access
+                :data       {:access-count new-count
+                             :cross-project cross-project-id}
+                :project-id (or (:project-id entry) accessing-project)})
+              (mcp-json (merge (fmt/entry->json-alist updated)
+                               (when cross-project-id
+                                 {:xpoll {:detected true
+                                          :accessing_project cross-project-id
+                                          :origin_project (:project-id entry)}}))))
+            (mcp-json {:error "Entry not found"})))))))
 
 (defn handle-feedback
   "Submit helpfulness feedback for a memory entry."
   [{:keys [id feedback]}]
   (log/info "mcp-memory-feedback:" id feedback)
   (with-store
-    (with-resilience
-      (let [store (mem-proto/get-store)]
-        (if-let [entry (mem-proto/get-entry store id)]
-          (let [prev-helpful (or (:helpful-count entry) 0)
-                prev-unhelpful (or (:unhelpful-count entry) 0)
-                updates (case feedback
-                          "helpful" {:helpful-count (inc prev-helpful)}
-                          "unhelpful" {:unhelpful-count (inc prev-unhelpful)}
-                          (throw (ex-info "Invalid feedback type" {:feedback feedback})))
-                updated (mem-proto/update-entry! store id updates)]
-          ;; Temporal dual-write: record feedback event
-            (temporal/record-mutation-silent!
-             {:entry-id       id
-              :op             :feedback
-              :data           {:feedback feedback
-                               :new-helpful (:helpful-count updates)
-                               :new-unhelpful (:unhelpful-count updates)}
-              :previous-value {:helpful-count prev-helpful
-                               :unhelpful-count prev-unhelpful}
-              :project-id     (:project-id entry)})
-            (mcp-json (fmt/entry->json-alist updated)))
-          (mcp-json {:error "Entry not found"}))))))
+    (with-entry-lock id
+      (with-resilience
+        (let [store (mem-proto/get-store)]
+          (if-let [entry (mem-proto/get-entry store id)]
+            (let [prev-helpful (or (:helpful-count entry) 0)
+                  prev-unhelpful (or (:unhelpful-count entry) 0)
+                  updates (case feedback
+                            "helpful" {:helpful-count (inc prev-helpful)}
+                            "unhelpful" {:unhelpful-count (inc prev-unhelpful)}
+                            (throw (ex-info "Invalid feedback type" {:feedback feedback})))
+                  updated (mem-proto/update-entry! store id updates)]
+              ;; Temporal dual-write: record feedback event
+              (temporal/record-mutation-silent!
+               {:entry-id       id
+                :op             :feedback
+                :data           {:feedback feedback
+                                 :new-helpful (:helpful-count updates)
+                                 :new-unhelpful (:unhelpful-count updates)}
+                :previous-value {:helpful-count prev-helpful
+                                 :unhelpful-count prev-unhelpful}
+                :project-id     (:project-id entry)})
+              (mcp-json (fmt/entry->json-alist updated)))
+            (mcp-json {:error "Entry not found"})))))))
 
 (defn handle-helpfulness-ratio
   "Get helpfulness ratio for a memory entry."

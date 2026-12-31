@@ -108,6 +108,16 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   reload addons still run. A server that never had a guard behaves as before.
   Ejecting the guard addon therefore no longer switches the guard off: its last
   guard judges until the process ends.
+- `memory tags`, `promote`, `demote`, `duration` and the tier promotion write
+  an entry back under the same per-entry lock as `memory edit`, and so do
+  `feedback` and the access counter. Two of them on one entry at the same time
+  no longer lose one change.
+- The same tools announce their write. A catchup block that waits for a tag to
+  go was still served from the cache for up to 10 minutes after the tag was
+  removed. An update event names the removed tags under `:tags-removed`.
+- A catchup block that is moved out of the answer to stay under the byte budget
+  keeps its `ask` line in the answer. The block of emerged memories was moved
+  out in 123 of 152 sessions, and 31 of those still named what was waiting.
 - The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
   native crash (exit 134 or 139), as it does after an OOM death, and within
   the same restart budget. (kanban 20261123192927-04283564)

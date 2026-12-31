@@ -224,10 +224,10 @@
 ;; =============================================================================
 
 (defn invalidate!
-  "Apply one write {:op ... :tags ...}: drop every entry whose :drop-tags meet
-   the write's tags. Returns nil."
-  [{:keys [tags]}]
-  (let [tags (set tags)]
+  "Apply one write {:op ... :tags ... :tags-removed ...}: drop every entry
+   whose :drop-tags meet a tag the write left or took away. Returns nil."
+  [{:keys [tags tags-removed]}]
+  (let [tags (into (set tags) tags-removed)]
     (when (seq tags)
       (let [[old new] (swap-vals! entries
                                   (fn [m]

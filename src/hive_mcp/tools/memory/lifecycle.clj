@@ -8,7 +8,7 @@
 
    Re-exports handle-decay and handle-xpoll-promote for backward compatibility
    with tools/memory.clj facade."
-  (:require [hive-mcp.tools.memory.core :refer [with-store with-entry]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! with-entry with-entry-lock with-store]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.memory.duration :as dur]
@@ -42,11 +42,13 @@
 ;; =============================================================================
 
 (defn- write-lifespan!
-  "Store DURATION and its expiry on entry ID; answers the MCP response. The
-   text is untouched, so a store that can keep the stored vector
-   (IMemoryStoreMetadataWrite) is asked to, and no embedding runs. A write the
-   store refused is an error, never a changed duration."
-  [id duration]
+  "Store DURATION and its expiry on ENTRY, which has the id ID, and announce
+   the change; answers the MCP response. The text is untouched, so a store that
+   can keep the stored vector (IMemoryStoreMetadataWrite) is asked to, and no
+   embedding runs. A write the store refused is an error, never a changed
+   duration, and is not announced. The caller read ENTRY under its lock and
+   still holds it."
+  [id entry duration]
   (let [store   (mem-proto/get-store)
         updates {:duration duration
                  :expires  (or (dur/calculate-expires duration) "")}
@@ -64,24 +66,30 @@
                       (or (:message updated) (str/join "; " (:errors updated)))))
 
       :else
-      {:type "text" :text (json/write-str (fmt/entry->json-alist updated))})))
+      (do
+        (announce-update! id entry (merge entry updates) (keys updates))
+        {:type "text" :text (json/write-str (fmt/entry->json-alist updated))}))))
 
 (defn handle-set-duration
   "Set duration category for a memory entry."
   [{:keys [id duration]}]
   (log/info "mcp-memory-set-duration:" id duration)
   (with-store
-    (write-lifespan! id duration)))
+    (with-entry-lock id
+      (if-let [entry (with-resilience (mem-proto/get-entry (mem-proto/get-store) id))]
+        (write-lifespan! id entry duration)
+        (mcp-error "Entry not found")))))
 
 (defn- shift-entry-duration
   "Shift entry duration by delta steps."
   [id delta boundary-msg]
-  (with-entry [entry id]
-    (let [{:keys [new-duration changed?]} (dur/shift-duration (:duration entry) delta)]
-      (if changed?
-        (write-lifespan! id new-duration)
-        {:type "text" :text (json/write-str {:message boundary-msg
-                                             :duration new-duration})}))))
+  (with-entry-lock id
+    (with-entry [entry id]
+      (let [{:keys [new-duration changed?]} (dur/shift-duration (:duration entry) delta)]
+        (if changed?
+          (write-lifespan! id entry new-duration)
+          {:type "text" :text (json/write-str {:message boundary-msg
+                                               :duration new-duration})})))))
 
 (defn handle-promote
   "Promote memory entry to longer duration."
