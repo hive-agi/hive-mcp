@@ -49,10 +49,14 @@ these files, so the guidance is never empty.
    Pick the hub from `memory query tags=["memory-map"]` (the seed hub is `seed-hive-memory-map`).
 3. Write for a reader with no context: the rule, why, how to apply, and the evidence (ids, dates).
 4. A hub is a `knowledge` entry tagged `memory-map` that lists one entry per line with its id.
+5. When a fact changed, add the new entry with `kg_supersedes=["<old id>"]`; `kg_refines` says that both are still true.
+
+How to search, which relation to use and what to check before you believe an
+entry: skill kanban-and-memory, "Long-term memory".
 
 ### Turn a team's memory back into a skill
 
-1. Pick a hub and walk it: `kg traverse start_node=<hub> max_depth=2`.
+1. Pick a hub and walk it: `memory kg traverse start_node=<hub> direction=incoming relations=["refines"] max_depth=2`.
 2. Write one `<name>/SKILL.md` per area in the Agent Skills format
    (agentskills.io/specification): front matter with only `name` (equal to
    the directory name), `description` (what it does AND when to use it) and,

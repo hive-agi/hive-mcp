@@ -28,7 +28,11 @@
    and `:turns`/`:cost-usd` come from the run's telemetry where the backend
    reports them (`annotate-liveness`). An unknown value is ABSENT, never a
    fabricated zero: a terminal-mode ling reports no turns and no cost, and
-   `0` spent is not the same fact as `not reported`."
+   `0` spent is not the same fact as `not reported`.
+
+   A silent row that no headless backend knows carries `:unconfirmed true`
+   and `:age-ms`, the milliseconds since its last sign of life (G2); a row
+   that is not marked has neither key."
   [agent-data]
   (when agent-data
     (let [base {:id (:slave/id agent-data)
@@ -52,7 +56,9 @@
         (:ling/model agent-data) (assoc :model (:ling/model agent-data))
         (some? (:slave/turns agent-data)) (assoc :turns (:slave/turns agent-data))
         (some? (:slave/cost-usd agent-data)) (assoc :cost-usd (:slave/cost-usd agent-data))
-        (some? (:slave/liveness-age-ms agent-data)) (assoc :liveness-age-ms (:slave/liveness-age-ms agent-data))))))
+        (some? (:slave/liveness-age-ms agent-data)) (assoc :liveness-age-ms (:slave/liveness-age-ms agent-data))
+        (true? (:slave/unconfirmed? agent-data)) (assoc :unconfirmed true)
+        (some? (:slave/silence-age-ms agent-data)) (assoc :age-ms (:slave/silence-age-ms agent-data))))))
 
 (defn format-agents
   "Format a list of agents for response."
@@ -71,7 +77,8 @@
    while an empty sequence means a successful, empty membership query.
    The vessel is asked only when one is registered (`swarm-core/vessel-registered?`),
    so a headless host with no editor answers nil at once instead of waiting
-   out a vessel timeout."
+   out a vessel timeout. A row carries `:ling/spawn-mode` only when the editor
+   names a real one: it says \"headless\" for any id it merely heard shout."
   []
   (when (swarm-core/swarm-addon-available?)
     (let [{:keys [success result timed-out]}
@@ -82,38 +89,48 @@
             (when (sequential? parsed)
               (->> parsed
                    (map (fn [ling]
-                          {:slave/id (or (:slave-id ling) (:slave_id ling))
-                           :slave/name (:name ling)
-                           :slave/status (keyword (or (:status ling) "idle"))
-                           ;; Emacs reports no parent: an elisp-only ling is depth 1.
-                           :slave/depth 1
-                           :slave/cwd (:cwd ling)
-                           :slave/project-id (:project-id ling)
-                           :slave/presets (:presets ling)}))
+                          (let [mode (some-> (:spawn-mode ling) not-empty keyword)]
+                            (cond-> {:slave/id (or (:slave-id ling) (:slave_id ling))
+                                     :slave/name (:name ling)
+                                     :slave/status (keyword (or (:status ling) "idle"))
+                                     ;; Emacs reports no parent: an elisp-only ling is depth 1.
+                                     :slave/depth 1
+                                     :slave/cwd (:cwd ling)
+                                     :slave/project-id (:project-id ling)
+                                     :slave/presets (:presets ling)}
+                              (and mode (not= :headless mode)) (assoc :ling/spawn-mode mode)))))
                    (filter :slave/id))))
           (catch Exception e
             (log/debug "Failed to parse elisp lings:" (ex-message e))
             nil))))))
 
+(defn split-elisp-lings
+  "Merge DataScript agents with elisp lings, DataScript taking precedence, as
+   {:agents rows :hidden rows}. Elisp rows are reconciled against `:probe` (an
+   ILivenessEvidence, default: live registries). `:hidden` holds what
+   `reconcile/reconcile-split` leaves out: dead orphans, rows whose run ended
+   (`reconcile/ended-row?`), and orphaned rows continued under a later name. With
+   `:include-stale?` they are in `:agents` instead."
+  [ds-agents {:keys [probe include-stale? elisp-lings]}]
+  (try
+    (let [elisp-lings (or elisp-lings (query-elisp-lings) [])
+          ds-ids      (set (map :slave/id ds-agents))
+          elisp-only  (remove #(ds-ids (:slave/id %)) elisp-lings)
+          {:keys [kept hidden]} (reconcile/reconcile-split
+                                 (or probe (reconcile/live-evidence))
+                                 elisp-only
+                                 {:include-stale? include-stale?})]
+      (log/debug "Merging agents: DataScript=" (count ds-agents)
+                 "elisp-only=" (count kept) "hidden=" (count hidden))
+      {:agents (concat ds-agents kept) :hidden hidden})
+    (catch Exception e
+      (log/warn "Failed to merge elisp lings (returning DataScript only):" (ex-message e))
+      {:agents ds-agents :hidden []})))
+
 (defn merge-with-elisp-lings
-  "Merge DataScript agents with elisp lings, DataScript taking precedence.
-   Elisp orphan rows are reconciled against `:probe` (an ILivenessEvidence,
-   default: live registries); dead orphans appear only with `:include-stale?`."
+  "The rows `split-elisp-lings` lists, without the hidden ones."
   ([ds-agents] (merge-with-elisp-lings ds-agents {}))
-  ([ds-agents {:keys [probe include-stale? elisp-lings]}]
-   (try
-     (let [elisp-lings (or elisp-lings (query-elisp-lings) [])
-           ds-ids      (set (map :slave/id ds-agents))
-           elisp-only  (remove #(ds-ids (:slave/id %)) elisp-lings)
-           new-lings   (reconcile/reconcile (or probe (reconcile/live-evidence))
-                                            elisp-only
-                                            {:include-stale? include-stale?})]
-       (log/debug "Merging agents: DataScript=" (count ds-agents)
-                  "elisp-only=" (count new-lings))
-       (concat ds-agents new-lings))
-     (catch Exception e
-       (log/warn "Failed to merge elisp lings (returning DataScript only):" (ex-message e))
-       ds-agents))))
+  ([ds-agents opts] (:agents (split-elisp-lings ds-agents opts))))
 
 ;; =============================================================================
 ;; Contracts (kept in this namespace: tools.agent is a frozen extraction prefix)
@@ -126,7 +143,9 @@
 
 (def FormattedAgent
   "One agent as `format-agent` reports it. The five base keys are always
-   present (nil when the row lacks them); the rest only when set."
+   present (nil when the row lacks them); the rest only when set.
+   `:unconfirmed` and `:age-ms` are the mark and the age since the last sign
+   of life of a silent row no headless backend knows (G2)."
   [:map
    [:id [:maybe :string]]
    [:status [:maybe :keyword]]
@@ -146,7 +165,9 @@
    [:model {:optional true} [:maybe :string]]
    [:turns {:optional true} [:maybe number?]]
    [:cost-usd {:optional true} [:maybe number?]]
-   [:liveness-age-ms {:optional true} number?]])
+   [:liveness-age-ms {:optional true} number?]
+   [:unconfirmed {:optional true} [:= true]]
+   [:age-ms {:optional true} [:maybe :int]]])
 
 (def AgentRows
   "Agent rows as callers hand them: a seq of row maps, or nil."
@@ -166,6 +187,12 @@
            [:probe {:optional true} [:maybe reconcile/LivenessProbe]]
            [:include-stale? {:optional true} :any]
            [:elisp-lings {:optional true} [:maybe [:sequential reconcile/AgentRow]]]]])
+
+(m/=> split-elisp-lings
+      [:=> [:cat AgentRows MergeOpts]
+       [:map
+        [:agents [:maybe [:sequential [:maybe reconcile/AgentRow]]]]
+        [:hidden [:vector reconcile/AgentRow]]]])
 
 (m/=> generate-agent-id [:=> [:cat [:or :keyword :string]] [:string {:min 1}]])
 

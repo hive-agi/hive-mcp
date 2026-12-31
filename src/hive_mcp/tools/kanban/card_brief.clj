@@ -140,6 +140,22 @@
 
 (m/=> phase-agents-lines [:=> [:cat [:maybe :map]] [:maybe :string]])
 
+(def max-attachments-chars
+  "Cap of the attached images block in a rendered card brief."
+  1500)
+
+(defn- attachments-lines
+  "The attached images of CARD, one line each: path, role and caption. nil
+   when the card has none."
+  [{:keys [attachments]}]
+  (when (seq attachments)
+    (str "Attached images (open the file to see one):\n"
+         (str/join "\n" (map (fn [{:keys [path role caption]}]
+                               (str "- " (one-line path)
+                                    (when-not (blank? role) (str " (" (one-line role) ")"))
+                                    (when-not (blank? caption) (str ": " (one-line caption)))))
+                             attachments)))))
+
 (defn- declares-triple? [card]
   (boolean (or (seq (:requires card)) (seq (:establishes card)))))
 
@@ -239,7 +255,8 @@
 
    Sections, in order: title (one line); the pointer to the card; the
    description, fenced so the card author's text cannot pass for a host
-   section; Requires and Establishes; the Phase agents block (only when the
+   section; the attached images (:attachments, only when the card has any);
+   Requires and Establishes; the Phase agents block (only when the
    card declares :phase-agents); linked memory ids; what was left out; the
    plan rules; the report line; and, always last, the workspace line.
    Title, triple, phase agents, links and rules have caps of their own; the
@@ -252,6 +269,9 @@
                           (str "Kanban card " id " is your brief. Re-read it with"
                                " `project kanban get task_id=" id "`.")
                           desc
+                          (some-> (attachments-lines card)
+                                  (truncate max-attachments-chars
+                                            (str "`project kanban attachments task_id=" id "`")))
                           (truncate (triple-lines card) max-triple-chars)
                           (some-> (phase-agents-lines card)
                                   (truncate max-phase-agents-chars))

@@ -68,7 +68,14 @@
     ;; tools.agent.spawn (provider-backend, backend-provider-refusal,
     ;; credential-message, vessel-need, accepted-modes, accepted-mode?,
     ;; admission-verdict, dry-run?): 70 == covered.
-    (is (= 71 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
+    ;; + reconcile-split and helpers/split-elisp-lings (with their m/=>
+    ;; contracts; agent status names the rows it hides): 73.
+    ;; + ended-row? and mark-unconfirmed (reconcile.clj, with their m/=>
+    ;; contracts; a row is hidden only on a recorded end of its run, and the
+    ;; unconfirmed mark and age of a silent row nothing knows): 75.
+    ;; - lifecycle/backed-status?, read by nothing since cleanup goes by the
+    ;; recorded end: 74.
+    (is (= 74 (count (:universe agent)) (count (:covered agent))) "every tools/agent public defn")))
 
 (deftest every-m25-contract-generates-both-sides
   (doseq [ns-sym (concat top-level-nss agent-nss)

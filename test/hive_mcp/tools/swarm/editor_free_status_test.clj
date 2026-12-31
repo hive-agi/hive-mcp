@@ -17,7 +17,9 @@
             [hive-mcp.swarm.registry :as registry]
             [hive-mcp.agent.ling.headless-registry :as headless-registry]
             [hive-spi.addon.headless :as headless]
-            [hive-spi.editor.services :as svc]))
+            [hive-spi.editor.services :as svc]
+            [hive-mcp.channel.heard-ledger :as heard]
+            [hive-mcp.tools.agent.reconcile :as reconcile]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -130,14 +132,16 @@
          (is (contains? #{"registry" "empty-headless" "empty"} (:source parsed))))))))
 
 (defn- stub-backend
-  "A headless backend answering STATUS-BY-ID for headless-status."
-  [status-by-id]
+  "A headless backend whose headless-status answers (STATUS-OF id): the
+   :slave/status it reports, nil for an id it does not know, or a map given as
+   the whole answer."
+  [status-of]
   (reify headless/IHeadlessBackend
     (headless-id [_] :stub)
     (headless-spawn! [_ _ _] nil)
     (headless-dispatch! [_ _ _] nil)
-    (headless-status [_ ctx _] (when-let [s (get status-by-id (:id ctx))]
-                                 {:slave/id (:id ctx) :slave/status s}))
+    (headless-status [_ ctx _] (when-let [s (status-of (:id ctx))]
+                                 (if (map? s) s {:slave/id (:id ctx) :slave/status s})))
     (headless-kill! [_ _] nil)
     (headless-interrupt! [_ _] nil)))
 
@@ -146,18 +150,24 @@
   99999999)
 
 (defn- run-cleanup
-  "handle-cleanup over registry ROWS with no editor answering and BACKEND as
-   the only headless backend. Answers [parsed-response removed-ids]. The rows
-   are fixtures: the live swarm registry is never read or written."
-  [rows backend]
-  (let [removed (atom [])]
-    (with-redefs [queries/get-all-slaves                 (constantly rows)
-                  helpers/query-elisp-lings              (constantly nil)
-                  registry/remove-slave!                 #(swap! removed conj %)
-                  headless-registry/get-headless-backend (fn [mode] (when (= :stub mode) backend))]
-      [(body (lifecycle/handle-cleanup {})) @removed])))
+  "handle-cleanup over registry ROWS with EDITOR as the editor's answer (nil:
+   none answers) and BACKEND as the only headless backend. Answers
+   [parsed-response removed-ids]. The rows are fixtures: the live swarm
+   registry is never read or written."
+  ([rows backend] (run-cleanup rows backend nil))
+  ([rows backend editor]
+   (let [removed (atom [])]
+     (with-redefs [queries/get-all-slaves                 (constantly rows)
+                   helpers/query-elisp-lings              (constantly editor)
+                   registry/remove-slave!                 #(swap! removed conj %)
+                   headless-registry/registered-headless  (constantly #{:stub})
+                   headless-registry/get-headless-backend (fn [mode] (when (= :stub mode) backend))]
+       [(body (lifecycle/handle-cleanup {})) @removed]))))
 
 (deftest cleanup-runs-headless-without-a-vessel
+  ;; G10: one rule with and without an editor: a row goes only when its END is
+  ;; recorded (G1), never a parked ling, a row with a live awaiter or a
+  ;; coordinator. The editor's membership is no longer the judge.
   (let [self-pid (.pid (java.lang.ProcessHandle/current))
         rows     [{:slave/id "live-pid"  :slave/depth 1 :ling/spawn-mode :claude
                    :slave/process-pid self-pid}
@@ -166,26 +176,83 @@
                   {:slave/id "finished"  :slave/depth 1 :ling/spawn-mode :stub}
                   {:slave/id "orphan"    :slave/depth 1 :ling/spawn-mode :claude
                    :slave/process-pid dead-pid}
-                  {:slave/id "no-trace"  :slave/depth 1 :ling/spawn-mode :vterm}]
+                  {:slave/id "no-trace"  :slave/depth 1 :ling/spawn-mode :vterm}
+                  {:slave/id "no-end"    :slave/depth 1 :ling/spawn-mode :stub}]
         backend  (stub-backend {"aborting" :aborting "running" :running "finished" :done})
         [resp removed] (run-cleanup rows backend)]
     (testing "with no vessel the answer says so and is not a vessel gate"
       (is (true? (:success resp)))
       (is (= "absent" (:vessel resp))))
-    (testing "a ling whose recorded :slave/process-pid is alive survives"
-      (is (not-any? #{"live-pid"} removed)))
-    (testing "a hive-agent ling still :aborting (its loop finishing a turn) survives"
-      (is (not-any? #{"aborting"} removed)))
-    (testing "a running ling survives"
-      (is (not-any? #{"running"} removed)))
-    (testing "truly orphaned rows (dead pid, terminal backend status, no trace) are removed"
-      (is (= #{"orphan" "finished" "no-trace"} (set removed)))
-      (is (= 3 (:orphans-removed resp))))))
+    (testing "a row whose end is not recorded survives, dead pid or not"
+      (is (not-any? #{"live-pid"} removed))
+      (is (not-any? #{"aborting"} removed))
+      (is (not-any? #{"running"} removed))
+      (is (not-any? #{"no-end"} removed))
+      (is (empty? removed)
+          "no recorded end, nothing removed: the editor is not the judge without one"))))
 
-(deftest backed-status-treats-the-unknown-as-alive
-  (is (true? (lifecycle/backed-status? :aborting)))
-  (is (true? (lifecycle/backed-status? :idle)))
-  (is (true? (lifecycle/backed-status? :some-new-status)))
-  (is (false? (lifecycle/backed-status? :done)))
-  (is (false? (lifecycle/backed-status? :killed)))
-  (is (false? (lifecycle/backed-status? nil))))
+(deftest cleanup-removes-an-ended-row-and-names-it
+  (let [row     (fn [id & {:as m}]
+                  (merge {:slave/id id :slave/depth 1 :slave/status :idle :ling/spawn-mode :stub} m))
+        rows    [(row "ended") (row "ended-still-known") (row "no-end") (row "waiting")
+                 (row "coordinator:abc") (row "parked" :slave/status :parked)]
+        ;; The two answers of a backend that let the ling go: nil (it does not
+        ;; know the id) and a run that is over.
+        backend (stub-backend {"ended-still-known" :done})]
+    (try
+      (doseq [{id :slave/id} rows :when (not= "no-end" id)]
+        (heard/record! {:agent-id id :event-type :completed :data {:termination :completed}}))
+      (doseq [editor [nil [] rows]]
+        (with-redefs [reconcile/live-awaiter-ids (constantly #{"waiting"})]
+          (let [[resp removed] (run-cleanup rows backend editor)]
+            (is (= ["ended" "ended-still-known"] removed)
+                "never a parked ling, a live awaiter or a coordinator")
+            (is (= removed (:removed-ids resp)))
+            (is (= 2 (:orphans-removed resp))))))
+      (finally (heard/reset-ledger!)))))
+
+(defn- kept-after-end
+  "Whether `agent cleanup` and `agent status` keep the ling \"it\", whose run
+   r1 started and spoke, after END was heard of it, while its backend answers
+   STATUS-OF: {:cleanup bool :status bool}. Status sees it as an editor row,
+   cleanup as a registry row."
+  [end status-of]
+  (heard/reset-ledger!)
+  (try
+    (doseq [event [{:event-type :started :data {:run-id "r1"}}
+                   {:event-type :progress :data {:run-id "r1"}}
+                   end]]
+      (heard/record! (assoc event :agent-id "it")))
+    (let [row     {:slave/id "it" :slave/depth 1 :slave/status :working :ling/spawn-mode :stub}
+          backend (stub-backend status-of)]
+      {:cleanup (empty? (second (run-cleanup [row] backend [row])))
+       :status  (with-redefs [queries/get-all-slaves                 (constantly [])
+                              headless-registry/registered-headless  (constantly #{:stub})
+                              headless-registry/get-headless-backend {:stub backend}]
+                  (= ["it"] (mapv :slave/id (helpers/merge-with-elisp-lings [] {:elisp-lings [row]}))))})
+    (finally (heard/reset-ledger!))))
+
+(deftest a-ling-its-backend-holds-outlives-a-recorded-end
+  (let [aborted  {:event-type :aborted
+                  :data {:termination :aborted :killed-by :coordinator :run-id "r1"}}
+        ;; hive-agent announces a refused second dispatch this way: no run id.
+        refused  {:event-type :error :data {:termination :error :error/type :dispatch-failed}}
+        finished {:event-type :completed :data {:termination :completed :run-id "r1"}}
+        kept     {:cleanup true :status true}
+        gone     {:cleanup false :status false}]
+    (testing "a killed ling still inside a tool call"
+      (is (= kept (kept-after-end aborted (constantly :aborting)))))
+    (testing "a running ling whose second dispatch was refused"
+      (is (= kept (kept-after-end refused (constantly :running)))))
+    (testing "a backend that cannot answer"
+      (is (= kept (kept-after-end finished (fn [_] (throw (ex-info "down" {}))))) "it throws")
+      (is (= kept (kept-after-end finished (constantly {:slave/id "it"}))) "it names no status")
+      (is (= kept (kept-after-end finished (constantly :unobserved))) "it could not look")
+      (let [never (promise)]
+        (try
+          (is (= kept (kept-after-end finished (fn [_] @never))) "it does not answer in time")
+          (finally (deliver never nil)))))
+    (testing "the ghost: the run ended and its backend let it go"
+      (doseq [end [finished aborted refused]
+              over [nil :done :completed :error :killed :dead]]
+        (is (= gone (kept-after-end end (constantly over))) (pr-str (:event-type end) over))))))
