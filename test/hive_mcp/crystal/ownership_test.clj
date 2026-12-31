@@ -68,6 +68,23 @@
       "a system writer is itself, no agent")
   (is (nil? (own/edge-author {}))))
 
+(deftest a-row-is-owned-by-who-had-the-name-when-it-was-written
+  (let [t0    #inst "2026-12-31T10:00:00.000Z"
+        t1    #inst "2026-12-31T11:00:00.000Z"
+        first-holder  {"x" [[(inst-ms t0) (inst-ms t1)]]}
+        second-holder {"x" [[(inst-ms t1) nil]]}
+        owners (fn [at] [(own/owns? first-holder "x" at) (own/owns? second-holder "x" at)])]
+    (testing "a date, an instant and an ISO-8601 string read the same"
+      (doseq [at [t0 (.toInstant ^java.util.Date t0) "2026-12-31T10:00:00Z" "2026-12-31T10:59:59.999999Z"]]
+        (is (= [true false] (owners at)) (str at))))
+    (is (= [false true] (owners t1)) "the name changes hands at the second spawn")
+    (is (= [false false] (owners #inst "2026-12-31T09:59:59.999Z")))
+    (testing "a row that does not say when is the present holder's, never both"
+      (doseq [at [nil "" "yesterday"]]
+        (is (= [false true] (owners at)) (pr-str at))))
+    (is (= [true false] [(own/owns? {} nil t0) (own/owns? {} "x" t0)])
+        "no identity: the anonymous rows only")))
+
 (defn- ids [entries] (set (map :id entries)))
 
 (deftest two-sessions-of-one-project-drain-only-their-own

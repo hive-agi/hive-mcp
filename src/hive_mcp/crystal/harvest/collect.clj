@@ -36,7 +36,8 @@
             [malli.core :as m]
             [hive-mcp.crystal.harvest.by-scope :as bs]
             [malli.util :as mu]
-            [hive-mcp.crystal.ownership :as ownership]))
+            [hive-mcp.crystal.ownership :as ownership]
+            [hive-mcp.channel.lineage :as lineage]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -101,7 +102,8 @@
            [:agent-id    {:optional true} [:maybe :string]]
            [:session-ref {:optional true} [:maybe :map]]
            [:parent-of   {:optional true} [:maybe [:map-of :string :string]]]
-           [:lineage     {:optional true} [:maybe [:set :string]]]]])
+           [:lineage     {:optional true} [:maybe [:set :string]]]
+           [:spans       {:optional true} [:maybe [:map-of :string [:vector lineage/Span]]]]]])
 
 (def HarvestErr
   "A source failure carried under :error / :errors."
@@ -583,36 +585,6 @@
 ;; Harvest Result Assembly (pure)
 ;; =============================================================================
 
-(defn lineage-agent-ids
-  "The agent ids whose activity belongs to `agent-id`'s wrap: itself plus every
-   slave whose parent chain reaches it. Pure over `slaves`, the swarm rows
-   ({:slave/id, :slave/parent-id or :slave/parent {:slave/id}}).
-
-   nil for a blank id or the bare `coordinator` role: the role names every
-   coordinator session at once, so it owns no one's shouts.
-   Kanban 20261002152638-34671747."
-  [agent-id slaves]
-  (when (and (string? agent-id)
-             (not (str/blank? agent-id))
-             (not= ctx/coordinator-role agent-id))
-    (let [parent (into {}
-                       (keep (fn [s]
-                               (let [id (:slave/id s)
-                                     p  (or (:slave/parent-id s)
-                                            (get-in s [:slave/parent :slave/id]))]
-                                 (when (and id p (not= id p)) [id p]))))
-                       slaves)
-          owned? (fn [id]
-                   (loop [cur id seen #{}]
-                     (cond
-                       (= cur agent-id)      true
-                       (nil? cur)            false
-                       (contains? seen cur)  false
-                       :else (recur (get parent cur) (conj seen cur)))))]
-      (into #{agent-id} (filter owned?) (keys parent)))))
-
-(m/=> lineage-agent-ids [:=> [:cat :any [:maybe [:sequential [:maybe :map]]]] [:maybe [:set :string]]])
-
 (defn scope-recalls
   "Keep the recall-buffer entries read by `lineage` in `project-id`. Pure.
    An event carries its reader as :agent-id and its project as :project; an
@@ -629,17 +601,27 @@
 (m/=> scope-recalls [:=> [:cat [:maybe [:map-of :any [:sequential [:maybe :map]]]] [:maybe [:set :string]] [:maybe :string]]
                      [:map-of :any [:vector :map]]])
 
-(defn caller-lineage
-  "Effectful: `lineage-agent-ids` of `agent-id` over the swarm rows, the value
-   a wrap passes to `harvest-all` as :lineage. Rows of lings that went quiet
-   count too: a ling that finished before its coordinator wraps is still that
-   coordinator's ling. Never nil: a caller with no resolvable id (blank, or the
-   bare coordinator role) owns nothing."
-  [agent-id]
-  (or (lineage-agent-ids agent-id (result/rescue [] (ds/get-all-slaves :include-stale? true)))
-      #{}))
+(defn caller-scope
+  "Effectful: whose work the wrap of AGENT-ID takes, as the :lineage and :spans
+   of `harvest-all`: its own and that of every ling spawned below it, at any
+   depth, whether the ling runs, went quiet or was killed (`lineage/descent`).
+   WRITER-ID is the agent its writes are attributed to; it counts too when
+   AGENT-ID is only a name, one no agent was registered under. A caller with no
+   resolvable id (blank, or the bare coordinator role) owns nothing."
+  [agent-id writer-id]
+  (let [rows   (result/rescue [] (ds/get-all-slaves :include-stale? true))
+        spawns (lineage/spawns rows)
+        agent? (or (some #(= agent-id (:slave/id %)) rows)
+                   (some #(= agent-id (:id %)) spawns))
+        scopes (map #(lineage/descent % spawns)
+                    (if agent? [agent-id] [agent-id writer-id]))]
+    {:lineage (into #{} (mapcat :lineage) scopes)
+     :spans   (into {} (map :spans) scopes)}))
 
-(m/=> caller-lineage [:=> [:cat :any] [:set :string]])
+(m/=> caller-scope [:=> [:cat [:maybe :string] [:maybe :string]]
+                    [:map
+                     [:lineage [:set :string]]
+                     [:spans [:map-of :string [:vector lineage/Span]]]]])
 
 (defn assemble-harvest-result
   "Pure fn: assembles the final harvest result map from deref'd harvest data.
@@ -771,7 +753,7 @@
 (defn- start-harvest-sources!
   "Boundary: start the 8 parallel source reads on the IO pool. Returns a map of
    source key -> future."
-  [{:keys [dir effective-agent project-id scoped lineage]}]
+  [{:keys [dir effective-agent project-id scoped lineage writers]}]
   {:progress   (pool/with-io (harvest-progress-direct {:directory dir :lineage lineage}))
    :tasks      (pool/with-io (scope-task-harvest (harvest-tasks-direct scoped) lineage))
    :commits    (pool/with-io (harvest-commits-direct {:directory dir :agent-id effective-agent}))
@@ -781,7 +763,7 @@
                                  all)))
    :hivemind   (pool/with-io (harvest-hivemind-messages {:directory dir, :agent-id effective-agent, :lineage lineage}))
    :kanban     (pool/with-io (scope-kanban-activity (harvest-kanban-activity scoped) lineage))
-   :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent :lineage lineage}))
+   :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent :lineage writers}))
    :kanban-mvs (pool/with-io (scope-kanban-movements (harvest-kanban-movements-direct scoped) lineage))})
 
 (defn- await-harvest-sources
@@ -827,8 +809,10 @@
 (defn- harvest-world
   "Boundary: resolve who and where this harvest is for. The swarm world is read
    ONCE for the whole harvest: a coordinator owns a row by walking the parent map
-   upward, and paying for it per source would read the store three times."
-  [{:keys [directory agent-id session-ref parent-of lineage]}]
+   upward, and paying for it per source would read the store three times.
+   :writers is the `ownership/Lineage` that memories and KG edges are matched
+   against, the finest one given."
+  [{:keys [directory agent-id session-ref parent-of lineage spans]}]
   (let [dir (or directory (ctx/current-directory))
         parent-of (or parent-of
                       (when session-ref
@@ -837,6 +821,7 @@
      :effective-agent (or agent-id (ctx/current-agent-id))
      :project-id (when dir (scope/get-current-project-id dir))
      :lineage lineage
+     :writers (or spans lineage)
      :scoped {:directory dir :session-ref session-ref :parent-of parent-of}}))
 
 (defn- log-harvest-timing!
@@ -894,6 +879,10 @@
      :parent-of   -- session-id -> parent session-id, for the ownership walk.
                      Derived from the swarm world when a ref is given and this
                      is absent.
+     :lineage     -- the agent ids this harvest speaks for (`caller-scope`);
+                     without it every author's activity is read.
+     :spans       -- those ids with the times they were this session's, for the
+                     memories and KG edges, which say when they were written.
 
    CPPB: `harvest-world` (collect scope) -> `start-harvest-sources!` /
    `await-harvest-sources` (collect) -> `finish-harvest` (pure assemble)."
@@ -905,8 +894,8 @@
           t0 (System/currentTimeMillis)
           sources (await-harvest-sources (start-harvest-sources! world))
           _ (log-harvest-timing! t0 sources session-ref)
-          {:keys [effective-agent project-id lineage]} world
-          created (flush-created-ids! project-id lineage)
+          {:keys [effective-agent project-id writers]} world
+          created (flush-created-ids! project-id writers)
           _ (log/info "harvest-all: flushed" (count created)
                       "created-ids for project-id" project-id
                       "ids:" (mapv :id created))]

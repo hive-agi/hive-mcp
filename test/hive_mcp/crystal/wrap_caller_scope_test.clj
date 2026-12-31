@@ -29,7 +29,10 @@
             [hive-mcp.tools.consolidated.session :as session]
             [hive-mcp.tools.crystal :as crystal]
             [hive-mcp.tools.memory.scope :as scope]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [hive-mcp.swarm.datascript.lings :as lings]
+            [hive-mcp.swarm.delegate :as delegate]
+            [hive-mcp.channel.lineage :as lineage]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -52,7 +55,9 @@
     (.mkdirs (java.io.File. ^String dir-a))
     (.mkdirs (java.io.File. ^String dir-b))
     (reset-buffers!)
-    (try (t) (finally (reset-buffers!)))))
+    (try
+      (with-redefs [lineage/spawn-journal (atom [])] (t))
+      (finally (reset-buffers!)))))
 
 (defn- as-caller
   "Run f inside the request context a transport-stamped call would bind."
@@ -188,16 +193,21 @@
            {:kg-edge/id "nobody" :kg-edge/relation :refines}]))
 
 (defn- wrap-as!
-  "Wrap project A as `caller-id` and answer the harvest its synthesis read."
-  [caller-id]
-  (let [captured (atom nil)]
-    (with-redefs [scope/get-current-project-id (fn ([] "global") ([d] (project-of d)))
-                  ds/get-all-slaves (fn [& _] slaves)
-                  crystal-core/get-session-start (constantly (java.time.Instant/parse "2026-12-23T09:00:00Z"))
-                  kg-edges/get-edges-since (fn [_since & {:keys [limit]}] (take limit edges-in-a))
-                  synthesis/synthesize (fn [h] (reset! captured h) {:summary-id (str "sum-" caller-id)})]
-      (as-caller caller-id dir-a #(crystal/handle-wrap-crystallize {:directory dir-a})))
-    @captured))
+  "Wrap project A as `caller-id` and answer the harvest its synthesis read.
+   ROWS answers the registry's rows, EDGES are the KG edges of project A, and
+   AGENT-ID is the agent_id the call names, when it names one."
+  ([caller-id] (wrap-as! caller-id {}))
+  ([caller-id {:keys [rows edges agent-id] :or {rows (constantly slaves) edges edges-in-a}}]
+   (let [captured (atom nil)]
+     (with-redefs [scope/get-current-project-id (fn ([] "global") ([d] (project-of d)))
+                   ds/get-all-slaves (fn [& _] (rows))
+                   crystal-core/get-session-start (constantly (java.time.Instant/parse "2026-12-23T09:00:00Z"))
+                   kg-edges/get-edges-since (fn [_since & {:keys [limit]}] (take limit edges))
+                   synthesis/synthesize (fn [h] (reset! captured h) {:summary-id (str "sum-" caller-id)})]
+       (as-caller caller-id dir-a
+                  #(crystal/handle-wrap-crystallize (cond-> {:directory dir-a}
+                                                      agent-id (assoc :agent_id agent-id)))))
+     @captured)))
 
 (deftest two-sessions-of-one-project-each-wrap-their-own
   (record-two-sessions!)
@@ -222,8 +232,109 @@
     (with-redefs [ds/get-all-slaves (fn [& {:keys [include-stale?]}]
                                       (reset! asked include-stale?)
                                       (if include-stale? slaves []))]
-      (is (= #{"coordinator:AAA" "ling-a1"} (collect/caller-lineage "coordinator:AAA")))
+      (is (= #{"coordinator:AAA" "ling-a1"}
+             (:lineage (collect/caller-scope "coordinator:AAA" "coordinator:AAA"))))
       (is (true? @asked)))))
+
+(defn- with-registry
+  "Call F with a fn answering the rows of a stand-in for the registry addon.
+   Lings are added and removed through the real `lings` shim. As in the addon,
+   a row names its parent by id under :slave/parent, and removing a row cuts
+   that link in the rows below it."
+  [f]
+  (let [rows  (atom {})
+        cut   (fn [id row] (cond-> row (= id (:slave/parent row)) (dissoc :slave/parent)))
+        store {'add-slave!    (fn [id {:keys [parent]}]
+                                (swap! rows assoc id (cond-> {:slave/id id}
+                                                       parent (assoc :slave/parent parent))))
+               'remove-slave! (fn [id]
+                                (swap! rows #(update-vals (dissoc % id) (partial cut id))))}]
+    (with-redefs [delegate/ensure-adapters! (constantly nil)
+                  delegate/resolve-var (fn [_ sym] (get store sym))]
+      (f #(vec (vals @rows))))))
+
+(defn- writes!
+  "AGENT writes the memory `mem-<label>` in project A; answers the KG edge
+   `edge-<label>` it writes beside it."
+  [agent label]
+  (recall/register-created-id! (str "mem-" label) "proj-a" "note" agent)
+  {:kg-edge/id (str "edge-" label)
+   :kg-edge/relation :refines
+   :kg-edge/created-by (str "agent:" agent)
+   :kg-edge/created-at (java.util.Date.)})
+
+(defn- wrapped
+  "The labels of the memories and of the KG edges in HARVEST."
+  [harvest]
+  {:mem  (mapv #(subs (:id %) (count "mem-")) (:memory-ids-created harvest))
+   :edge (mapv #(subs (:kg-edge/id %) (count "edge-")) (get-in harvest [:kg-edges-created :edges]))})
+
+(deftest a-killed-ling-still-belongs-to-the-session-that-spawned-it
+  (with-registry
+    (fn [rows]
+      (lings/add-slave! "killed" {:parent "coordinator:AAA"})
+      (lings/add-slave! "below" {:parent "killed"})
+      (lings/add-slave! "deep" {:parent "below"})
+      (lings/add-slave! "neighbour" {:parent "coordinator:BBB"})
+      (let [before [(writes! "killed" "by-killed") (writes! "deep" "by-deep")]
+            _      (run! lings/remove-slave! ["killed" "deep"])
+            edges  (into before [(writes! "below" "by-below") (writes! "neighbour" "by-neighbour")])]
+        (testing "another session of the project takes none of it"
+          (is (= {:mem ["by-neighbour"] :edge ["by-neighbour"]}
+                 (wrapped (wrap-as! "coordinator:BBB" {:rows rows :edges edges})))))
+        (testing "a removed ling, and a live one below it, are still the coordinator's"
+          (let [h (wrap-as! "coordinator:AAA" {:rows rows :edges edges})]
+            (is (= {:mem ["by-killed" "by-deep" "by-below"] :edge ["by-killed" "by-deep" "by-below"]}
+                   (wrapped h)))
+            (is (= ["below" "coordinator:AAA" "deep" "killed"] (:coordination-agent-ids h)))))
+        (testing "nothing stays buffered under an author that will never wrap"
+          (is (= [] (recall/get-created-ids))))))))
+
+(deftest a-name-two-sessions-used-is-split-by-who-spawned-it
+  (doseq [[turn order] {"1" ["coordinator:AAA" "coordinator:BBB"]
+                        "2" ["coordinator:BBB" "coordinator:AAA"]}
+          :let [ling (str "reused-" turn)]]
+    (recall/flush-created-ids!)
+    (with-registry
+      (fn [rows]
+        (lings/add-slave! ling {:parent "coordinator:AAA"})
+        (let [first-edge (writes! ling "under-a")]
+          (lings/remove-slave! ling)
+          (Thread/sleep 5)
+          (lings/add-slave! ling {:parent "coordinator:BBB"})
+          (let [edges    [first-edge (writes! ling "under-b")]
+                harvests (into {} (map (fn [c] [c (wrap-as! c {:rows rows :edges edges})])) order)]
+            (is (= {:mem ["under-a"] :edge ["under-a"]} (wrapped (harvests "coordinator:AAA")))
+                (str "wrap order " order))
+            (is (= {:mem ["under-b"] :edge ["under-b"]} (wrapped (harvests "coordinator:BBB")))
+                (str "wrap order " order))
+            (is (= [["coordinator:AAA"] ["coordinator:BBB"]]
+                   (map #(:coordination-agent-ids (harvests %)) ["coordinator:AAA" "coordinator:BBB"]))
+                "what is told apart by author alone goes to neither")))))))
+
+(deftest a-wrap-under-another-name-still-holds-what-its-caller-wrote
+  (let [author (fn [caller agent-id]
+                 (as-caller caller dir-a #(:id (ctx/current-attribution agent-id))))
+        edges  [(writes! (author "coordinator:AAA" "foo") "by-caller")
+                (writes! "ling-a1" "by-ling")
+                (writes! "coordinator:BBB" "by-neighbour")]]
+    (testing "an agent_id that names no agent: the writes made under it are its caller's"
+      (is (= {:mem ["by-caller" "by-ling"] :edge ["by-caller" "by-ling"]}
+             (wrapped (wrap-as! "coordinator:AAA" {:agent-id "foo" :edges edges})))))
+    (testing "an agent_id that names a ling: that ling's writes are its own, the caller's stay"
+      (let [edges [(writes! "coordinator:AAA" "by-caller-2") (writes! "ling-a1" "by-ling-2")]]
+        (is (= {:mem ["by-ling-2"] :edge ["by-ling-2"]}
+               (wrapped (wrap-as! "coordinator:AAA" {:agent-id "ling-a1" :edges edges}))))
+        (is (= ["mem-by-neighbour" "mem-by-caller-2"] (mapv :id (recall/get-created-ids))))))
+    (testing "the background wrap of `session wrap` still sees its caller"
+      (let [seen (promise)]
+        (with-redefs [scope/get-current-project-id (fn ([] "global") ([d] (project-of d)))
+                      crystal/handle-wrap-crystallize
+                      (fn [{:keys [agent_id]}]
+                        (deliver seen [agent_id (:id (ctx/current-attribution agent_id))])
+                        {:type "text" :text "{}"})]
+          (as-caller "coordinator:AAA" dir-a #(session/handle-wrap {:directory dir-a :agent_id "foo"}))
+          (is (= ["foo" "coordinator:AAA"] (deref seen 2000 nil))))))))
 
 (deftest wrap-writes-nothing-when-only-someone-elses-activity-exists
   (let [called (atom false)]
@@ -257,13 +368,17 @@
         (is (nil? (:session-start r)))
         (is (str/includes? (:message r) "no session start is recorded"))))))
 
-(deftest lineage-agent-ids-walks-parents-and-refuses-the-bare-role
-  (is (= #{"c:1" "l-1" "l-2"}
-         (collect/lineage-agent-ids "c:1" [{:slave/id "l-1" :slave/parent-id "c:1"}
-                                           {:slave/id "l-2" :slave/parent {:slave/id "l-1"}}
-                                           {:slave/id "l-x" :slave/parent-id "c:2"}])))
-  (is (= #{"c:1"} (collect/lineage-agent-ids "c:1" [{:slave/id "c:1" :slave/parent-id "c:1"}]))
-      "a self-parent does not loop")
-  (is (nil? (collect/lineage-agent-ids "coordinator" []))
-      "the shared role names no single session, so it owns no shouts")
-  (is (nil? (collect/lineage-agent-ids nil []))))
+(deftest caller-scope-reads-every-shape-of-parent-and-refuses-the-bare-role
+  (let [lineage-of (fn [id rows]
+                     (with-redefs [ds/get-all-slaves (fn [& _] rows)]
+                       (:lineage (collect/caller-scope id id))))]
+    (is (= #{"c:1" "l-1" "l-2" "l-3"}
+           (lineage-of "c:1" [{:slave/id "l-1" :slave/parent-id "c:1"}
+                              {:slave/id "l-2" :slave/parent {:slave/id "l-1"}}
+                              {:slave/id "l-3" :slave/parent "l-2"}
+                              {:slave/id "l-x" :slave/parent-id "c:2"}])))
+    (is (= #{"c:1"} (lineage-of "c:1" [{:slave/id "c:1" :slave/parent-id "c:1"}]))
+        "a self-parent does not loop")
+    (is (= #{} (lineage-of "coordinator" []))
+        "the shared role names no single session, so it owns no shouts")
+    (is (= #{} (lineage-of nil nil)))))

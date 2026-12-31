@@ -138,16 +138,19 @@
 (defn- harvest
   "Harvest session data. Returns Result.
 
-   Scoped to the caller: :lineage (the agent and its own lings) restricts the
-   hivemind shouts, the recall buffer and the created ids to what that lineage
-   did in the directory's project, so a wrap cannot summarize another
-   session's work. Kanban 20261002152638-34671747."
+   Scoped to the caller (`collect/caller-scope`): the agent, its own lings and
+   the identity its writes are attributed to restrict the hivemind shouts, the
+   recall buffer, the created ids and the KG edges to what they did in the
+   directory's project, so a wrap cannot summarize another session's work.
+   Kanban 20261002152638-34671747."
   ([effective-dir] (harvest effective-dir nil))
   ([effective-dir agent-id]
    (result/try-effect* :crystal/harvest-failed
-                       (collect/harvest-all {:directory effective-dir
-                                             :agent-id agent-id
-                                             :lineage (collect/caller-lineage agent-id)}))))
+                       (collect/harvest-all
+                        (merge {:directory effective-dir
+                                :agent-id agent-id}
+                               (collect/caller-scope agent-id
+                                                     (:id (ctx/current-attribution agent-id))))))))
 
 (defn- crystallize-session-result
   "Run crystallize-session, handling domain-level :error. Returns Result.

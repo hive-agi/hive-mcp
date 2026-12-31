@@ -137,7 +137,14 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   the lings below it wrote. Two sessions of one project shared one list, so the
   first wrap took what the other had written. The rest now waits for the session
   that wrote it, a write that lands during a wrap is no longer lost, and the
-  limit of 200 edges counts after the filter.
+  limit of 200 edges counts after the filter. A ling counts at any depth, also
+  after it was killed, and so does a live one below a killed one. When two
+  sessions used one ling name, each gets what was written while the name was
+  its own. The server remembers the last 10000 spawns for this
+  (`hive.spawn-journal.capacity`).
+- `session wrap agent_id=<name>`, when no agent has that name, also takes what
+  the calling session wrote: a write is recorded under the caller, not under
+  the name. Before, such a wrap missed its own memories.
 - The `:repl` chain found no adapter, because nothing in hive-mcp loaded
   the namespace that registers them. Boot now loads the adapters of every
   shipped port before the chains are bound (`transport.adapters`); a namespace

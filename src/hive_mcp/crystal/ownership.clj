@@ -7,26 +7,33 @@
    it. A row of another author is left where it is for that author's own wrap,
    and a row without an author is never guessed into a named session. Pure."
   (:require [clojure.string :as str]
+            [hive-dsl.result :refer [rescue]]
             [hive-mcp.context.request :as ctx]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.channel.lineage :as lineage]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (def Lineage
-  "The agent ids one wrap speaks for."
-  [:set :string])
+  "The agent ids one wrap speaks for: a set, or a map from each id to the
+   `lineage/Span`s in which it was that session's. The map tells the rows of a
+   name that two sessions used apart by when they were written."
+  [:or [:set :string] [:map-of :string [:vector lineage/Span]]])
 
 (def CreatedRow
   "What ownership reads of a created-memory entry."
   [:map
    [:project-id {:optional true} [:maybe :string]]
-   [:agent-id {:optional true} [:maybe :string]]])
+   [:agent-id {:optional true} [:maybe :string]]
+   [:timestamp {:optional true} :any]])
 
 (def EdgeRow
   "What ownership reads of a KG edge."
-  [:map [:kg-edge/created-by {:optional true} [:maybe :string]]])
+  [:map
+   [:kg-edge/created-by {:optional true} [:maybe :string]]
+   [:kg-edge/created-at {:optional true} :any]])
 
 (def ^:private author-prefixes
   "The labels a writer puts before the agent id in :kg-edge/created-by."
@@ -37,21 +44,44 @@
    coordinator shares."
   #{nil "" ctx/coordinator-role})
 
-(defn owns?
-  "True when a row by AUTHOR belongs to the wrap of LINEAGE. An empty lineage is
-   a caller with no identity of its own: it owns the anonymous rows, which no
-   named session claims, and no row of a named one."
-  [lineage author]
-  (contains? (if (empty? lineage) anonymous lineage) author))
+(defn- epoch-ms
+  "T, a date or an ISO-8601 instant string, in epoch ms; nil when it is
+   neither."
+  [t]
+  (cond
+    (inst? t)   (inst-ms t)
+    (string? t) (rescue nil (inst-ms (java.time.Instant/parse t)))))
 
-(m/=> owns? [:=> [:cat Lineage [:maybe :string]] :boolean])
+(defn- within?
+  "Whether AT, in epoch ms, falls in the Span. A row that does not say when it
+   was written counts as written now."
+  [at [from until]]
+  (if at
+    (and (<= from at) (or (nil? until) (< at until)))
+    (nil? until)))
+
+(defn owns?
+  "True when a row by AUTHOR, written AT the given time, belongs to the wrap of
+   LINEAGE. An empty lineage is a caller with no identity of its own: it owns
+   the anonymous rows, which no named session claims, and no row of a named
+   one."
+  ([lineage author] (owns? lineage author nil))
+  ([lineage author at]
+   (cond
+     (empty? lineage) (contains? anonymous author)
+     (set? lineage)   (contains? lineage author)
+     :else            (boolean (some (partial within? (epoch-ms at)) (get lineage author))))))
+
+(m/=> owns? [:function
+             [:=> [:cat Lineage [:maybe :string]] :boolean]
+             [:=> [:cat Lineage [:maybe :string] :any] :boolean]])
 
 (defn created-by-lineage?
   "True when ENTRY was written in PROJECT-ID by an agent of LINEAGE."
   [lineage project-id entry]
   (boolean (and project-id
                 (= project-id (:project-id entry))
-                (owns? lineage (:agent-id entry)))))
+                (owns? lineage (:agent-id entry) (:timestamp entry)))))
 
 (m/=> created-by-lineage? [:=> [:cat Lineage [:maybe :string] CreatedRow] :boolean])
 
@@ -81,6 +111,6 @@
 (defn own-edges
   "The EDGES an agent of LINEAGE wrote, in the order given."
   [edges lineage]
-  (filterv #(owns? lineage (edge-author %)) edges))
+  (filterv #(owns? lineage (edge-author %) (:kg-edge/created-at %)) edges))
 
 (m/=> own-edges [:=> [:cat [:sequential EdgeRow] Lineage] [:vector EdgeRow]])
