@@ -186,6 +186,14 @@
                "Coordinator denied")}))
 
 ;; TODO: Implement
+(defn human-chose?
+  "Did a person choose `option` in the ask's `reply`? True only when the reply
+   came from a human surface (:human-surface? is true) and decides `option`.
+   A reply without the key does not count."
+  [reply option]
+  (and (true? (:human-surface? reply))
+       (= option (:decision reply))))
+
 (defn- handle-tier-3
   "Request human approval for tier-3.
    Blocks until human responds via channel (the :emit! and :ask! ports)."
@@ -216,12 +224,17 @@
                           :arguments arguments
                           :tier :tier-3})
     ;; Block waiting for human decision
-    (let [response (ask! _agent-id question ["approve" "deny"])]
-      {:approved (= "approve" (:decision response))
+    (let [response  (ask! _agent-id question ["approve" "deny"])
+          approved? (human-chose? response "approve")]
+      {:approved approved?
        :tier :tier-3
        :reviewer :human
-       :reason (when (not= "approve" (:decision response))
-                 "Human denied")})))
+       :reason (cond
+                 approved? nil
+                 (= "approve" (:decision response)) "Not answered on a human surface"
+                 :else "Human denied")})))
+
+(m/=> human-chose? [:=> [:cat [:maybe :map] :string] :boolean])
 
 (defn escalate!
   "Escalate tool execution based on permission tier.

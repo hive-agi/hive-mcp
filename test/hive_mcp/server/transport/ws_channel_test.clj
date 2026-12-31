@@ -29,7 +29,7 @@
    :out wsc/ChannelOpts
    :rel (fn [[port] out]
           (and (= port (:port out))
-               (= inbound/handle-client-message! (:on-message out))))
+               (= #'inbound/handle-client-message! (:on-message out))))
    :num-tests 100})
 
 (golden/deftest-golden channel-opts-golden
@@ -39,7 +39,7 @@
   (into (sorted-map)
         (for [port [nil 0 9999 7911]]
           [(str port) (update (wsc/channel-opts port) :on-message
-                              #(= inbound/handle-client-message! %))])))
+                              #(= #'inbound/handle-client-message! %))])))
 
 (golden/deftest-golden healing-start-with-a-live-monitor-golden
   "test/golden/hive-mcp/server/transport/ws-channel-healing.edn"
