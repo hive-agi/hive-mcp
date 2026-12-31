@@ -149,7 +149,9 @@
 
 (def Promotion
   [:or
-   [:map {:closed true} [:id any?] [:promoted [:= false]] [:duration any?]]
+   [:map {:closed true}
+    [:id any?] [:promoted [:= false]] [:duration any?]
+    [:error {:optional true} :string]]
    [:map {:closed true}
     [:id any?] [:promoted [:= true]] [:old_duration any?]
     [:new_duration :string] [:tiers_promoted pos-int?]]])

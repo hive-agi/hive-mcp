@@ -14,7 +14,9 @@
             [hive-mcp.tools.memory.crud.edit :as edit]
             [hive-mcp.tools.memory.crud.retrieve :as retrieve]
             [hive-mcp.tools.memory.lifecycle :as lifecycle]
-            [hive-mcp.tools.memory.promotion :as promotion]))
+            [hive-mcp.tools.memory.promotion :as promotion]
+            [hive-mcp.tools.memory.review :as review]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -129,6 +131,78 @@
       (is (= [] (announced #(lifecycle/handle-promote {:id "e1"}))))
       (is (= [] (announced #(retrieve/handle-update-tags {:id "e1"}))))
       (is (= [] (announced #(lifecycle/handle-set-duration {:id "absent" :duration "long"})))))))
+
+(def ^:private outage
+  "What a store answers when it could not do what it was asked."
+  {:success? false :errors ["connection refused"]})
+
+(defn- refusing-store
+  "A store that reads `row` under every id, answers `answer` to every write,
+   and counts the writes and deletes it is sent in the atom `asked`."
+  [row answer asked]
+  (reify proto/IMemoryStore
+    (connected? [_] true)
+    (get-entry [_ _] row)
+    (update-entry! [_ _ _] (swap! asked inc) answer)
+    (delete-entry! [_ _] (swap! asked inc) answer)))
+
+(defn- with-refusing-store
+  "Run (f asked) with `refusing-store` as the store."
+  [row answer f]
+  (isolation/with-restored-store-registry
+    (fn []
+      (let [asked (atom 0)]
+        (proto/set-store! (refusing-store row answer asked))
+        (f asked)))))
+
+(deftest an-entry-the-store-could-not-read-is-left-alone
+  (doseq [[label f] [["tags" #(retrieve/handle-update-tags {:id "e1" :add_tags ["x"]})]
+                     ["promote" #(lifecycle/handle-promote {:id "e1"})]
+                     ["demote" #(lifecycle/handle-demote {:id "e1"})]
+                     ["duration" #(lifecycle/handle-set-duration {:id "e1" :duration "long"})]
+                     ["expire" #(lifecycle/handle-expire {:id "e1"})]
+                     ["review" #(review/handle-review {:id "e1" :verdict "approve"})]]]
+    (testing label
+      (with-refusing-store outage outage
+        (fn [asked]
+          (let [answer (atom nil)
+                seen   (announced #(reset! answer (f)))]
+            (is (:isError @answer))
+            (is (str/includes? (str (:text @answer)) "FAILED (connection refused)"))
+            (is (= [] seen))
+            (is (zero? @asked) "nothing is written or deleted")))))))
+
+(deftest a-write-the-store-refused-is-answered-and-not-announced
+  (doseq [[why refusal said] [["a failure" outage "connection refused"]
+                              ["an error Result" {:error :store/down :message "store is down"} "store is down"]
+                              ["the entry is gone" nil "Entry not found"]]
+          [label f text] [["tags" #(retrieve/handle-update-tags {:id "e1" :add_tags ["x"]})
+                           #(when (:isError %) (:text %))]
+                          ["duration" #(lifecycle/handle-set-duration {:id "e1" :duration "long"})
+                           #(when (:isError %) (:text %))]
+                          ["tier promotion" #(promotion/promote-entry-by-tiers! (entry) 1)
+                           #(when (false? (:promoted %)) (:error %))]]]
+    (testing (str label ", " why)
+      (with-refusing-store (entry) refusal
+        (fn [asked]
+          (let [answer (atom nil)
+                seen   (announced #(reset! answer (f)))]
+            (is (= 1 @asked))
+            (is (str/includes? (str (text @answer)) said))
+            (is (= [] seen))))))))
+
+(deftest a-refused-tier-promotion-is-named-in-the-answer
+  (with-redefs [crystal/scope-eligible? (constantly true)
+                crystal/scope-tiers     (constantly 1)]
+    (with-refusing-store (entry) outage
+      (fn [_]
+        (proto/set-store! (with-stale-scan (proto/get-store) (entry)))
+        (let [tool  (json/read-str (:text (promotion/handle-xpoll-promote {})) :key-fn keyword)
+              cycle (promotion/run-xpoll-cycle! {})]
+          (doseq [answer [tool cycle]]
+            (is (zero? (:promoted answer)))
+            (is (= [["e1" false]] (map (juxt :id :promoted) (:entries answer))))
+            (is (str/includes? (str (:error (first (:entries answer)))) "connection refused"))))))))
 
 (deftest a-removed-tag-is-named
   (doseq [f [#(retrieve/handle-update-tags {:id "e1" :remove_tags ["emerged-pending"]})

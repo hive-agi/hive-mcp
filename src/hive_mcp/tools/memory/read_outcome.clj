@@ -68,6 +68,12 @@
   (when (or (error-result? raw) (failure-map? raw))
     (:cause (classify raw))))
 
+(defn read-failure-message
+  "What to tell a caller when CAUSE stopped the read of entry ID: the entry may
+   still exist, so it never says not found."
+  [id cause]
+  (str "memory read of " id " FAILED (" cause "); this is not evidence the entry is absent"))
+
 (defn kept-rows
   "ROWS with an id, and how many were dropped for having none."
   [rows]
@@ -104,3 +110,4 @@
 (m/=> warnings [:=> [:cat ReadOutcome :map] [:vector :string]])
 
 (m/=> entry-read-failure [:=> [:cat :any] [:maybe :string]])
+(m/=> read-failure-message [:=> [:cat :any :string] :string])

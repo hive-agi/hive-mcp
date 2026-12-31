@@ -8,7 +8,7 @@
 
    Re-exports handle-decay and handle-xpoll-promote for backward compatibility
    with tools/memory.clj facade."
-  (:require [hive-mcp.tools.memory.core :refer [announce-update! with-entry with-entry-lock with-store]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! with-entry with-entry-lock with-store write-refusal]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.memory.duration :as dur]
@@ -31,8 +31,7 @@
             [hive-mcp.tools.memory.schema :as ms]
             [hive-mcp.tools.memory.read-outcome :as read-outcome]
             [hive-mcp.memory.domain :as domain]
-            [clojure.string :as str]
-            [hive-spi.memory.contract :as contract]))
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -56,16 +55,8 @@
                   (if (mem-proto/metadata-write-store? store)
                     (mem-proto/update-metadata! store id updates)
                     (mem-proto/update-entry! store id updates)))]
-    (cond
-      (nil? updated)
-      (mcp-error "Entry not found")
-
-      (contract/failure? updated)
-      (mcp-error (str "Duration of " id " not changed; store said "
-                      (pr-str (:error updated)) " "
-                      (or (:message updated) (str/join "; " (:errors updated)))))
-
-      :else
+    (if-let [refused (write-refusal "Duration" id updated)]
+      (mcp-error refused)
       (do
         (announce-update! id entry (merge entry updates) (keys updates))
         {:type "text" :text (json/write-str (fmt/entry->json-alist updated))}))))
@@ -76,9 +67,12 @@
   (log/info "mcp-memory-set-duration:" id duration)
   (with-store
     (with-entry-lock id
-      (if-let [entry (with-resilience (mem-proto/get-entry (mem-proto/get-store) id))]
-        (write-lifespan! id entry duration)
-        (mcp-error "Entry not found")))))
+      (let [entry (with-resilience (mem-proto/get-entry (mem-proto/get-store) id))
+            cause (read-outcome/entry-read-failure entry)]
+        (cond
+          cause        (mcp-error (read-outcome/read-failure-message id cause))
+          (nil? entry) (mcp-error "Entry not found")
+          :else        (write-lifespan! id entry duration))))))
 
 (defn- shift-entry-duration
   "Shift entry duration by delta steps."
