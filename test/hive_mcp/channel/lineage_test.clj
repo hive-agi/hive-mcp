@@ -101,22 +101,24 @@
   (lineage/descent root (journal-of pairs)))
 
 (defn- descent-law
-  "Replays the registrations forward. Every one that changes an agent's parent
-   makes a new holder of its name, [agent at], below its parent's holder and
-   all of that one's. What is below the root's last holder is the root's."
+  "Replays the registrations forward. Every one that puts an agent below another
+   parent, or below a new holder of its parent's name, makes a new holder of the
+   agent's name, [agent at], below that parent's holder and all of that one's.
+   What is below the root's last holder is the root's, and the :lineage is the
+   names the root holds at the end."
   [{:keys [root pairs]} {:keys [spans lineage]}]
   (if (contains? #{nil "" "coordinator"} root)
     (= [{} #{}] [spans lineage])
     (let [end     (inc (count pairs))
-          state   (reduce (fn [{:keys [parent holder above] :as st} [at [id p]]]
-                            (if (or (= id p) (= p (parent id)))
-                              st
-                              (let [up (get holder p [p 0])]
+          state   (reduce (fn [{:keys [holder up above] :as st} [at [id p]]]
+                            (let [parent (get holder p [p 0])]
+                              (if (or (= id p) (= parent (get up id)))
+                                st
                                 (-> st
-                                    (assoc-in [:parent id] p)
                                     (assoc-in [:holder id] [id at])
-                                    (assoc-in [:above [id at]] (conj (get above up #{}) up))))))
-                          {:parent {} :holder {} :above {}}
+                                    (assoc-in [:up id] parent)
+                                    (assoc-in [:above [id at]] (conj (get above parent #{}) parent))))))
+                          {:holder {} :up {} :above {}}
                           (map-indexed (fn [i pair] [(inc i) pair]) pairs))
           me      (get-in state [:holder root] [root 0])
           mine?   (fn [holder] (contains? (get-in state [:above holder]) me))
@@ -127,8 +129,7 @@
           others  (disj (into #{} (mapcat identity) pairs) root)]
       (and (= [[(second me) nil]] (get spans root))
            (every? (fn [id] (every? #(= (boolean (at-time id %)) (in? id %)) (range 1 (inc end)))) others)
-           (= lineage
-              (into #{root} (filter #(and (seq (held %)) (every? (fn [at] (mine? [% at])) (held %)))) others))))))
+           (= lineage (into #{root} (filter #(at-time % end)) others))))))
 
 (hst/deftrifecta-from-schema descent-contract
   hive-mcp.channel.lineage-test/descent-case
@@ -148,8 +149,15 @@
       (let [spawns [(spawn "x" "c:1" 10) (spawn "x-child" "x" 20) (spawn "x" "c:2" 30) (spawn "x-new" "x" 40)]]
         (is (= {:spans {"c:1" [[0 nil]] "x" [[10 30]] "x-child" [[20 nil]]} :lineage #{"c:1" "x-child"}}
                (lineage/descent "c:1" spawns)))
-        (is (= {:spans {"c:2" [[0 nil]] "x" [[30 nil]] "x-new" [[40 nil]]} :lineage #{"c:2" "x-new"}}
-               (lineage/descent "c:2" spawns)))
+        (is (= {:spans {"c:2" [[0 nil]] "x" [[30 nil]] "x-new" [[40 nil]]} :lineage #{"c:2" "x" "x-new"}}
+               (lineage/descent "c:2" spawns))
+            "the name is its present holder's, so a row without a time is never nobody's")
+        (is (= {:spans {"x" [[30 nil]] "x-new" [[40 nil]]} :lineage #{"x" "x-new"}}
+               (lineage/descent "x" spawns)))))
+    (testing "registered again without a parent, the name is no longer the first session's"
+      (let [spawns [(spawn "x" "c:1" 10) (spawn "x-child" "x" 20) (spawn "x" nil 30) (spawn "x-new" "x" 40)]]
+        (is (= {:spans {"c:1" [[0 nil]] "x" [[10 30]] "x-child" [[20 nil]]} :lineage #{"c:1" "x-child"}}
+               (lineage/descent "c:1" spawns)))
         (is (= {:spans {"x" [[30 nil]] "x-new" [[40 nil]]} :lineage #{"x" "x-new"}}
                (lineage/descent "x" spawns)))))
     (testing "a spawner the journal no longer holds is not replaced by the next one of its name"
@@ -163,7 +171,18 @@
     (is (= full (lineage/journal-spawn full (assoc (spawn 4) :at 99) 3))
         "registered again below the same parent")
     (is (= ["ling-4" "ling-5" "ling-4"]
-           (map :id (lineage/journal-spawn full (assoc (spawn 4) :parent "c:2" :at 99) 3))))))
+           (map :id (lineage/journal-spawn full (assoc (spawn 4) :parent "c:2" :at 99) 3))))
+    (testing "a registration without a parent ends what is known, and only that"
+      (let [ended (lineage/journal-spawn full (assoc (spawn 4) :parent nil :at 99) 9)]
+        (is (= {:id "ling-4" :parent nil :at 99} (peek ended)))
+        (is (= ended (lineage/journal-spawn ended (assoc (spawn 4) :parent nil :at 100) 9)))
+        (is (= full (lineage/journal-spawn full {:id "stranger" :parent nil :at 99} 9)))))
+    (testing "the same parent name, but another ling has it now"
+      (let [below-old [{:id "p" :parent "c:1" :at 1} {:id "x" :parent "p" :at 2} {:id "p" :parent "c:2" :at 3}]
+            again     (lineage/journal-spawn below-old {:id "x" :parent "p" :at 4} 9)]
+        (is (= {:id "x" :parent "p" :at 4} (peek again)))
+        (is (= [{"x" [[2 4]]} {"x" [[4 nil]]}]
+               (map #(select-keys (:spans (lineage/descent % again)) ["x"]) ["c:1" "c:2"])))))))
 
 (deftest the-journal-wins-over-a-row-and-a-row-fills-what-it-lacks
   (is (= [{:id "old" :parent "c:1" :at 0} {:id "k" :parent "c:1" :at 7}]
@@ -175,8 +194,33 @@
 (deftest a-registration-that-names-no-agent-is-not-journaled
   (let [before (lineage/spawns [])]
     (doseq [[id parent] [["x" nil] ["x" ""] [nil "c:1"] ["x" "x"] [:x "c:1"]]]
-      (is (nil? (lineage/remember-spawn! id parent))))
+      (is (nil? (lineage/remember-spawn! id parent)))
+      (is (nil? (lineage/remember-running! id parent))))
     (is (= before (lineage/spawns [])))))
+
+(deftest a-known-ling-registered-without-a-parent-ends-its-span
+  (with-redefs [lineage/spawn-journal (atom [])]
+    (lineage/remember-spawn! "ling" "c:1")
+    (Thread/sleep 2)
+    (lineage/remember-spawn! "ling" nil)
+    (let [{:keys [spans lineage]} (lineage/descent "c:1" (lineage/spawns []))
+          [[from until] & more] (get spans "ling")]
+      (is (nil? more))
+      (is (and until (< from until)) "open spans take what the next holder writes")
+      (is (= #{"c:1"} lineage)))))
+
+(deftest a-ling-found-running-changes-only-what-it-says
+  (with-redefs [lineage/spawn-journal (atom [])]
+    (let [links (fn [] (map (juxt :id :parent (comp pos? :at)) (lineage/spawns [])))]
+      (lineage/remember-running! "found" "c:1")
+      (is (= [["found" "c:1" false]] (links)) "first seen, its time is not known")
+      (lineage/remember-spawn! "ling" "c:1")
+      (lineage/remember-running! "ling" nil)
+      (lineage/remember-running! "ling" "c:1")
+      (is (= [["found" "c:1" false] ["ling" "c:1" true]] (links))
+          "without a parent, or with the known one, it is no news")
+      (lineage/remember-running! "ling" "c:2")
+      (is (= ["ling" "c:2" true] (last (links))) "another parent holds from when it was seen"))))
 
 (deftest another-coordinators-root-shout-is-its-own-business
   (is (not (aud/root-visible? "coordinator:246159-hive" {:agent-id "coordinator:31311" :project-id "hive"} false)))

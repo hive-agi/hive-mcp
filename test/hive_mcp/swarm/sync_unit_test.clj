@@ -202,5 +202,46 @@
             (#'sync/handle-slave-spawned {:slave-id id :parent-id "coordinator:journal"})))
         (finally (reset! slot before))))
     (is (= ["coordinator:journal" true] (journaled "journal-emacs")))
-    (is (nil? (journaled "journal-known"))
-        "a row that is already there was journaled when it was registered")))
+    (is (= ["coordinator:journal" false] (journaled "journal-known"))
+        "a row that is already there may have come without its parent: the event names it")))
+
+(defn- announce!
+  "Hand EVENT to the handler of the editor's slave-spawned event. ROWS, id -> row,
+   is what the registry holds. Answers the registry writes."
+  [rows event]
+  (let [calls  (atom [])
+        slot   @#'sync/swarm-registry-atom
+        before @slot]
+    (sync/set-swarm-registry!
+     (reify proto/ISwarmRegistry
+       (add-slave! [_ id opts] (swap! calls conj [:add id opts]) {})
+       (get-slave [_ id] (get rows id))
+       (update-slave! [_ id updates] (swap! calls conj [:update id updates]) {})))
+    (try
+      (with-redefs [grant/registry-get-slave (constantly nil)
+                    daemon-store/ensure-default-daemon! (constantly nil)
+                    daemon-store/select-daemon-for-ling (constantly {:daemon-id "d"})
+                    daemon-store/bind-ling! (constantly nil)]
+        (#'sync/handle-slave-spawned event))
+      @calls
+      (finally (reset! slot before)))))
+
+(deftest an-announced-ling-is-journaled-below-the-parent-it-has-test
+  (testing "a row that is there and names its parent wins over the event"
+    (lineage/remember-spawn! "live" "coordinator:A")
+    (announce! {"live" {:slave/id "live" :slave/parent {:slave/id "coordinator:A"}}}
+               {:slave-id "live" :parent-id "coordinator:B"})
+    (is (= ["coordinator:A" true] (journaled "live"))))
+  (testing "an event without a parent, for a ling that is registered, ends nothing"
+    (announce! {"live" {:slave/id "live"}} {:slave-id "live"})
+    (is (= #{"coordinator:A" "live"} (:lineage (lineage/descent "coordinator:A" (lineage/spawns []))))))
+  (testing "a parent without a row is never written as a lookup ref, which the store refuses"
+    (let [writes (announce! {"coordinator:A" {:slave/id "coordinator:A"}}
+                            {:slave-id "orphan" :parent-id "coordinator:gone"})
+          below  (announce! {"coordinator:A" {:slave/id "coordinator:A"}}
+                            {:slave-id "child" :parent-id "coordinator:A"})
+          added  (fn [writes] (some (fn [[op _ opts]] (when (= :add op) (:parent opts))) writes))]
+      (is (nil? (added writes)))
+      (is (some #{[:update "orphan" {:slave/parent-id "coordinator:gone"}]} writes))
+      (is (= "coordinator:A" (added below)))
+      (is (= [["coordinator:gone" true] ["coordinator:A" true]] (map journaled ["orphan" "child"]))))))

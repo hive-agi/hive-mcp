@@ -292,11 +292,17 @@
                                (:slave/status existing)
                                :initializing)]
         (if existing
-          (log/debug "Sync: slave" slave-id "already registered by JVM spawn (status:"
-                     (:slave/status existing) ") — skipping add-slave! to preserve status")
           (do
+            (log/debug "Sync: slave" slave-id "already registered by JVM spawn (status:"
+                       (:slave/status existing) ") — skipping add-slave! to preserve status")
+            (lineage/remember-running! slave-id (or (lineage/row-parent existing) parent-id)))
+          ;; The store resolves :parent to a row and refuses one that has none.
+          (let [parent-row? (boolean (some->> parent-id (proto/get-slave reg)))]
             (proto/add-slave! reg slave-id {:status :initializing :name name :depth depth
-                                            :parent parent-id :cwd cwd :project-id project-id})
+                                            :parent (when parent-row? parent-id) :parent-id parent-id
+                                            :cwd cwd :project-id project-id})
+            (when (and parent-id (not parent-row?))
+              (proto/update-slave! reg slave-id {:slave/parent-id parent-id}))
             (lineage/remember-spawn! slave-id parent-id)))
         ;; Write-through to durable bootstrap projection
         (snapshot-slave-write-through! slave-id
@@ -625,9 +631,9 @@
         reg (get-swarm-registry)
         parent-row? (boolean (some->> (:parent-id slave) (proto/get-slave reg)))]
     (proto/add-slave! reg slave-id {:status status :name name :depth depth
-                                    :cwd cwd :project-id project-id})
-    ;; At 0: rows are restored in any order, a child may come before its parent.
-    (lineage/remember-spawn! slave-id (:parent-id slave) 0)
+                                    :cwd cwd :project-id project-id
+                                    :restored? true})
+    (lineage/remember-running! slave-id (:parent-id slave))
     (let [updates (restore-updates slave parent-row?)]
       (when (seq updates)
         (proto/update-slave! reg slave-id updates)))

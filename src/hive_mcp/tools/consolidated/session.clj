@@ -18,6 +18,7 @@
             [clojure.data.json :as json]
             [hive-mcp.crystal.history :as history]
             [hive-mcp.crystal.trajectory :as trajectory]
+            [hive-mcp.crystal.wrap-scope :as wrap-scope]
             [hive-mcp.presence.hooks :as presence-hooks]))
 
 ;; Loading the session tool makes the memory domain the `trajectory` catchup
@@ -248,22 +249,27 @@
 
    The caller is resolved HERE, on the request thread, through
    crystal/resolve-agent (the whoami resolver), and both the response and the
-   background crystallization use that one value. Kanban 20261002152638-34671747."
+   background crystallization use that one value. Kanban 20261002152638-34671747.
+
+   An agent the caller may not wrap is refused here, before anything changes."
   [{:keys [directory] :as params}]
   (let [directory (or directory (ctx/current-directory))
         agent-id  (crystal/resolve-agent params)
         wrap-id   (new-wrap-id)]
-    (log/info "session-wrap: START (async)" {:wrap-id wrap-id :agent agent-id :directory directory})
-    (presence-hooks/remove-for-agent! agent-id)
-    (wrap-async! wrap-id agent-id directory)
-    (mcp-json {:status "wrap-started"
-               :wrap-id wrap-id
-               :agent-id agent-id
-               :directory directory
-               :message (str "Crystallization running in background. Completion notified via hivemind;"
-                             " a failure shows only in session wrap-status wrap_id=" wrap-id ".")})))
+    (if-let [why (crystal/wrap-refusal agent-id)]
+      (mcp-error why)
+      (do
+        (log/info "session-wrap: START (async)" {:wrap-id wrap-id :agent agent-id :directory directory})
+        (presence-hooks/remove-for-agent! agent-id)
+        (wrap-async! wrap-id agent-id directory)
+        (mcp-json {:status "wrap-started"
+                   :wrap-id wrap-id
+                   :agent-id agent-id
+                   :directory directory
+                   :message (str "Crystallization running in background. Completion notified via hivemind;"
+                                 " a failure shows only in session wrap-status wrap_id=" wrap-id ".")})))))
 
-(m/=> handle-wrap [:=> [:cat [:maybe :map]] tc/McpJsonResponse])
+(m/=> handle-wrap [:=> [:cat [:maybe :map]] tc/McpResponse])
 
 (defn handle-wrap-status
   "Non-consuming status of one wrap, by the `wrap_id` `session wrap` answered.
@@ -355,18 +361,23 @@
 
 (defn handle-complete
   "Complete a ling session with GC sweep and context eviction.
-   Runs GC sweep before crystallization to free memory (gc-fix-5)."
+   Runs GC sweep before crystallization to free memory (gc-fix-5).
+   Completing wraps, so an agent the caller may not wrap is refused before the
+   commit."
   [{:keys [agent_id] :as params}]
-  ;; gc-fix-5: Run bounded atom GC sweep before crystallization
-  (let [gc-result (trigger-gc-sweep!)]
-    (log/debug "session-complete: GC sweep result" gc-result))
-  (let [result (session-handlers/handle-session-complete params)
-        effective-agent (crystal/resolve-agent {:agent_id agent_id})
-        eviction (evict-agent-context! effective-agent)]
-    (when eviction
-      (log/info "session-complete: context eviction" eviction))
-    (presence-hooks/remove-for-agent! effective-agent)
-    result))
+  (let [effective-agent (crystal/resolve-agent {:agent_id agent_id})]
+    (if-let [why (crystal/wrap-refusal effective-agent)]
+      (mcp-error why)
+      (do
+        ;; gc-fix-5: Run bounded atom GC sweep before crystallization
+        (let [gc-result (trigger-gc-sweep!)]
+          (log/debug "session-complete: GC sweep result" gc-result))
+        (let [result (session-handlers/handle-session-complete params)
+              eviction (evict-agent-context! effective-agent)]
+          (when eviction
+            (log/info "session-complete: context eviction" eviction))
+          (presence-hooks/remove-for-agent! effective-agent)
+          result)))))
 
 (m/=> handle-complete [:=> [:cat [:maybe :map]] :map])
 
@@ -440,7 +451,7 @@
                               "wrap_id" {:type "string"
                                          :description "[wrap-status] The wrap_id `session wrap` answered"}
                               "agent_id" {:type "string"
-                                          :description "Ling's slave-id (CLAUDE_SWARM_SLAVE_ID)"}
+                                          :description wrap-scope/agent-id-help}
                               "directory" {:type "string"
                                            :description "Working directory for git/kanban scoping; [history] the project whose chain is walked"}
                               "project_id" {:type "string"

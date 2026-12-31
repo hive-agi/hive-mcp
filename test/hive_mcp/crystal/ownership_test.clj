@@ -75,7 +75,9 @@
         second-holder {"x" [[(inst-ms t1) nil]]}
         owners (fn [at] [(own/owns? first-holder "x" at) (own/owns? second-holder "x" at)])]
     (testing "a date, an instant and an ISO-8601 string read the same"
-      (doseq [at [t0 (.toInstant ^java.util.Date t0) "2026-12-31T10:00:00Z" "2026-12-31T10:59:59.999999Z"]]
+      (doseq [at [t0 (inst-ms t0) (.toInstant ^java.util.Date t0) "2026-12-31T10:00:00Z" "2026-12-31T10:59:59.999999Z"
+                  "2026-12-31T07:00:00-03:00" "2026-12-31T07:00:00-03:00[America/Sao_Paulo]"
+                  "2026-12-31T07:00:00-0300" "2026-12-31T07:00:00.123-0300"]]
         (is (= [true false] (owners at)) (str at))))
     (is (= [false true] (owners t1)) "the name changes hands at the second spawn")
     (is (= [false false] (owners #inst "2026-12-31T09:59:59.999Z")))
@@ -85,7 +87,27 @@
     (is (= [true false] [(own/owns? {} nil t0) (own/owns? {} "x" t0)])
         "no identity: the anonymous rows only")))
 
+(deftest a-claim-holds-what-was-written-before-its-wrap-began
+  (let [claim {:spans {"x" [[10 20]] "y" []} :now 20}]
+    (is (= [false true true false] (map #(own/names? claim "x" %) [9 10 19 20])))
+    (is (= [true true] (map #(own/names? claim "x" %) [nil "yesterday"]))
+        "a row that does not say when counts as written just before the wrap")
+    (is (false? (own/names? (assoc claim :now 30) "x" nil)) "and that is after this span")
+    (is (false? (own/names? claim "y" 15)) "another wrap counted all of it")
+    (is (= [false false false] (map #(own/names? % nil) [#{} {} claim]))
+        "a row without an author is nobody's")))
+
 (defn- ids [entries] (set (map :id entries)))
+
+(deftest what-a-failed-wrap-took-goes-back-in-its-order
+  (recall/register-created-id! "a-1" "hive" "note" "c:1")
+  (recall/register-created-id! "a-2" "hive" "note" "c:1")
+  (let [taken (recall/flush-created-ids! "hive" #{"c:1"})]
+    (recall/register-created-id! "a-3" "hive" "note" "c:1")
+    (recall/register-created-id! "a-1" "hive" "note" "c:1")
+    (is (nil? (recall/restore-created-ids! taken)))
+    (is (= ["a-2" "a-3" "a-1"] (map :id (recall/get-created-ids)))
+        "before what came meanwhile, and none twice")))
 
 (deftest two-sessions-of-one-project-drain-only-their-own
   (recall/register-created-id! "a-1" "hive" "note" "c:1")

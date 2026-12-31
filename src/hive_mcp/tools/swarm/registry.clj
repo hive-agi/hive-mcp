@@ -1,6 +1,7 @@
 (ns hive-mcp.tools.swarm.registry
   "Lings registry - DataScript-backed compatibility layer for ling registration and lookup."
   (:require [hive-mcp.channel.core :as ch]
+            [hive-mcp.channel.lineage :as lineage]
             [hive-mcp.hivemind.core :as hivemind]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.project.scope :as project-scope]
@@ -27,14 +28,22 @@
                   (.getTime ts))}})
 
 (defn register-ling!
-  "Register a spawned ling in DataScript."
-  [slave-id {:keys [name presets cwd kanban-task-id]}]
-  (let [project-id (when cwd (project-scope/get-current-project-id cwd))]
-    (ds/add-slave! slave-id {:name name
-                             :presets (vec (or presets []))
-                             :cwd cwd
-                             :project-id project-id
-                             :kanban-task-id kanban-task-id})))
+  "Register a spawned ling in DataScript, below :parent-id when it is given. The
+   store refuses a parent it has no row for, so such a parent is kept as an id
+   only; the spawn journal gets it either way."
+  [slave-id {:keys [name presets cwd kanban-task-id parent-id]}]
+  (let [project-id  (when cwd (project-scope/get-current-project-id cwd))
+        parent-row? (boolean (some-> parent-id ds/get-slave))
+        report      (ds/add-slave! slave-id {:name name
+                                             :presets (vec (or presets []))
+                                             :cwd cwd
+                                             :project-id project-id
+                                             :kanban-task-id kanban-task-id
+                                             :parent (when parent-row? parent-id)
+                                             :parent-id parent-id})]
+    (when (and parent-id (not parent-row?))
+      (ds/update-slave! slave-id {:slave/parent-id parent-id}))
+    report))
 
 (defn unregister-ling!
   "Remove a ling from the registry."
@@ -53,7 +62,8 @@
   [:maybe [:map [:name {:optional true} :any]
            [:presets {:optional true} [:maybe [:sequential :any]]]
            [:cwd {:optional true} [:maybe :string]]
-           [:kanban-task-id {:optional true} [:maybe :string]]]])
+           [:kanban-task-id {:optional true} [:maybe :string]]
+           [:parent-id {:optional true} [:maybe :string]]]])
 
 (def SyncState
   [:map [:running :boolean] [:subscriptions [:sequential :any]]])
@@ -95,6 +105,7 @@
         presets (or (get event "presets") (:presets event) [])
         cwd (or (get event "cwd") (:cwd event))
         kanban-task-id (or (get event "kanban-task-id") (:kanban-task-id event))
+        parent-id (or (get event "parent-id") (:parent-id event))
         metadata {:name name :presets presets :cwd cwd :kanban-task-id kanban-task-id}]
     (when slave-id
       (log/info "Registry sync: registering ling" slave-id "via event"
@@ -103,8 +114,11 @@
       ;; The JVM spawn! method adds the slave with :working status when a task
       ;; is provided. Without this guard, register-ling! would overwrite that
       ;; status with the :idle default from ds/add-slave! destructuring.
-      (when-not (ds/get-slave slave-id)
-        (register-ling! slave-id metadata))
+      ;; A row that is there may have come from a path that did not journal it,
+      ;; so what it (or else the event) says about its parent is journaled.
+      (if-let [slave (ds/get-slave slave-id)]
+        (lineage/remember-running! slave-id (or (lineage/row-parent slave) parent-id))
+        (register-ling! slave-id (assoc metadata :parent-id parent-id)))
       (hivemind/register-agent! slave-id metadata))))
 
 (defn- handle-ling-unregistered

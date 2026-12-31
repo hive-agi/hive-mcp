@@ -25,11 +25,16 @@
   (impl sym))
 
 (defn add-slave!
-  "Register a slave and journal who spawned it (`lineage/remember-spawn!`)."
-  {:arglists '([slave-id {:keys [name status depth parent presets cwd project-id kanban-task-id], :or {status :idle, depth 1}}])}
-  [& [slave-id opts :as args]]
+  "Register a slave and journal who spawned it (`lineage/remember-spawn!`).
+   The store resolves :parent to a row and refuses one that has none; name such
+   a parent under :parent-id, which only the journal reads. A caller that puts
+   back a slave it did not spawn says :restored? true and journals it itself
+   (`lineage/remember-running!`)."
+  {:arglists '([slave-id {:keys [name status depth parent parent-id restored? presets cwd project-id kanban-task-id], :or {status :idle, depth 1}}])}
+  [& [slave-id {:keys [parent parent-id restored?]} :as args]]
   (let [report (apply (impl! 'add-slave!) args)]
-    (lineage/remember-spawn! slave-id (:parent opts))
+    (when-not restored?
+      (lineage/remember-spawn! slave-id (or parent parent-id)))
     report))
 
 ;; Contracts transcribe hive-datascript.swarm.lings, where the behaviour lives.
@@ -41,6 +46,8 @@
    [:status {:optional true} s/SlaveStatus]
    [:depth {:optional true} :int]
    [:parent {:optional true} [:maybe :string]]
+   [:parent-id {:optional true} [:maybe :string]]
+   [:restored? {:optional true} [:maybe :boolean]]
    [:presets {:optional true} [:maybe s/StringColl]]
    [:cwd {:optional true} [:maybe :string]]
    [:project-id {:optional true} [:maybe :string]]

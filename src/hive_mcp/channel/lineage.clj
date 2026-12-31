@@ -94,9 +94,10 @@
 ;; =============================================================================
 
 (def Link
-  "One spawn: agent :id was registered below :parent at :at, in epoch ms. An
-   :at of 0 means the time is not known."
-  [:map [:id :string] [:parent :string] [:at [:int {:min 0}]]])
+  "One spawn: agent :id was registered below :parent at :at, in epoch ms. A nil
+   :parent is an agent nobody spawned: it ends what an earlier registration of
+   the id said. An :at of 0 means the time is not known."
+  [:map [:id :string] [:parent [:maybe :string]] [:at [:int {:min 0}]]])
 
 (def Span
   "[from until], in epoch ms, in which an agent id was one session's. A nil
@@ -113,22 +114,28 @@
   spawn-journal
   (atom []))
 
+(defn- agent-id
+  "X when it can name an agent, else nil."
+  [x]
+  (when (and (string? x) (not (str/blank? x))) x))
+
 (defn- link
-  "The Link of agent ID below PARENT, nil unless both name an agent and they
-   differ."
+  "The Link of agent ID below PARENT, nil when ID names no agent. A PARENT that
+   names none, or ID itself, is no parent."
   [id parent at]
-  (when (and (string? id) (string? parent)
-             (not (str/blank? id)) (not (str/blank? parent))
-             (not= id parent))
-    {:id id :parent parent :at at}))
+  (when-let [id (agent-id id)]
+    {:id id :parent (when (not= id parent) (agent-id parent)) :at at}))
 
 (defn journal-spawn
   "JOURNAL with the Link SPAWN added, holding at most CAP links: the oldest go
-   first. An agent registered again below the parent it already has adds
-   nothing. Pure."
-  [journal spawn cap]
-  (let [latest (some #(when (= (:id spawn) (:id %)) %) (rseq journal))]
-    (if (= (:parent spawn) (:parent latest))
+   first. It adds nothing when it says nothing new: the agent is already below
+   that parent, and the parent's name has not gone to another agent since; or
+   it has no parent and none is known. Pure."
+  [journal {:keys [id parent] :as spawn} cap]
+  (let [latest (some #(when (or (= id (:id %)) (= parent (:id %))) %) (rseq journal))]
+    (if (if latest
+          (= [id parent] ((juxt :id :parent) latest))
+          (nil? parent))
       journal
       (let [grown (conj journal spawn)
             over  (- (count grown) cap)]
@@ -137,23 +144,49 @@
 (m/=> journal-spawn [:=> [:cat [:vector Link] Link [:int {:min 1}]] [:vector Link]])
 
 (defn remember-spawn!
-  "Boundary: journal that agent ID was registered below PARENT, now or AT the
-   given epoch ms. Ids that name no agent are ignored."
-  ([id parent] (remember-spawn! id parent (System/currentTimeMillis)))
-  ([id parent at]
-   (when-let [spawn (link id parent at)]
-     (swap! spawn-journal journal-spawn spawn spawn-journal-cap))
-   nil))
+  "Boundary: journal that agent ID was registered below PARENT just now. Without
+   a parent the registration ends what the journal knew of the id: the name is
+   nobody's ling any more. An id that names no agent is ignored."
+  [id parent]
+  (when-let [spawn (link id parent (System/currentTimeMillis))]
+    (swap! spawn-journal journal-spawn spawn spawn-journal-cap))
+  nil)
 
-(m/=> remember-spawn! [:function
-                       [:=> [:cat :any :any] :nil]
-                       [:=> [:cat :any :any [:int {:min 0}]] :nil]])
+(m/=> remember-spawn! [:=> [:cat :any :any] :nil])
+
+(defn remember-running!
+  "Boundary: journal an agent this server found running below PARENT, and did
+   not see registered. One the journal does not hold is added without a time.
+   One it holds is moved below another PARENT from now on; without a PARENT, or
+   with the known one, nothing is new."
+  [id parent]
+  (when-let [{:keys [id parent] :as found} (link id parent (System/currentTimeMillis))]
+    (when parent
+      (swap! spawn-journal
+             (fn [journal]
+               (let [known (some #(when (= id (:id %)) %) (rseq journal))]
+                 (cond
+                   (nil? known)                (journal-spawn journal (assoc found :at 0) spawn-journal-cap)
+                   (= parent (:parent known)) journal
+                   :else                       (journal-spawn journal found spawn-journal-cap)))))))
+  nil)
+
+(m/=> remember-running! [:=> [:cat :any :any] :nil])
+
+(defn row-parent
+  "The parent a slave registry row names, nil when it names none. It is under
+   :slave/parent, as an id or a pulled {:slave/id} map, else :slave/parent-id."
+  [{:slave/keys [parent parent-id]}]
+  (or (agent-id (if (map? parent) (:slave/id parent) parent)) (agent-id parent-id)))
+
+(m/=> row-parent [:=> [:cat [:maybe :map]] [:maybe :string]])
 
 (defn- row-link
-  "The Link a slave registry row states, its time unknown. The parent is under
-   :slave/parent, as an id or a pulled {:slave/id} map, else :slave/parent-id."
-  [{:slave/keys [id parent parent-id]}]
-  (link id (or (if (map? parent) (:slave/id parent) parent) parent-id) 0))
+  "The Link a slave registry row states, its time unknown; nil when the row
+   names no parent."
+  [row]
+  (let [spawn (link (:slave/id row) (row-parent row) 0)]
+    (when (:parent spawn) spawn)))
 
 (defn with-rows
   "JOURNAL plus the Links of the registry ROWS whose agent it does not hold.
@@ -200,8 +233,10 @@
 
    :spans    ROOT and every agent id spawned below it, at any depth, each with
              the Spans in which the id was ROOT's.
-   :lineage  the ids among them that never were another session's, for rows
-             that name their author but not their time.
+   :lineage  the ids among them that are ROOT's now, for rows that name their
+             author but not their time. A name another session used before or
+             after is one session's at a time, so such a row always has an
+             owner and never two.
 
    Both are empty for a blank ROOT and for the bare `coordinator` role, which
    names every coordinator session at once."
@@ -220,7 +255,8 @@
                       by-id)]
       {:spans   (assoc below root [[(:at (peek (by-id root)) 0) nil]])
        :lineage (into #{root}
-                      (keep (fn [[id spans]] (when (= (count spans) (count (by-id id))) id)))
+                      (keep (fn [[id spans]]
+                              (let [[_from until] (peek spans)] (when (nil? until) id))))
                       below)})))
 
 (m/=> descent [:=> [:cat [:maybe :string] [:vector Link]]

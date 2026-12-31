@@ -219,6 +219,14 @@
   created-ids-buffer
   (atom []))
 
+(defn- latest-created
+  "ENTRIES, or the latest `created-ids-cap` of them. `into []` copies them into a
+   fresh vector, so the head that is cut off is released (a subvec would hold
+   on to it)."
+  [entries]
+  (let [over (- (count entries) created-ids-cap)]
+    (if (pos? over) (into [] (subvec entries over)) entries)))
+
 (defn register-created-id!
   "Register a created memory entry ID. Constructs CreatedEntry ADT.
    Optional `type` (the memory type string) is threaded onto the entry so
@@ -239,16 +247,7 @@
            entry  (if project-id
                     (created-entry :entry/scoped (assoc fields :project-id project-id))
                     (created-entry :entry/unscoped fields))]
-       (swap! created-ids-buffer
-              (fn [buf]
-                (let [buf' (conj buf entry)
-                      n    (count buf')]
-                  (if (> n created-ids-cap)
-                    ;; into [] copies into a fresh vector so the trimmed-off
-                    ;; head array is released (a raw/`vec`-wrapped subvec would
-                    ;; retain the parent array).
-                    (into [] (subvec buf' (- n created-ids-cap)))
-                    buf'))))))))
+       (swap! created-ids-buffer #(latest-created (conj % entry)))))))
 
 (m/=> register-created-id! [:function
                             [:=> [:cat [:maybe :string] [:maybe :string]] [:maybe [:vector CreatedEntryS]]]
@@ -308,6 +307,18 @@
                           [:=> [:cat] [:vector CreatedEntryS]]
                           [:=> [:cat [:maybe :string]] [:vector CreatedEntryS]]
                           [:=> [:cat [:maybe :string] ownership/Lineage] [:vector CreatedEntryS]]])
+
+(defn restore-created-ids!
+  "Put ENTRIES, flushed for a wrap that stored nothing, back before what was
+   registered meanwhile. One the buffer holds already is not added again."
+  [entries]
+  (swap! created-ids-buffer
+         (fn [buf]
+           (let [held (into #{} (map :id) buf)]
+             (latest-created (into (into [] (remove (comp held :id)) entries) buf)))))
+  nil)
+
+(m/=> restore-created-ids! [:=> [:cat [:sequential CreatedEntryS]] :nil])
 
 (comment
   ;; Example usage

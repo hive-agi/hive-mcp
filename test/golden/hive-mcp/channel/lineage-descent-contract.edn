@@ -17,7 +17,7 @@
  :case-2
  {:out
   {:spans {"ling-a" [[1 nil]], "ling-b" [[4 nil]], "coord" [[0 nil]]},
-   :lineage #{"ling-a" "coord"}},
+   :lineage #{"ling-a" "ling-b" "coord"}},
   :in
   {:root "coord",
    :pairs

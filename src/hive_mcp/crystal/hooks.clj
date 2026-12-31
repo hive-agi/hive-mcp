@@ -171,7 +171,8 @@
 
    This is the LIVE wrap path. It resolves the SessionRef this process runs as
    and hands it to the harvest, so the wrap reads only the rows it owns; then it
-   clears EXACTLY the ids it harvested. Before that pairing, the first wrap on a
+   clears EXACTLY the ids it harvested, and only once a summary of them is
+   stored: without one everything it took goes back. Before that pairing, the first wrap on a
    box harvested the whole store and cleared the whole store, destroying every
    concurrent session's unharvested records. Kanban 20260915164015-7e057e5b."
   [event-ctx]
@@ -183,8 +184,13 @@
                   harvested (collect/harvest-all {:directory dir
                                                   :agent-id agent-id
                                                   :session-ref ref})
-                  result (synthesis/synthesize harvested)]
-              (clear-harvested! ref harvested)
+                  result (try (synthesis/synthesize harvested)
+                              (catch Throwable t
+                                (collect/give-back! harvested)
+                                (throw t)))]
+              (if (:summary-id result)
+                (clear-harvested! ref harvested)
+                (collect/give-back! harvested))
               (when (channel/server-connected?)
                 (channel/broadcast! {:type "session-ended"
                                      :wrap-completed true

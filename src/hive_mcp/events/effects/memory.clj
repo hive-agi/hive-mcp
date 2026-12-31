@@ -159,8 +159,10 @@
   [{:keys [agent-id directory]}]
   (if-let [handler (resolve-wrap-handler)]
     (try
-      (handler {:agent_id agent-id :directory directory})
-      (log/info "[EVENT] Wrap crystallize completed for:" agent-id)
+      (let [answer (handler {:agent_id agent-id :directory directory})]
+        (if (:isError answer)
+          (log/error "[EVENT] Wrap crystallize stored nothing for:" agent-id "-" (:text answer))
+          (log/info "[EVENT] Wrap crystallize completed for:" agent-id)))
       (catch Exception e
         (log/error "[EVENT] Wrap crystallize failed:" (.getMessage e))))
     (log/error "[EVENT] Wrap crystallize handler not resolvable - both atom and requiring-resolve failed")))

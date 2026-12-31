@@ -6,6 +6,7 @@
    is restored around every test."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is use-fixtures]]
+            [hive-mcp.channel.lineage :as lineage]
             [hive-mcp.server.routes :as routes]
             [hive-mcp.server.routes.async-ack :as ack]
             [hive-mcp.server.routes.identity :as id]
@@ -194,6 +195,24 @@
            :failing-port failing
            :touches @touches}))
       (finally (mw/reset-activity-throttle!)))))
+
+(deftest a-lings-process-is-journaled-below-the-ling
+  (with-redefs [lineage/spawn-journal (atom [])]
+    (binding [mw/*touch-slave!* (constantly nil)]
+      (let [rows {"ling-a" {:slave/id "ling-a" :slave/alive? true}}
+            call (fn [caller] (mw/touch-caller-activity! rows caller))
+            held (fn [root] (:lineage (lineage/descent root (lineage/spawns []))))]
+        (lineage/remember-spawn! "ling-a" "coordinator:A")
+        (run! call ["ling-a:41" "ling-a:41" "ling-a" "nobody:1" "coordinator:A" nil])
+        (is (= #{"coordinator:A" "ling-a" "ling-a:41"} (held "coordinator:A"))
+            "what the process writes under its own id is the ling's, and so its coordinator's")
+        (is (= 2 (count (lineage/spawns []))) "once for each process, and only for a registered ling")
+        (lineage/remember-spawn! "ling-a" "coordinator:B")
+        (call "ling-a:42")
+        (is (= [#{"coordinator:A" "ling-a:41"} #{"coordinator:B" "ling-a" "ling-a:42"}]
+               (map held ["coordinator:A" "coordinator:B"]))
+            "another session's ling of that name brings its own process"))
+      (mw/reset-activity-throttle!))))
 
 ;; =============================================================================
 ;; routes: pure table helpers

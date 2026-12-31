@@ -16,11 +16,20 @@
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
+(def Spans
+  "Agent id -> the `lineage/Span`s in which it was one session's."
+  [:map-of :string [:vector lineage/Span]])
+
+(def Claim
+  "What one wrap may count: its Spans, all closed by :now, the epoch ms in which
+   it began. What is written later is left for the next wrap."
+  [:map [:spans Spans] [:now [:int {:min 0}]]])
+
 (def Lineage
-  "The agent ids one wrap speaks for: a set, or a map from each id to the
-   `lineage/Span`s in which it was that session's. The map tells the rows of a
-   name that two sessions used apart by when they were written."
-  [:or [:set :string] [:map-of :string [:vector lineage/Span]]])
+  "The agent ids one wrap speaks for: a set, or the Spans of each id, which tell
+   the rows of a name that two sessions used apart by when they were written, or
+   the Claim one wrap has on them."
+  [:or [:set :string] Spans Claim])
 
 (def CreatedRow
   "What ownership reads of a created-memory entry."
@@ -44,13 +53,20 @@
    coordinator shares."
   #{nil "" ctx/coordinator-role})
 
+(def ^:private colonless-offset
+  "The ISO-8601 variant with an offset like -0300, which kanban cards carry and
+   the parsers of java.time refuse."
+  (java.time.format.DateTimeFormatter/ofPattern "yyyy-MM-dd'T'HH:mm:ss[.SSS]Z"))
+
 (defn- epoch-ms
-  "T, a date or an ISO-8601 instant string, in epoch ms; nil when it is
-   neither."
+  "T in epoch ms, when it is that already, a date, or an ISO-8601 time with an
+   offset or a zone; else nil."
   [t]
   (cond
+    (int? t)    t
     (inst? t)   (inst-ms t)
-    (string? t) (rescue nil (inst-ms (java.time.Instant/parse t)))))
+    (string? t) (or (rescue nil (inst-ms (.toInstant (java.time.ZonedDateTime/parse t))))
+                    (rescue nil (inst-ms (.toInstant (java.time.OffsetDateTime/parse t colonless-offset)))))))
 
 (defn- within?
   "Whether AT, in epoch ms, falls in the Span. A row that does not say when it
@@ -60,17 +76,37 @@
     (and (<= from at) (or (nil? until) (< at until)))
     (nil? until)))
 
+(defn- by-agent
+  "The ids of LINEAGE: its set, or its map from id to Spans."
+  [lineage]
+  (if (set? lineage) lineage (:spans lineage lineage)))
+
+(defn names?
+  "True when AUTHOR, writing AT the given time, was an agent of LINEAGE. A row
+   without an author is nobody's. Under a Claim a row that does not say when it
+   was written counts as written just before the wrap began."
+  ([lineage author] (names? lineage author nil))
+  ([lineage author at]
+   (let [ids (by-agent lineage)]
+     (if (set? ids)
+       (contains? ids author)
+       (let [at (or (epoch-ms at) (some-> (:now lineage) dec))]
+         (boolean (some (partial within? at) (get ids author))))))))
+
+(m/=> names? [:function
+              [:=> [:cat Lineage [:maybe :string]] :boolean]
+              [:=> [:cat Lineage [:maybe :string] :any] :boolean]])
+
 (defn owns?
   "True when a row by AUTHOR, written AT the given time, belongs to the wrap of
-   LINEAGE. An empty lineage is a caller with no identity of its own: it owns
-   the anonymous rows, which no named session claims, and no row of a named
-   one."
+   LINEAGE (`names?`). An empty lineage is a caller with no identity of its own:
+   it owns the anonymous rows, which no named session claims, and no row of a
+   named one."
   ([lineage author] (owns? lineage author nil))
   ([lineage author at]
-   (cond
-     (empty? lineage) (contains? anonymous author)
-     (set? lineage)   (contains? lineage author)
-     :else            (boolean (some (partial within? (epoch-ms at)) (get lineage author))))))
+   (if (empty? (by-agent lineage))
+     (contains? anonymous author)
+     (names? lineage author at))))
 
 (m/=> owns? [:function
              [:=> [:cat Lineage [:maybe :string]] :boolean]
