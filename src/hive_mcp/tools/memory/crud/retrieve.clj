@@ -1,7 +1,7 @@
 (ns hive-mcp.tools.memory.crud.retrieve
   "Retrieval operations for memory: get-full, batch-get, check-duplicate, update-tags."
   (:require [clojure.string :as str]
-            [hive-mcp.tools.memory.core :refer [announce-update! with-entry-lock with-store]]
+            [hive-mcp.tools.memory.core :refer [announce-update! with-entry-lock with-store write-refusal]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
@@ -54,7 +54,7 @@
   "The answer when `cause` stopped the read of `id`: an error that says the
    entry may still exist, never `Entry not found`."
   [id cause]
-  (mcp-error (str "memory read of " id " FAILED (" cause "); this is not evidence the entry is absent")))
+  (mcp-error (read-outcome/read-failure-message id cause)))
 
 (def access-extension-key
   "Extension key a single-entry read is announced under. The host attaches no
@@ -274,7 +274,8 @@
    `tag-update-plan`. Both the existence check and the tag-update write are
    wrapped in `with-resilience` so a dropped transport between them kicks the
    heal loop and retries once. A store that could not read writes nothing.
-   The write is announced like an edit."
+   The write is announced like an edit; one the store refused is an error and
+   is not announced."
   [{:keys [id] :as params}]
   (log/info "mcp-memory-update-tags:" id "tags:" (:tags params))
   (with-store
@@ -290,10 +291,13 @@
                 (mcp-error error)
                 (let [updated (with-resilience
                                 (mem-proto/update-entry! store id {:tags tags}))]
-                  (log/info "Updated tags for entry:" id)
-                  (announce-update! id existing (assoc existing :tags tags) [:tags])
-                  (mcp-json {:id id
-                             :tags (vec (or (:tags updated) tags))}))))
+                  (if-let [refused (write-refusal "Tags" id updated)]
+                    (mcp-error refused)
+                    (do
+                      (log/info "Updated tags for entry:" id)
+                      (announce-update! id existing (assoc existing :tags tags) [:tags])
+                      (mcp-json {:id id
+                                 :tags (vec (or (:tags updated) tags))}))))))
             (or (refusal/sealed-response id)
                 (mcp-json {:error "Entry not found" :id id}))))))))
 

@@ -4,6 +4,9 @@
             [hive-mcp.protocols.memory :as mem-proto]
             [hive-mcp.addons.boot-health :as boot-health]
             [hive-mcp.memory.write-events :as write-events]
+            [hive-mcp.tools.memory.read-outcome :as read-outcome]
+            [hive-spi.memory.contract :as contract]
+            [clojure.string :as str]
             [malli.core :as m]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -26,12 +29,18 @@
   `(with-store ~@body))
 
 (defmacro with-entry
-  "Execute body with entry lookup, handling not-found case."
+  "Execute body with entry lookup, handling not-found case. When the store
+   could not read the entry the answer is an error that says so, and body does
+   not run."
   [[entry-sym id-expr] & body]
   `(with-store
-     (if-let [~entry-sym (mem-proto/get-entry (mem-proto/get-store) ~id-expr)]
-       (do ~@body)
-       (mcp-error (str "Entry not found: " ~id-expr)))))
+     (let [id#    ~id-expr
+           read#  (mem-proto/get-entry (mem-proto/get-store) id#)
+           cause# (read-outcome/entry-read-failure read#)]
+       (cond
+         cause#       (mcp-error (read-outcome/read-failure-message id# cause#))
+         (nil? read#) (mcp-error (str "Entry not found: " id#))
+         :else        (let [~entry-sym read#] ~@body)))))
 
 (def ^:private entry-locks
   (vec (repeatedly 256 #(Object.))))
@@ -51,6 +60,22 @@
   "`call-with-entry-lock` around BODY."
   [id & body]
   `(call-with-entry-lock ~id (fn [] ~@body)))
+
+(defn write-refusal
+  "The error text when ANSWER, what a store said to a write of the entry ID,
+   means that nothing was written; nil when the write landed. WHAT names the
+   part that was to change."
+  [what id answer]
+  (cond
+    (nil? answer)
+    "Entry not found"
+
+    (contract/failure? answer)
+    (str what " of " id " not changed; store said "
+         (pr-str (:error answer)) " "
+         (or (:message answer) (str/join "; " (:errors answer))))))
+
+(m/=> write-refusal [:=> [:cat :string :any :any] [:maybe :string]])
 
 (defn announce-update!
   "Announce that the entry `before` now reads as `after`, `fields` being the

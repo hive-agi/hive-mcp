@@ -125,7 +125,11 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   has when it is written, not from the one the scan saw.
 - The same tools announce their write. A catchup block that waits for a tag to
   go was still served from the cache for up to 10 minutes after the tag was
-  removed. An update event names the removed tags under `:tags-removed`.
+  removed. An update event names the removed tags under `:tags-removed`. A write
+  the store refused is answered as an error and is not announced.
+- `memory promote`, `demote`, `duration` and `expire` took the failure of a store
+  that could not read for the entry itself and went on to write or delete. They
+  now answer that the read failed and change nothing, and so does `review`.
 - A catchup block that is moved out of the answer to stay under the byte budget
   keeps its `ask` line in the answer. The block of emerged memories was moved
   out in 123 of 152 sessions, and 31 of those still named what was waiting.
