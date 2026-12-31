@@ -61,6 +61,12 @@
    The hive skill's symptom table is GENERATED from this map, so a new
    problem shows up in the skill at the next `bb skill:gen`."
   (sorted-map
+   :addon-degraded
+   {:symptom "an addon is mounted, and part of what it does is off"
+    :fix     "act on the reason `config doctor` gives; `hot lifecycle` lists the mounted addons"}
+   :addon-silent
+   {:symptom "an addon is mounted and its tools hang"
+    :fix     "check the process or service behind the addon, then remount it"}
    :no-backends
    {:symptom "agent spawn fails: no headless backend can serve"
     :fix     "activate an addon that contributes a headless backend (`hot lifecycle` lists them), then rerun config doctor"}
@@ -114,6 +120,13 @@
 
 (def CredSource [:enum :config :pass-ref :env :pass-store :absent :oauth])
 
+(def AddonHealth
+  "What one active addon says of itself. :no-answer is a health check that did
+   not come back in time."
+  [:map
+   [:status [:enum :ok :degraded :down :no-answer]]
+   [:reason {:optional true} [:maybe :string]]])
+
 (def Facts
   [:map
    [:config :map]
@@ -127,6 +140,7 @@
    [:editor {:optional true} [:map [:emacs-up? :boolean] [:vessels [:vector :any]]
                               [:editor-services {:optional true} [:vector :any]]]]
    [:matrix {:optional true} [:maybe :map]]
+   [:addons {:optional true} [:map-of :string AddonHealth]]
    ;; hive-mcp.memory.seed/seed-state, or {:state :no-store} when no memory
    ;; store is configured; absent when the seed namespace is not loadable.
    [:seed {:optional true} [:maybe [:map [:state :keyword]]]]])
@@ -284,6 +298,28 @@
                               :editor-free (get editor-free-alternative port)}))))
                  (sort-by :port) vec)}))
 
+(defn addons-report
+  "Pure: how many active addons were asked for their health, and each one that
+   is not well, with the reason it gives."
+  [addons]
+  {:checked   (count addons)
+   :unhealthy (->> addons
+                   (remove (comp #{:ok} :status val))
+                   (sort-by key)
+                   (mapv (fn [[id {:keys [status reason]}]]
+                           {:id id :status status :reason reason})))})
+
+(defn addon-problems
+  "Pure: one problem per addon of `addons-report` that is not well."
+  [{:keys [unhealthy]}]
+  (mapv (fn [{:keys [id status reason]}]
+          (if (= :no-answer status)
+            (problem :addon-silent (str "addon " id " did not answer its health check"))
+            (problem :addon-degraded
+                     (str "addon " id " is " (name status)
+                          (if reason (str ": " reason) "; it gives no reason")))))
+        unhealthy))
+
 (defn seed-report
   "Pure: the seed section of the report: where memory stands against the
    shipped seed pack, and the command that fixes it. SEED is the Facts
@@ -321,7 +357,7 @@
 (defn problems
   "Pure: every problem found in the report sections, each with its fix."
   [{:keys [backends matrix editor seed]}
-   {:keys [spawn tiers editor-view providers-view]}]
+   {:keys [spawn tiers editor-view providers-view addons-view]}]
   (let [emacs-up? (boolean (:emacs-up? editor))
         configured (get-in spawn [:backend :configured])]
     (vec
@@ -363,7 +399,8 @@
         [(problem :matrix-invalid "the model matrix does not read or validate")])
       (when (:stale? matrix)
         [(problem :matrix-stale (str "the model matrix is " (:age-days matrix) " days old"))])
-      (seed-problems seed)))))
+      (seed-problems seed)
+      (addon-problems addons-view)))))
 
 (defn diagnose
   "Pure: the doctor report for FACTS."
@@ -371,7 +408,8 @@
   (let [providers-view (providers-report facts)
         spawn          (spawn-report facts)
         tiers          (tiers-report facts)
-        editor-view    (editor-report facts)]
+        editor-view    (editor-report facts)
+        addons-view    (addons-report (:addons facts))]
     {:backends    (backends-report facts)
      :providers   providers-view
      :spawn       spawn
@@ -379,8 +417,10 @@
      :editor      editor-view
      :matrix      (:matrix facts)
      :seed        (seed-report (:seed facts))
+     :addons      addons-view
      :problems    (problems facts {:spawn spawn :tiers tiers :editor-view editor-view
-                                   :providers-view providers-view})
+                                   :providers-view providers-view
+                                   :addons-view addons-view})
      :note        (str "Hive runs headless with no editor. Only vessel features "
                        "(vterm/claude spawn modes, Emacs-routed adapters) need one. "
                        "Credentials show their source only, never a value.")}))
@@ -456,6 +496,48 @@
        {:state :no-store}
        (seed-state (get-store) (load-pack))))))
 
+(def ^:private health-timeout-ms
+  "How long the whole doctor waits for the addons' health checks."
+  3000)
+
+(defn- health-of
+  "One addon's answer as an AddonHealth."
+  [health-fn addon]
+  (let [res (r/try-effect-throwable* :addon/health-threw (health-fn addon))]
+    (if (r/ok? res)
+      (let [{:keys [status details]} (:ok res)
+            reason (when (map? details) (some details [:reason :problem :error]))]
+        {:status (or (#{:ok :degraded :down} status) :down)
+         :reason (some-> reason str)})
+      {:status :down :reason (str "its health check threw: " (:message res))})))
+
+(defn collect-addon-health
+  "The health of every active addon of ENTRIES (addon id to registry entry),
+   asked at the same time through HEALTH-FN. All answers share one deadline of
+   TIMEOUT-MS, so an addon that hangs costs the doctor that long at most."
+  [entries health-fn timeout-ms]
+  (let [asked    (into [] (keep (fn [[id {:keys [addon state]}]]
+                                  (when (and addon (= :active state))
+                                    [(str id) (future (health-of health-fn addon))])))
+                       entries)
+        deadline (+ (System/nanoTime) (* 1000000 timeout-ms))]
+    (into {}
+          (map (fn [[id answer]]
+                 ;; A late check is left to end by itself: an interrupt can
+                 ;; close a channel the addon still needs.
+                 (let [left (max 0 (quot (- deadline (System/nanoTime)) 1000000))]
+                   [id (deref answer left {:status :no-answer :reason nil})])))
+          asked)))
+
+(defn- live-addon-health []
+  (let [entries (for [{:keys [name]} (soft 'hive-mcp.addons.core/list-addons)]
+                  [name (soft 'hive-mcp.addons.core/get-addon-entry name)])]
+    (or (r/rescue nil
+                  (collect-addon-health entries
+                                        (requiring-resolve 'hive-addon.protocol/health)
+                                        health-timeout-ms))
+        {})))
+
 (defn collect-facts
   "The live Facts. Read-only: no config write, no secret resolution."
   []
@@ -478,6 +560,7 @@
                                        (soft 'hive-mcp.protocols.vessel/get-vessels)))
                    :editor-services (vec (keys (soft 'hive-spi.editor.services/registered)))}
      :matrix      (collect-matrix)
+     :addons      (live-addon-health)
      :seed        (collect-seed)}))
 
 (defn doctor
@@ -502,6 +585,11 @@
 (m/=> credential-source [:=> [:cat [:maybe :map] :keyword [:maybe :string] [:maybe :string] ifn? ifn?]
                          CredSource])
 (m/=> collect-facts [:=> [:cat] :map])
+(m/=> collect-addon-health [:=> [:cat seqable? ifn? nat-int?]
+                            [:map-of :string AddonHealth]])
+(m/=> addons-report [:=> [:cat [:maybe [:map-of :string AddonHealth]]]
+                     [:map [:checked nat-int?] [:unhealthy [:vector :map]]]])
+(m/=> addon-problems [:=> [:cat :map] [:vector [:map [:id :keyword] [:what :string]]]])
 (m/=> seed-report [:=> [:cat [:maybe [:map [:state :keyword]]]] [:map [:state :keyword]]])
 (m/=> seed-problems [:=> [:cat [:maybe :map]] [:vector [:map [:id :keyword] [:what :string]]]])
 (m/=> collect-seed [:function
