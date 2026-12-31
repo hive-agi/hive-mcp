@@ -6,6 +6,7 @@
             [hive-mcp.tools.agent.dispatch :as dispatch]
             [hive-mcp.tools.agent.dag :as dag]
             [hive-mcp.tools.agent.lifecycle :as lifecycle]
+            [hive-mcp.await.registry :as await-registry]
             [hive-mcp.agent.type-registry :as agent-type-registry]
             [hive-mcp.schema.tools :as schema]
             [taoensso.timbre :as log]
@@ -68,22 +69,46 @@
 (m/=> spawn-gate-refusal
       [:=> [:cat [:enum :spawn :batch-spawn] [:maybe :map]] [:maybe :string]])
 
+(defn- payload-of
+  "The JSON object in RESPONSE's text, or nil for an error or other text."
+  [response]
+  (when (and (not (:isError response)) (string? (:text response)))
+    (let [payload (try (json/read-str (:text response)) (catch Exception _ nil))]
+      (when (map? payload) payload))))
+
+(m/=> payload-of [:=> [:cat :map] [:maybe :map]])
+
 (defn with-preset-report
   "RESPONSE with REPORT (hive-mcp.presets.resolve/spawn-report: the preset
    names that resolved to nothing and the places searched) merged into its
    JSON payload. RESPONSE unchanged when REPORT is nil, when it is an error,
    or when its text is not a JSON object."
   [response report]
-  (if (or (nil? report) (:isError response) (not (string? (:text response))))
-    response
-    (let [payload (try (json/read-str (:text response)) (catch Exception _ nil))]
-      (if (map? payload)
-        (assoc response :text (json/write-str
-                               (merge payload {"presets-missing" (:presets-missing report)
-                                               "preset-dirs-searched" (:preset-dirs-searched report)})))
-        response))))
+  (if-let [payload (when report (payload-of response))]
+    (assoc response :text (json/write-str
+                           (merge payload {"presets-missing" (:presets-missing report)
+                                           "preset-dirs-searched" (:preset-dirs-searched report)})))
+    response))
 
 (m/=> with-preset-report [:=> [:cat :map [:maybe :map]] :map])
+
+(defn end-parked-wait!
+  "After a spawn that RESUMED a run by hand: end the wait that run was parked
+   on (`await.registry/supersede!`), so its awaiter cannot start a second
+   successor, and name the ended awaiters in RESPONSE as
+   :superseded-awaiters. RESPONSE unchanged for a fork (`resume.at`), a dry
+   run, a refused spawn, or a run nobody waits for."
+  [{:keys [resume]} response]
+  (let [run-id  (:run_id resume)
+        payload (when (and (string? run-id) (not (:at resume))) (payload-of response))
+        ling    (when (true? (get payload "success")) (get payload "agent-id"))
+        reg     (when ling (await-registry/current-registry))
+        ended   (when reg (await-registry/supersede! reg run-id ling))]
+    (if (seq ended)
+      (assoc response :text (json/write-str (assoc payload "superseded-awaiters" ended)))
+      response)))
+
+(m/=> end-parked-wait! [:=> [:cat :map :map] :map])
 
 (defn handle-gated-spawn
   "`agent spawn`: refused with the gate's message, nothing spawned, when
@@ -96,7 +121,8 @@
     (let [report (atom nil)
           response (binding [ling-spawn/*preset-report* report]
                      (spawn/handle-spawn params))]
-      (with-preset-report response @report))))
+      (->> (with-preset-report response @report)
+           (end-parked-wait! params)))))
 
 (m/=> handle-gated-spawn [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
 

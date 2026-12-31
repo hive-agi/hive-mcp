@@ -81,9 +81,21 @@
   "Queued :short calls before that lane refuses new ones."
   64)
 
+(def ask-pool-size
+  "Open questions to a human that may wait at once on the :ask lane.
+
+   Such a call does no work, it only waits for an answer, so the bound is wide
+   and only keeps a caller that asks in a loop from taking threads without
+   end."
+  64)
+
+(def ask-queue-capacity
+  "Queued :ask calls before that lane refuses new ones."
+  64)
+
 (def ^:private lane-pool-specs
   "lane -> hive-weave pool spec. :batch is the pre-lane `mcp-async` pool,
-   unchanged, so everything not declared short behaves as before."
+   unchanged, so everything not declared otherwise behaves as before."
   {:batch {:name           "mcp-async"
            :size           default-pool-size
            :queue-capacity default-queue-capacity
@@ -91,6 +103,10 @@
    :short {:name           "mcp-async-short"
            :size           short-pool-size
            :queue-capacity short-queue-capacity
+           :rejection      :abort}
+   :ask   {:name           "mcp-async-ask"
+           :size           ask-pool-size
+           :queue-capacity ask-queue-capacity
            :rejection      :abort}})
 
 (defonce ^:private default-runners
@@ -108,12 +124,17 @@
   (atom {}))
 
 (defn runner-for
-  "The ITaskRunner for `lane` (nil or unknown: `lane/default-lane`)."
+  "The ITaskRunner for `lane` (nil or unknown: `lane/default-lane`).
+
+   `default-runners` outlives a reload of this namespace, so a lane that a
+   reload added has no pool there until the next start; its calls run on the
+   default lane until then."
   [lane]
   (let [lane (lane/known-lane lane)]
     (or @runner
         (get @lane-runners lane)
-        @(get default-runners lane))))
+        @(or (get default-runners lane)
+             (get default-runners lane/default-lane)))))
 
 (defn current-runner
   "The default lane's runner. Kept for callers that predate lanes."
@@ -155,6 +176,19 @@
 (defn running-tasks
   []
   (vec (remove (comp st/terminal? :state) (list-tasks))))
+
+(defn waits-behind
+  "What a call submitted on `lane` now would wait behind: {:lane :running
+   :queued} when the calls already there take every slot, nil when one is
+   free. A call that was just submitted counts, started or not."
+  [lane]
+  (let [lane   (lane/known-lane lane)
+        states (->> (running-tasks) (filter #(= lane (:lane %))) (map :state))
+        counts (frequencies states)]
+    (when (>= (count states) (get-in lane-pool-specs [lane :size]))
+      {:lane    lane
+       :running (get counts :task/running 0)
+       :queued  (get counts :task/queued 0)})))
 
 (defn- update-row!
   "Apply `f` to field `k` of `task-id`'s row, atomically; no-op for a row
@@ -337,6 +371,7 @@
 (m/=> get-task [:=> [:cat s/TaskId] [:maybe s/TaskSummary]])
 (m/=> list-tasks [:=> [:cat] [:vector s/TaskSummary]])
 (m/=> running-tasks [:=> [:cat] [:vector s/TaskSummary]])
+(m/=> waits-behind [:=> [:cat :any] [:maybe s/WaitsBehind]])
 (m/=> submit! [:=> [:cat SubmitSpec] :any])
 (m/=> cancel! [:=> [:cat s/TaskId] s/CancelOutcome])
 (m/=> forget! [:=> [:cat] ForgetReport])

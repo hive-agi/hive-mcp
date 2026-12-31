@@ -212,10 +212,10 @@
   {:paths gated-paths})
 
 (deftest async-tasks-gate-is-not-vacuous
-  (testing "nine async-tasks fns (runner-for included since lanes landed) plus the twelve guards re-exports"
+  (testing "ten async-tasks fns (runner-for and waits-behind included) plus the twelve guards re-exports"
     (let [report (coverage/coverage {:paths gated-paths})]
-      (is (= 21 (count (:universe report))))
-      (is (= 21 (count (:covered report)))))))
+      (is (= 22 (count (:universe report))))
+      (is (= 22 (count (:covered report)))))))
 
 (deftest every-guards-reexport-is-contracted
   (is (= '#{child-ling? coordinator? get-role ling-depth child-ling-env

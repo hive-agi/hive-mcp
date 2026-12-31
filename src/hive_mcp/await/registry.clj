@@ -847,6 +847,35 @@
 
 (m/=> cancel! [:=> [:cat Registry domain/AwaiterId] [:maybe domain/Awaiter]])
 
+(defn supersede!
+  "End the wait of the parked run `run-id`, which somebody resumed by hand as
+   the ling `successor`: its :armed awaiters are recorded as woken by that
+   ling, their sources and timers are released, and the dispatches they kept
+   go to it. Without this the awaiter would wake later and start a second
+   successor of the same run. A :waking awaiter is left alone, its own resume
+   is under way. Answers the ids that were superseded."
+  [reg run-id successor]
+  (let [run-id (str run-id)
+        parked? (fn [a] (and (domain/armed? a)
+                             (= run-id (some-> (get-in a [:owner :run-id]) str))))
+        [old _] (swap-vals! (:state reg) update :awaiters
+                            (fn [as]
+                              (reduce-kv (fn [m id a]
+                                           (assoc m id (if (parked? a)
+                                                         (domain/mark-woken a successor)
+                                                         a)))
+                                         {} as)))
+        gone    (filterv parked? (vals (:awaiters old)))]
+    (when (seq gone) (persist! reg))
+    (mapv (fn [{:keys [id forwarded]}]
+            (release! reg id)
+            (swap! (:state reg) update :resumers dissoc id)
+            (redeliver-late! id successor forwarded)
+            id)
+          gone)))
+
+(m/=> supersede! [:=> [:cat Registry [:string {:min 1}] [:string {:min 1}]] [:vector :string]])
+
 (defn init!
   "Take the registry's lock, load the persisted awaiters and restore every
    live one:

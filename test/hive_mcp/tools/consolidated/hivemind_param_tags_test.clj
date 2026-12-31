@@ -12,7 +12,7 @@
 
 (def ^:private verb-params
   {"shout"   ["to" "broadcast" "broadcast_reason"]
-   "ask"     ["question" "context" "expects" "options" "cc"]
+   "ask"     ["question" "context" "expects" "options" "cc" "timeout_ms"]
    "status"  ["summary" "message_limit"]
    "respond" ["ask_id" "answer" "decision"]})
 

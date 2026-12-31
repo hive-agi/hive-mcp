@@ -85,6 +85,15 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- Open async `hivemind ask` calls run on a lane of their own (64 slots). They
+  used to take the eight slots every other async call shares, so eight open
+  questions stopped all of them. The ack of an async call that finds no free
+  slot now carries `:waits-behind {:lane :running :queued}`.
+- Resuming a run by hand (`agent spawn` with `resume.run_id`) ends the wait
+  that run was parked on, names it under `superseded-awaiters` and hands over
+  the dispatches it kept. The awaiter used to wake later and start a second
+  successor. A dispatch to a ling resumed under its own name is delivered.
+- `hivemind ask help` lists `timeout_ms` and its default.
 - The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
   native crash (exit 134 or 139), as it does after an OOM death, and within
   the same restart budget. (kanban 20261123192927-04283564)
