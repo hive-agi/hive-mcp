@@ -215,6 +215,26 @@
                                                  {:has-elisp-data (some? elisp-result)
                                                   :has-local-context true})})))))
 
+(defn- no-activity-answer
+  "What a wrap that found nothing to summarize answers: whose activity it
+   looked for, in which project, and the session start it counted from (nil,
+   and said so, when none is recorded). Pure."
+  [harvested agent-id project-id]
+  (let [start (get-in harvested [:session-timing :session-start])]
+    {:skipped true
+     :reason "no-activity"
+     :message (str "No activity by " agent-id " or its lings in " project-id
+                   (if start
+                     (str " since its session start " start)
+                     " (no session start is recorded for it)")
+                   "; no synthesis written.")
+     :session-start start
+     :scope {:project-id project-id :agent-id agent-id}
+     :cards-moved []
+     :session (:session harvested)
+     :project-id project-id
+     :stats (:summary harvested)}))
+
 (defn- crystallize*
   "Crystallize session data into long-term memory. Returns Result.
 
@@ -236,15 +256,7 @@
           (log/info "wrap-crystallize: skipped no-activity"
                     "agent:" effective-agent "project:" project-id)
           (crystal/reset-session-start! effective-agent)
-          (result/ok {:skipped true
-                      :reason "no-activity"
-                      :message (str "No activity by " effective-agent " or its lings in "
-                                    project-id " since its session start; no synthesis written.")
-                      :scope {:project-id project-id :agent-id effective-agent}
-                      :cards-moved []
-                      :session (:session harvested)
-                      :project-id project-id
-                      :stats (:summary harvested)}))
+          (result/ok (no-activity-answer harvested effective-agent project-id)))
         (result/let-ok [cr-result (crystallize-session-result harvested project-id)
                         _t2 (do (log/info "wrap-crystallize: crystallize" (- (System/currentTimeMillis) t-start) "ms")
                                 (result/ok nil))]
