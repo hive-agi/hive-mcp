@@ -100,6 +100,50 @@
           [resp _] (spawn-headless b {:name "resume-bare-2" :resume {:run_id "run-a"}})]
       (is (true? (:task-attached (json/read-str (:text resp) :key-fn keyword)))))))
 
+(deftest a-task-given-with-a-resume-reaches-the-resumed-conversation
+  (testing "no resume.prompt: the task is the message the resumed run reads next"
+    (let [[resp ctx] (spawn-headless (hb/->backend :hive-agent)
+                                     {:name "resume-task" :task "do the new order"
+                                      :resume {:run_id "run-a"}})]
+      (is (not (:isError resp)) (:text resp))
+      (is (= {:run-id "run-a" :prompt "do the new order"} (:resume ctx)))
+      (is (nil? (:warning (json/read-str (:text resp) :key-fn keyword))))))
+  (testing "the prompt alias of task, a blank resume.prompt and a branch point"
+    (let [[_ ctx] (spawn-headless (hb/->backend :hive-agent)
+                                  {:name "resume-alias" :prompt "do it"
+                                   :resume {:run_id "run-a" :at {:turn 2} :prompt " "}})]
+      (is (= {:run-id "run-a" :at {:turn 2} :prompt "do it"} (:resume ctx)))))
+  (testing "the same text twice is no conflict"
+    (let [[resp _] (spawn-headless (hb/->backend :hive-agent)
+                                   {:name "resume-same" :task "go"
+                                    :resume {:run_id "run-a" :prompt "go"}})]
+      (is (nil? (:warning (json/read-str (:text resp) :key-fn keyword)))))))
+
+(deftest a-task-and-another-resume-prompt-are-answered-with-a-warning
+  (let [b       (hb/->backend :hive-agent)
+        request {:name "resume-both" :task "one order"
+                 :resume {:run_id "run-a" :prompt "another order"}}
+        answer  (fn [params]
+                  (json/read-str (:text (first (spawn-headless b params))) :key-fn keyword))
+        planned (answer (assoc request :dry_run true))
+        planned-spawns (count (hb/calls-of b :spawn!))
+        real    (answer request)]
+    (is (= "another order" (-> (hb/calls-of b :spawn!) first first (get-in [:resume :prompt])))
+        "resume.prompt is kept")
+    (is (false? (:task-attached real)))
+    (testing "the words hold for a run with messages and for one that recorded none"
+      (is (re-find #"resume\.prompt, or task when the resumed run recorded no message"
+                   (str (:warning real)))))
+    (testing "a plan says the same, and spawns nothing"
+      (is (zero? planned-spawns))
+      (is (false? (:task-attached planned)))
+      (is (some? (:warning planned)))
+      (is (= (:warning real) (:warning planned))))
+    (testing "a plan without the conflict does not warn"
+      (let [plan (answer {:name "resume-plain" :task "go" :dry_run true})]
+        (is (true? (:task-attached plan)))
+        (is (nil? (:warning plan)))))))
+
 (deftest a-resume-with-no-task-is-collectable-and-reachable
   (testing "the answer names the task id the run serves, and the backend gets the same id"
     (let [b (hb/->backend :hive-agent)

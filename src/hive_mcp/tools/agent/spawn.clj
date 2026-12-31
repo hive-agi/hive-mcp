@@ -628,6 +628,25 @@
                      [:or [:map [:brief [:maybe :string]] [:source {:optional true} :keyword]]
                       [:map [:refused :map]]]])
 
+(defn- resume-with-task
+  "Pure: the loop opts of a spawn whose task reaches the run it resumes. The
+   backend reads a new order for a resumed run from the resume's own :prompt
+   only, so BRIEF (its SOURCE is :task) becomes that prompt when the resume
+   carries none. A resume prompt that differs from TASK, the caller's own
+   text, is kept, and :unsent-task? says the task is not in the conversation.
+   {:loop-params map :unsent-task? bool}."
+  [loop-params {:keys [brief source task]}]
+  (let [prompt (get-in loop-params [:resume :prompt])]
+    (cond
+      (not (and (:resume loop-params) (= :task source)))
+      {:loop-params loop-params :unsent-task? false}
+
+      (str/blank? prompt)
+      {:loop-params (assoc-in loop-params [:resume :prompt] brief) :unsent-task? false}
+
+      :else
+      {:loop-params loop-params :unsent-task? (not= prompt task)})))
+
 (def ^:dynamic *grant-domain*
   "0-arg port: the grant domain fns (hive-mcp.agent.grant/domain), or nil
    when the hive-agent addon is not loaded. Rebound by tests."
@@ -751,6 +770,9 @@
           (resolve-brief params (some? (:resume loop-params)))
           _ (when card-refused
               (throw (ex-info (:message card-refused) {:spawn/refusal card-refused})))
+          {:keys [loop-params unsent-task?]}
+          (resume-with-task loop-params {:brief brief :source brief-source
+                                         :task (spawn-brief params)})
           {tier-model-id :model tier-choice :tier-route}
           (tier-model worker-tier model *tier-chooser*)
           routed (route-request {:provider (if tier-choice nil provider)
@@ -772,7 +794,7 @@
        :child-grant child-grant :child-depth child-depth :worker-tier worker-tier
        :token-budget token-budget :loop-params loop-params :brief brief
        :effort (:effort loop-params)
-       :brief-source brief-source
+       :brief-source brief-source :unsent-task? unsent-task?
        :tier-route tier-choice
        :seed-model seed-model :seed-provider seed-provider :agent-id agent-id
        :presets presets :cwd cwd :project-id effective-project-id})))
@@ -1035,6 +1057,23 @@
                    cred-err (conj (assoc cred-err :message (credential-message routed-provider cred-err))))]
     {:ok? (empty? refusals) :refusals refusals}))
 
+(defn- brief-warning
+  "What the answer of a spawn, planned or real, warns about its brief; nil when
+   the ling reads it. The backend decides which of two texts a resumed run
+   reads, by what that run recorded, so the words name both cases."
+  [{:keys [brief unsent-task?]}]
+  (cond
+    unsent-task? (str "task and resume.prompt are different texts and the ling reads only one: "
+                      "resume.prompt, or task when the resumed run recorded no message. "
+                      "Pass one of the two.")
+    (nil? brief) (str "Spawned with no task: the ling has no brief "
+                      "and will idle until `agent dispatch` sends one.")))
+
+(defn- task-attached?
+  "Whether the ling starts with the brief this spawn was given."
+  [{:keys [brief unsent-task?]}]
+  (and (some? brief) (not unsent-task?)))
+
 (defn- dry-run-plan
   "The answer of a dry_run spawn: what a real spawn would run and why, plus
    the preflight and admission verdicts. Nothing is spawned or claimed."
@@ -1063,7 +1102,9 @@
                         :model (model-rule ctx)
                         :effort (if effort "the request's effort" "none requested: the backend's default")}
               :preflight preflight
-              :admission admission}
+              :admission admission
+              :task-attached (task-attached? context)}
+       (brief-warning context) (assoc :warning (brief-warning context))
        (seq (:skipped mode-choice)) (assoc :mode-skipped (:skipped mode-choice))
        (vessel-need mode) (assoc :vessel (vessel-need mode))))))
 
@@ -1080,13 +1121,13 @@
 
 (defn- log-spawned-ling!
   [{:keys [agent-id slave-id parent mode routed-provider routed-model choice
-           seed-model seed-provider worker-tier token-budget brief params presets-vec
-           project-id effort]}]
+           seed-model seed-provider worker-tier token-budget params presets-vec
+           project-id effort] :as context}]
   (log/info "Spawned ling" {:requested-id agent-id :slave-id slave-id :parent parent
                             :spawn-mode mode :provider routed-provider :model routed-model
                             :routed? (some? choice) :requested-model seed-model
                             :requested-provider seed-provider :tier worker-tier
-                            :token-budget token-budget :task-attached (some? brief)
+                            :token-budget token-budget :task-attached (task-attached? context)
                             :cwd (:cwd params) :presets presets-vec :project-id project-id}))
 
 (defn- pname [p] (cond (keyword? p) (clojure.core/name p) (some? p) (str p)))
@@ -1125,9 +1166,9 @@
 
 (defn- spawn-response
   [{:keys [slave-id parent mode routed-provider routed-model worker-tier choice
-           seed-model seed-provider token-budget brief params presets-vec project-id
+           seed-model seed-provider token-budget params presets-vec project-id
            child-grant run-id task-id brief-source tier-route effort
-           requested-mode mode-choice]}]
+           requested-mode mode-choice] :as context}]
   (mcp-json
    (cond-> {:success true :agent-id slave-id :type :ling :parent parent
             :spawn-mode mode
@@ -1144,7 +1185,7 @@
                              :tier-route tier-route :choice choice
                              :provider routed-provider :model routed-model})
             :token-budget token-budget
-            :task-attached (some? brief) :cwd (:cwd params) :presets presets-vec
+            :task-attached (task-attached? context) :cwd (:cwd params) :presets presets-vec
             :project-id project-id}
      choice (assoc :router-choice (select-keys choice [:pool :strategy :work-class]))
      (seq (:skipped mode-choice)) (assoc :mode-skipped (:skipped mode-choice))
@@ -1159,8 +1200,7 @@
      tier-route (assoc :tier-route (cond-> (select-keys tier-route [:source :path :fell-through?])
                                      (seq (:skipped tier-route))
                                      (assoc :skipped (mapv #(select-keys % [:route :reason]) (:skipped tier-route)))))
-     (nil? brief) (assoc :warning (str "Spawned with no task: the ling has no brief "
-                                       "and will idle until `agent dispatch` sends one.")))))
+     (brief-warning context) (assoc :warning (brief-warning context)))))
 
 (defn- handle-spawn-request!
   [params]
