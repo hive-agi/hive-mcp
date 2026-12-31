@@ -8,6 +8,7 @@
             [hive-mcp.config.doctor :as doctor]
             [hive-mcp.config.merge :as merge]
             [hive-mcp.system.layer3]
+            [hive-mcp.test.stub.log-capture :refer [with-captured-logs]]
             [hive-mcp.tools.hive-project :as hive-project]
             [hive-mcp.transport.adapters :as adapters]
             [hive-mcp.transport.registry :as reg]
@@ -44,10 +45,16 @@
                    (set (for [[port {:keys [chain]}] shipped a chain] [port a])))))
 
 (deftest a-namespace-that-does-not-load-costs-its-own-port-only
-  (let [report (adapters/load-adapters! '{:repl  hive-mcp.transport.repl
-                                          :ghost hive-mcp.transport.no-such-namespace})]
-    (is (= :loaded (:repl report)))
-    (is (string? (:ghost report)))))
+  ;; captured, not printed: the CI log gate reads the message of this load
+  ;; failure as a test namespace that did not load
+  (with-captured-logs sink
+    (let [report (adapters/load-adapters! '{:repl  hive-mcp.transport.repl
+                                            :ghost hive-mcp.transport.no-such-namespace})]
+      (is (= :loaded (:repl report)))
+      (is (string? (:ghost report)))
+      (is (= [["transport adapters of" :ghost "did not load from" 'hive-mcp.transport.no-such-namespace]]
+             (mapv :vargs (filter #(= :warn (:level %)) @sink)))
+          "the log names the port, in the words `config doctor` tells to look for"))))
 
 (deftest boot-loads-the-adapters-before-it-binds-the-chains
   (let [calls (atom [])
