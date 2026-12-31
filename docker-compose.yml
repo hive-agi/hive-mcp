@@ -33,6 +33,13 @@ services:
     build:
       context: ./docker/lsp-sidecar
     container_name: hive-mcp-lsp-sidecar
+    # One dump uses every core it finds (about 470% CPU measured), and
+    # LSP_WORKER_COUNT of them run at once, so a few new worktrees can starve
+    # the editor. HIVE_LSP_CPUS=4 sets a ceiling. The default 0 means none:
+    # Docker refuses a ceiling above the number of CPUs of the host. `nice`
+    # inside the container would not help: it only ranks processes of the same
+    # cgroup.
+    cpus: ${HIVE_LSP_CPUS:-0}
     # Workspace mount is configurable so the sidecar can index any project
     # under a single host root, not just hive-mcp.
     #
