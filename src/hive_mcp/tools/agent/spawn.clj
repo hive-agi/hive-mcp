@@ -1166,7 +1166,10 @@
 (m/=> dry-run? [:=> [:cat [:maybe :map]] :boolean])
 
 (defn- spawn-at-boundary!
-  [{:keys [ling-agent routed-opts] :as context}]
+  [{:keys [ling-agent routed-opts params] :as context}]
+  (when (wake-gate/called-off? (:name params))
+    (throw (ex-info (str "The wait of the parked run was cancelled: " (:name params) " is not started.")
+                    {:wake/called-off (:name params)})))
   (assoc context :slave-id (proto/spawn! ling-agent (dissoc routed-opts :spawn/request))))
 
 (defn- log-spawned-ling!

@@ -41,3 +41,16 @@
   (and (some? *successor*) (= *successor* ling-name)))
 
 (m/=> starting? [:=> [:cat [:maybe :string]] :boolean])
+
+(def ^:dynamic *wanted?*
+  "0-arg port: is the awaiter whose wake runs on this thread still waiting for its
+   successor? The registry binds it around an attempt."
+  (constantly true))
+
+(defn called-off?
+  "Is a wake starting the ling `ling-name` right now, for a wait that was cancelled
+   meanwhile? Asked by the spawn path right before the ling starts."
+  [ling-name]
+  (and (starting? ling-name) (not (*wanted?*))))
+
+(m/=> called-off? [:=> [:cat [:maybe :string]] :boolean])

@@ -27,9 +27,11 @@
    The spawn path is reached through `spawn-fn` (requiring-resolve of
    hive-mcp.tools.agent.spawn/handle-spawn), so loading this namespace pulls
    in nothing of the agent stack and a test can stand a double in."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [hive-mcp.await.lineage :as lineage]
             [hive-mcp.await.ports :as ports]
+            [hive-mcp.dispatch.verbs :as verbs]
             [malli.core :as m]
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.await.wake-gate :as wake-gate]))
@@ -140,7 +142,11 @@
   (let [txts (if (map? resp) (keep :text [resp]) (keep :text (if (sequential? resp) resp [])))]
     (when (seq txts) (str/join " " txts))))
 
-(defmethod ports/open-resumer :hive-agent-run
+(def ^:private kind
+  "The owner kind this resumer serves."
+  :hive-agent-run)
+
+(defmethod ports/open-resumer kind
   [owner]
   (when-let [explain (m/explain Owner owner)]
     (throw (ex-info "await: invalid hive-agent-run owner"
@@ -171,3 +177,29 @@
                            :spawn params
                            :deferred (true? (:deferred resp))})))
         {:spawned (:name params) :run-id (:run-id owner) :attempt attempt}))))
+
+(defonce ^{:doc "Atom holding the fn {:agent_id id} -> MCP response that ends a
+  ling; nil means the contributed verb `agent kill`."}
+  end-fn
+  (atom nil))
+
+(defn- ended?
+  "Did the answer `resp` of `agent kill` end the ling? One that was told to stop
+   and still finishes its turn counts."
+  [resp]
+  (let [{:keys [killed? aborted?]}
+        (when-not (answer-failed? resp)
+          (try (json/read-str (str (answer-text resp)) :key-fn keyword)
+               (catch Exception _not-json nil)))]
+    (boolean (or killed? aborted?))))
+
+(m/=> ended? [:=> [:cat :any] :boolean])
+
+(defmethod ports/end-successor! kind
+  [_owner successor]
+  (let [end! (or @end-fn (get-in (verbs/contributions "agent") [:kill :handler])
+                 (throw (ex-info "await: no `agent kill` is contributed" {:error :await/resumer-unavailable})))
+        resp (end! {:agent_id successor})]
+    (or (ended? resp)
+        (throw (ex-info (str "await: " successor " was not ended: " (or (answer-text resp) (pr-str resp)))
+                        {:error :await/successor-lives :successor successor})))))

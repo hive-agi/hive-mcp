@@ -345,7 +345,7 @@
    pending|armed|waking|woken|cancelled, `ling_id`, `parent`, `owner_kind`
    (see list-selection). Answers :count (returned), :total (matching) and
    :truncated?, plus the registered sources and owner kinds, and the resume
-   result of each woken or waking one."
+   result of each woken or waking one, and of one cancelled during an attempt."
   [params]
   (run-verb "list"
             (fn []
@@ -353,9 +353,10 @@
                     {:keys [awaiters total truncated?]}
                     (list-selection (registry/awaiters reg) params)]
                 {:awaiters   (mapv (fn [a]
-                                     (cond-> a
-                                       (contains? #{:woken :waking} (:status a))
-                                       (assoc :resume (registry/resume-result reg (:id a)))))
+                                     (let [result (registry/resume-result reg (:id a))]
+                                       (cond-> a
+                                         (or result (contains? #{:woken :waking} (:status a)))
+                                         (assoc :resume result))))
                                    awaiters)
                  :count      (count awaiters)
                  :total      total

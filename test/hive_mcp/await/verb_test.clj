@@ -24,9 +24,14 @@
    resume inside the window between the wake starting and :woken."
   (atom (promise)))
 
+(def ^:private at-the-gate
+  "Delivered when the :verb-gated stub is called."
+  (atom (promise)))
+
 (defmethod ports/open-resumer :verb-gated
   [_owner]
   (fn [req]
+    (deliver @at-the-gate true)
     (deref @gate 30000 :gate-timeout)
     (swap! woken conj (get-in req [:awaiter :id]))
     :resumed))
@@ -171,6 +176,25 @@
           (is (= ["o1"] (:offered (body r))))))
       (testing "a broadcast with data still works"
         (is (not (:isError (await-tool/handle-fire {:data {"to" "nobody"}}))))))))
+
+(deftest a-list-says-what-became-of-an-attempt-whose-wait-was-cancelled
+  (reset! gate (promise))
+  (reset! at-the-gate (promise))
+  (with-temp-registry
+    (fn [reg]
+      (doseq [id ["k1" "k2"]]
+        (await-tool/handle-create {:id id :owner_kind "verb-gated"}))
+      (await-tool/handle-arm {:id "k1" :run_id "run-k1"})
+      (await-tool/handle-fire {:id "k1"})
+      (is (deref @at-the-gate 30000 false))
+      (await-tool/handle-cancel {:id "k1"})
+      (await-tool/handle-cancel {:id "k2"})
+      (deliver @gate :go)
+      (is (= :drained (drain-resumes! reg)))
+      (let [{:strs [k1 k2]} (into {} (map (juxt :id identity))
+                                  (:awaiters (body (await-tool/handle-list {:status "cancelled"}))))]
+        (is (re-find #"cancelled during the attempt" (str (get-in k1 [:resume :error]))))
+        (is (not (contains? k2 :resume)) "no attempt ran")))))
 
 (deftest arm-answers-before-the-wake-is-woken
   ;; CI flake 2026-11-25 (verb_test.clj:93): arm! hands the wake to the
