@@ -10,7 +10,10 @@
             [hive-mcp.await.registry :as registry]
             [hive-mcp.await.resumer-conformance :as conformance]
             [hive-mcp.await.resumers.hive-agent-run :as har]
-            [hive-mcp.await.sources.manual :as manual]))
+            [hive-mcp.await.sources.manual :as manual]
+            [hive-mcp.system.heap-admission :as heap-admission]
+            [hive-mcp.tools.agent.spawn :as spawn]
+            [hive-mcp.tools.core :refer [mcp-json]]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -100,27 +103,47 @@
              (dissoc (registry/resume-result reg "parked-1") :give-up?)))
       (finally (registry/shutdown! reg)))))
 
+(defn- heap-refusal-of-the-spawn-tool
+  "What the real `agent spawn` answers while the heap is above its hard
+   watermark."
+  []
+  (with-redefs [heap-admission/hard-pressure
+                (constantly {:level :hard :basis :instant :heap-pct 95 :now-pct 95
+                             :watermarks {:hard 0.92}})]
+    (spawn/handle-spawn {:type "ling" :name "ling-7-wg1" :cwd "/tmp"})))
+
+(defn- wake-answered-with!
+  "Wake a parked run whose spawn answers ANSWER every time, and check that the
+   awaiter gives up instead of counting as woken."
+  [answer]
+  (reset! spawn-answer (constantly answer))
+  (let [reg (registry/make-registry (temp-path) {:max-attempts 2})]
+    (try
+      (registry/init! reg)
+      (registry/create! reg {:id "def-1" :owner owner
+                             :subscription {:type :manual}})
+      (registry/arm! reg "def-1" "run-abc")
+      (manual/fire! {} "def-1")
+      (let [end (+ (System/currentTimeMillis) 6000)]
+        (loop []
+          (when (and (not (true? (:give-up? (registry/resume-result reg "def-1"))))
+                     (< (System/currentTimeMillis) end))
+            (Thread/sleep 20) (recur))))
+      (is (true? (:give-up? (registry/resume-result reg "def-1")))
+          "a deferred spawn gives up after :max-attempts, visibly")
+      (is (= :waking (:status (registry/lookup reg "def-1")))
+          "the awaiter is never marked woken on a failed resume")
+      (is (false? (:ok? (registry/resume-result reg "def-1"))))
+      (finally (registry/shutdown! reg)))))
+
 (deftest deferred-spawn-is-a-failed-resume-not-a-success
-  (testing "{:success false :deferred true} (heap pressure) must not look like a resume"
-    (reset! spawn-answer (fn [_p] {:success false :deferred true}))
-    (let [reg (registry/make-registry (temp-path) {:max-attempts 2})]
-      (try
-        (registry/init! reg)
-        (registry/create! reg {:id "def-1" :owner owner
-                               :subscription {:type :manual}})
-        (registry/arm! reg "def-1" "run-abc")
-        (manual/fire! {} "def-1")
-        (let [end (+ (System/currentTimeMillis) 6000)]
-          (loop []
-            (when (and (not (true? (:give-up? (registry/resume-result reg "def-1"))))
-                       (< (System/currentTimeMillis) end))
-              (Thread/sleep 20) (recur))))
-        (is (true? (:give-up? (registry/resume-result reg "def-1")))
-            "a deferred spawn gives up after :max-attempts, visibly")
-        (is (= :waking (:status (registry/lookup reg "def-1")))
-            "the awaiter is never marked woken on a failed resume")
-        (is (false? (:ok? (registry/resume-result reg "def-1"))))
-        (finally (registry/shutdown! reg))))))
+  (doseq [[label answer] [["a bare map" {:success false :deferred true}]
+                          ["the heap refusal of the spawn tool" (heap-refusal-of-the-spawn-tool)]
+                          ["a refused spawn, as JSON text"
+                           (mcp-json {:success false :refused true :message "no place"})]]]
+    (testing label
+      (is (not (:isError answer)) "no MCP error, so the flag alone says nothing")
+      (wake-answered-with! answer))))
 
 (deftest refused-spawn-is-recorded-with-its-reason
   (reset! spawn-answer (fn [_p] {:isError true :content [{:text "spawn refused: no slots"}]}))

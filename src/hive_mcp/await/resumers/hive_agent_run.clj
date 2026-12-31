@@ -124,23 +124,36 @@
 (m/=> spawn-params [:function [:=> [:cat Owner :any [:maybe :string]] :map]
                     [:=> [:cat Owner :any [:maybe :string] :any] :map]])
 
-(defn- answer-failed?
-  "True when a spawn answer is a refusal or a deferral: an MCP :isError
-   response, or {:success false ...} (heap pressure answers
-   {:success false :deferred true} and is NOT :isError, which is how a wake
-   used to be lost silently). Pure."
-  [resp]
-  (boolean
-   (or (:isError resp)
-       (and (map? resp) (contains? resp :success) (false? (:success resp))))))
-
-(m/=> answer-failed? [:=> [:cat :any] :boolean])
-
 (defn- answer-text
   "One line from a spawn answer, for the failure recorded on the awaiter."
   [resp]
   (let [txts (if (map? resp) (keep :text [resp]) (keep :text (if (sequential? resp) resp [])))]
     (when (seq txts) (str/join " " txts))))
+
+(defn- answer-data
+  "The map a tool answer stands for: the one its text holds as JSON, which is
+   how every agent verb answers, else the answer itself. nil when it is none.
+   Pure."
+  [resp]
+  (let [data (try (json/read-str (str (answer-text resp)) :key-fn keyword)
+                  (catch Exception _not-json nil))]
+    (cond
+      (map? data) data
+      (map? resp) resp)))
+
+(m/=> answer-data [:=> [:cat :any] [:maybe :map]])
+
+(defn- answer-failed?
+  "True when a spawn answer is a refusal or a deferral: an MCP :isError
+   response, or one that says :success false. Heap pressure and a refused
+   spawn answer the second as JSON text and are NOT :isError, which is how a
+   wake used to be lost silently. Pure."
+  [resp]
+  (boolean
+   (or (and (map? resp) (:isError resp))
+       (false? (:success (answer-data resp))))))
+
+(m/=> answer-failed? [:=> [:cat :any] :boolean])
 
 (def ^:private kind
   "The owner kind this resumer serves."
@@ -175,7 +188,7 @@
                                (or (answer-text resp) (pr-str resp)))
                           {:error :await/resume-refused
                            :spawn params
-                           :deferred (true? (:deferred resp))})))
+                           :deferred (true? (:deferred (answer-data resp)))})))
         {:spawned (:name params) :run-id (:run-id owner) :attempt attempt}))))
 
 (defonce ^{:doc "Atom holding the fn {:agent_id id} -> MCP response that ends a
@@ -188,9 +201,7 @@
    and still finishes its turn counts."
   [resp]
   (let [{:keys [killed? aborted?]}
-        (when-not (answer-failed? resp)
-          (try (json/read-str (str (answer-text resp)) :key-fn keyword)
-               (catch Exception _not-json nil)))]
+        (when-not (answer-failed? resp) (answer-data resp))]
     (boolean (or killed? aborted?))))
 
 (m/=> ended? [:=> [:cat :any] :boolean])
