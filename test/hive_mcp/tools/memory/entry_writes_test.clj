@@ -223,12 +223,12 @@
 
 (defn- deleting-store
   "A store that reads the entry in the atom `state`, drops it on a delete, and
-   then answers `answer`."
+   then answers what the function `answer` does."
   [state answer]
   (reify proto/IMemoryStore
     (connected? [_] true)
     (get-entry [_ _] @state)
-    (delete-entry! [_ _] (reset! state nil) answer)))
+    (delete-entry! [_ _] (reset! state nil) (answer))))
 
 (defn- expire-with
   "The answer of `memory expire` over a `deleting-store`, read as JSON, and the
@@ -245,11 +245,23 @@
 (deftest a-deletion-that-landed-is-never-an-error
   (testing "the store's answer was lost, and the entry is gone when read again"
     (with-redefs [kg-edges/remove-edges-for-node! (constantly 2)]
-      (is (= [{:expired "e1" :kg_edges_removed 2} [:deleted]] (expire-with outage)))))
+      (is (= [{:expired "e1" :kg_edges_removed 2} [:deleted]]
+             (expire-with (constantly outage))
+             (expire-with #(throw (ex-info "timed out" {})))))))
   (testing "the graph failed after the entry was deleted"
     (with-redefs [kg-edges/remove-edges-for-node! (fn [_] (throw (ex-info "graph is down" {})))]
       (is (= [{:expired "e1" :kg_edges_removed 0 :kg_edges_error "graph is down"} [:deleted]]
-             (expire-with true))))))
+             (expire-with (constantly true)))))))
+
+(deftest a-deletion-that-threw-and-did-not-land-is-not-confirmed
+  (let [state (atom (entry))]
+    (isolation/with-restored-store-registry
+      (fn []
+        (proto/set-store! (deleting-store state #(do (reset! state (entry))
+                                                     (throw (ex-info "timed out" {})))))
+        (let [answer (lifecycle/handle-expire {:id "e1"})]
+          (is (:isError answer))
+          (is (= "Deletion of e1 not confirmed; store said timed out" (:text answer))))))))
 
 (deftest an-add-whose-duplicate-lookup-failed-stores-and-claims-nothing
   (with-refusing-store outage outage

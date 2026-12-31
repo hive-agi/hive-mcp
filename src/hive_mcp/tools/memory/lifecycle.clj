@@ -160,6 +160,15 @@
       (log/warn e "KG edges of the deleted entry" id "were not removed")
       {:removed 0 :error (or (ex-message e) (str (class e)))})))
 
+(defn- delete-answer
+  "What STORE said to the deletion of the entry ID. A throw is answered as a
+   failure: a store that throws on a timeout can still have deleted it."
+  [store id]
+  (try
+    (with-resilience (mem-proto/delete-entry! store id))
+    (catch Exception e
+      {:success? false :errors [(or (ex-message e) (str (class e)))]})))
+
 (defn- gone?
   "True when STORE, asked again, holds no entry ID. A read that failed is no
    evidence, so it answers false."
@@ -200,7 +209,7 @@
   (with-entry-lock id
     (with-entry [entry id]
       (let [store   (mem-proto/get-store)
-            deleted (with-resilience (mem-proto/delete-entry! store id))]
+            deleted (delete-answer store id)]
         (if (and (contract/failure? deleted) (not (gone? store id)))
           (mcp-error (write-refusal "Deletion" id deleted))
           (expired! id entry))))))
