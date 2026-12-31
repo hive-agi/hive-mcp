@@ -109,6 +109,41 @@
         (is (= :short (:lane (at/get-task "t-land"))) "the listing names the lane"))
       (finally (.countDown release)))))
 
+(deftest open-asks-hold-no-slot-of-the-default-lane
+  ;; Eight lings with an open async ask used to hold all eight slots, and every
+  ;; other queued call waited for a human who had nothing to do with it.
+  (testing "an ask rides its own lane under every name it is called by"
+    (doseq [[tool command] [["swarm" "hivemind ask"] ["swarm" "ask"]
+                            ["hivemind" "ask"] ["multi" "ask"]]]
+      (is (= :ask (lane/classify tool command)) (str tool " " command))))
+  (testing "the other hivemind verbs keep the default"
+    (is (= :batch (lane/classify "swarm" "hivemind shout"))))
+  (let [release (CountDownLatch. 1)
+        done    (CountDownLatch. 1)]
+    (try
+      (is (hog! (inc at/default-pool-size) :ask release)
+          "more asks than the default lane has slots all wait at once")
+      (at/submit! {:task-id "t-beside-asks" :tool "memory" :caller-id "test"
+                   :f (fn [] (.countDown done))})
+      (is (await-latch done 5000) "a plain call runs while the asks are open")
+      (finally (.countDown release)))))
+
+(deftest the-ack-says-what-a-call-waits-behind
+  (let [release (CountDownLatch. 1)
+        call    (mw/wrap-handler-async (fn [_] :ok) "memory")
+        ack-of  (fn [] (read-string (:text (first (call {:async true :command "add"})))))]
+    (with-redefs [async-buf/record-submission! (fn [& _] true)
+                  async-buf/enqueue-result!    (fn [& _] nil)]
+      (try
+        (is (nil? (:waits-behind (ack-of))) "a free slot: nothing to tell")
+        (is (await-state (:task-id (ack-of)) :task/done 5000))
+        (is (hog! at/default-pool-size :batch release))
+        (let [first-wait  (:waits-behind (ack-of))
+              second-wait (:waits-behind (ack-of))]
+          (is (= {:lane :batch :running at/default-pool-size :queued 0} first-wait))
+          (is (= {:lane :batch :running at/default-pool-size :queued 1} second-wait)))
+        (finally (.countDown release))))))
+
 (deftest a-task-without-a-lane-keeps-the-default
   (let [seen   (atom nil)
         inline (fn [tag]

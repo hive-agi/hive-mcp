@@ -26,7 +26,8 @@
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.tools.consolidated.session :as session]
             [hive-mcp.tools.crystal :as crystal]
-            [hive-mcp.tools.memory.scope :as scope]))
+            [hive-mcp.tools.memory.scope :as scope]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -182,6 +183,23 @@
         (is (= "no-activity" (:reason r)))
         (is (= {:project-id "proj-a" :agent-id "coordinator:CCC"} (:scope r))
             "the skip says whose activity it looked for")))))
+
+(deftest a-skipped-wrap-names-the-session-start-it-used
+  (let [skip (fn [timing]
+               (with-redefs [scope/get-current-project-id (fn ([] "global") ([d] (project-of d)))
+                             collect/harvest-all (fn [_] {:summary {} :session-timing timing})]
+                 (parse (as-caller "coordinator:CCC" dir-a
+                                   #(crystal/handle-wrap-crystallize {:directory dir-a})))))]
+    (testing "the window is in the answer"
+      (let [r (skip {:session-start "2026-12-26T00:05:00Z"
+                     :session-end "2026-12-26T00:06:00Z" :duration-minutes 1})]
+        (is (= "no-activity" (:reason r)))
+        (is (= "2026-12-26T00:05:00Z" (:session-start r)))
+        (is (str/includes? (:message r) "2026-12-26T00:05:00Z"))))
+    (testing "a start that was never recorded is said, not left out"
+      (let [r (skip {:session-start nil :session-end "2026-12-26T00:06:00Z" :duration-minutes 0})]
+        (is (nil? (:session-start r)))
+        (is (str/includes? (:message r) "no session start is recorded"))))))
 
 (deftest lineage-agent-ids-walks-parents-and-refuses-the-bare-role
   (is (= #{"c:1" "l-1" "l-2"}

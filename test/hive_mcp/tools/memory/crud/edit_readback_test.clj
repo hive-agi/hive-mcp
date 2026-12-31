@@ -12,7 +12,8 @@
             [hive-mcp.protocols.memory :as mem-proto]
             [hive-mcp.memory.type-registry :as type-registry]
             [hive-mcp.tools.memory.review :as review]
-            [hive-mcp.tools.memory.crud.edit :as edit]))
+            [hive-mcp.tools.memory.crud.edit :as edit]
+            [clojure.string :as str]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -108,3 +109,21 @@
         (is (= ["x"] (:tags (get @db "b9"))))
         (is (:isError fail))
         (is (not= ["x"] (:tags (get @db "d9"))))))))
+
+(deftest oversize-edit-names-size-limit-and-remedy
+  (with-fake-store ["d1"]
+    (fn [db _]
+      (with-redefs [mem-proto/update-entry!
+                    (fn [_ id _]
+                      {:error :milvus/payload-too-large
+                       :id id
+                       :reconnecting? false
+                       :detail {:message "payload too large for milvus: content is 65610 bytes, limit 65535"
+                                :oversize [{:field :content :bytes 65610 :limit 65535}]}})]
+        (let [resp (edit/handle-edit {:id "d1" :content "a long hub"})
+              text (str (:text resp))]
+          (is (:isError resp))
+          (is (str/includes? text "content is 65610 bytes, limit 65535"))
+          (is (str/includes? text "Shorten the content or split the entry"))
+          (is (str/includes? text "sealed content is about a third larger"))
+          (is (= "hypothesis d1" (:content (get @db "d1")))))))))

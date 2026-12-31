@@ -563,21 +563,24 @@
   (let [task-id    (str "atask-" (random-uuid))
         caller-id  (or (:_caller_id args) "coordinator")
         timeout-ms (:async-timeout-ms args)
-        durable?   (async-buf/record-submission! caller-id task-id tool-name)]
+        ;; Execution lane (async-task.lane): a short forge verb must not
+        ;; queue behind hours-long work on the default pool.
+        lane       (async-lane/classify tool-name (:command args))
+        durable?   (async-buf/record-submission! caller-id task-id tool-name)
+        ;; Read before the submit, which adds this call to the same counts.
+        behind     (async-tasks/waits-behind lane)]
     (try
       (async-tasks/submit!
        {:task-id    task-id
         :tool       tool-name
         :caller-id  caller-id
         :timeout-ms timeout-ms
-        ;; Execution lane (async-task.lane): a short forge verb must not
-        ;; queue behind hours-long work on the default pool.
-        :lane       (async-lane/classify tool-name (:command args))
+        :lane       lane
         ;; Background work: back to the :batch embedding lane.
         :f          (in-embed-lane :batch
                                    #(run-async-work! handler args task-id caller-id tool-name))})
       [{:type "text"
-        :text (pr-str (async-ack/ack task-id tool-name timeout-ms durable?))}]
+        :text (pr-str (async-ack/ack task-id tool-name timeout-ms durable? behind))}]
       (catch RejectedExecutionException _
         (log/warn "async call refused: pool saturated"
                   {:tool tool-name :task-id task-id :caller-id caller-id})

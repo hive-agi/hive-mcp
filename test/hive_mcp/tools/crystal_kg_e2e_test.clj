@@ -262,11 +262,11 @@
                        []))]
         (ext-stub/with-extensions
           {:ck/a (fn [params]
-                   (deliver seen params)
                    (create-derived-from-edges! (:summary-id params)
                                                [source-id-1 source-id-2]
                                                (:project-id params)
                                                (:agent-id params))
+                   (deliver seen params)
                    {:derived-from {:created-count 2}
                     :co-accessed  nil
                     :total-edges  2

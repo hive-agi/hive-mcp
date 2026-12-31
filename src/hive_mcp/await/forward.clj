@@ -51,7 +51,9 @@
     (if-let [live (first (filter #(contains? #{:armed :waking} (:status %)) mine))]
       {:op (if (domain/can-forward? live) :record :full) :awaiter-id (:id live)}
       (when-let [woken (first (filter #(and (= :woken (:status %)) (seq (:successor %))) mine))]
-        {:op :redirect :to (:successor woken) :awaiter-id (:id woken)}))))
+        ;; resumed by hand under its own name: the ling itself is live again
+        (when-not (= (str id) (:successor woken))
+          {:op :redirect :to (:successor woken) :awaiter-id (:id woken)})))))
 
 (m/=> route [:=> [:cat [:sequential :map] :any]
              [:maybe [:map [:op [:enum :record :full :redirect]]

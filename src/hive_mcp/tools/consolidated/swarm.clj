@@ -67,7 +67,11 @@
     :description "Unified agent operations: spawn (create ling), status (query agents), kill (terminate), kill-batch (terminate multiple agents in one call), batch-spawn (spawn multiple agents at once via operations array), dispatch (send task), interrupt (ends the ling's whole run, like kill but without unregistering it: it does NOT cancel one query or tool call and leave the ling alive to steer; to steer a live ling use dispatch), claims (file ownership), list (deprecated alias for status), collect (get task result), broadcast (only caller's children by default; explicit scope=project or all expands recipients and returns recipient-ids), cleanup (remove orphan agents after Emacs restart). Nested: dag (start/stop/status DAGWave scheduler); inbox (arm title/owns to publish coordinator presence; send/read/status; who lists live coordinators by project or query; session inbox on HIVE_INBOX); await (create/list/cancel/fire: park on an event, resume on the wake). Addons may contribute further subdomains. Use command='help' to list all."
     :inputSchema {:type "object"
                   :properties {"command" {:type "string"
-                                          :description "Swarm operation. Prefix with subdomain: 'agent spawn', 'hivemind shout', 'agora dialogue', 'olympus focus', 'preset list'. Use command='help' to list all."}}
+                                          :description "Swarm operation. Prefix with subdomain: 'agent spawn', 'hivemind shout', 'agora dialogue', 'olympus focus', 'preset list'. Use command='help' to list all."}
+                               ;; Three subdomains declare it, each with its own
+                               ;; meaning; the fold would keep only the last one.
+                               "timeout_ms" {:type "integer"
+                                             :description "[ask | collect | await create] ask: how long to wait for the answer, in ms (default 300000, 5 minutes), then the ask ends unanswered. collect: how long to wait for the result, in ms (default 300000). await create: wake with reason timeout after this long"}}
                   :required ["command"]}
     :handler #'handle-swarm}
    '[hive-mcp.tools.consolidated.agent/tools
