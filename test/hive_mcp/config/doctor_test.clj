@@ -118,6 +118,19 @@
       (is (:editor-only? git))
       (is (str/includes? (:editor-free git) ":hive-git")))))
 
+(deftest a-port-nothing-can-serve-is-a-problem
+  (testing "a chain that names an editor-free adapter which never registered"
+    (let [r (doctor/diagnose
+             (facts :unserved [{:port :repl :chain [:headless-nrepl :emacs-cider] :registered []}
+                               {:port :git-editor :chain [:hive-git :emacs] :registered [:emacs]}]))
+          whats (map :what (filter #(= :port-no-adapter (:id %)) (:problems r)))]
+      (is (= 2 (count whats)))
+      (is (str/includes? (first whats) "[:transports :repl :chain]"))
+      (is (str/includes? (first whats) "no registered adapter"))
+      (is (str/includes? (second whats) "need an editor"))))
+  (testing "the live facts carry the check"
+    (is (sequential? (:unserved (doctor/collect-facts))))))
+
 (deftest configured-backend-not-mounted
   (let [r (doctor/diagnose (facts :config {:headless {:default-backend :ghost}}))]
     (is (contains? (ids r) :configured-backend-missing))
@@ -142,7 +155,7 @@
 (deftest every-problem-id-is-in-the-catalog
   (doseq [id [:no-backends :backend-no-providers :configured-backend-missing :no-credentials
               :tier-keyless :tier-unknown-provider :tier-no-route :default-spawn-needs-editor
-              :spawn-chain-editor-only :port-editor-only :matrix-invalid :matrix-stale
+              :spawn-chain-editor-only :port-editor-only :port-no-adapter :matrix-invalid :matrix-stale
               :addon-degraded :addon-silent
               :seed-not-seeded :seed-diverged :seed-store-down :no-memory-store]]
     (is (get-in doctor/problem-catalog [id :fix]) (str id " has a fix"))

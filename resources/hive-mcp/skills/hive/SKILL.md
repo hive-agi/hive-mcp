@@ -85,6 +85,7 @@ Each row is a problem `config doctor` can report; its `id` appears in the doctor
 | every keyed provider is refused; only subscription (OAuth) models run | `no-credentials` | set the provider's env var, or `config set secrets.<key> pass:<path>` |
 | memory commands answer that no store is configured | `no-memory-store` | configure a memory backend in config.edn, restart hive-mcp, then run `memory seed` |
 | a tool's verbs fail with no editor attached | `port-editor-only` | add the editor-free adapter to that port's [:transports <port> :chain] |
+| a verb answers that its transport chain is exhausted, every adapter unregistered | `port-no-adapter` | read the log for `transport adapters of <port> did not load` and repair that namespace, or load the addon that provides the adapter; `events transport-status` lists them |
 | memory holds an older or partial copy of hive's shipped guidance | `seed-diverged` | run `memory seed`: it adds what is missing and updates untouched entries, keeping your edits and tags |
 | catchup and memory search return nothing about how hive works | `seed-not-seeded` | run `memory seed` (idempotent; `memory seed dry_run=true` shows what it writes) |
 | memory seed and catchup fail: the memory store does not answer | `seed-store-down` | start the memory store (e.g. Milvus), then run `memory seed` |

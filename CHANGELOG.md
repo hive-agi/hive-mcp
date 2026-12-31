@@ -41,6 +41,9 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   `:degraded` or `:down` is a problem (`addon-degraded`) with the reason the
   addon gives, and one that does not answer within 3 seconds is
   `addon-silent`. The report has them under `:addons`.
+- `config doctor` names a port of `[:transports]` that nothing can serve
+  (`port-no-adapter`): no adapter of its chain is registered, or only ones that
+  need an editor while none runs.
 - `services.mcp-http.oauth` in config.edn turns the HTTP endpoint `/mcp` into an
   OAuth resource server (MCP authorization, 2026-07-28): it accepts access
   tokens the named issuer signed (RS256) for this endpoint, checks issuer,
@@ -119,6 +122,10 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 - A catchup block that is moved out of the answer to stay under the byte budget
   keeps its `ask` line in the answer. The block of emerged memories was moved
   out in 123 of 152 sessions, and 31 of those still named what was waiting.
+- The `:repl` chain found no adapter, because nothing in hive-mcp loaded
+  the namespace that registers them. Boot now loads the adapters of every
+  shipped port before the chains are bound (`transport.adapters`); a namespace
+  that does not load costs its own port only and is named in the log.
 - The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
   native crash (exit 134 or 139), as it does after an OOM death, and within
   the same restart budget. (kanban 20261123192927-04283564)

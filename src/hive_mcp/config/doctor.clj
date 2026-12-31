@@ -97,6 +97,9 @@
    :port-editor-only
    {:symptom "a tool's verbs fail with no editor attached"
     :fix     "add the editor-free adapter to that port's [:transports <port> :chain]"}
+   :port-no-adapter
+   {:symptom "a verb answers that its transport chain is exhausted, every adapter unregistered"
+    :fix     "read the log for `transport adapters of <port> did not load` and repair that namespace, or load the addon that provides the adapter; `events transport-status` lists them"}
    :matrix-invalid
    {:symptom "every spawn asks the operator (spawn-model guard: matrix-invalid)"
     :fix     "fix ~/.config/hive-mcp/model-matrix.edn so it reads and validates"}
@@ -140,6 +143,10 @@
    [:editor {:optional true} [:map [:emacs-up? :boolean] [:vessels [:vector :any]]
                               [:editor-services {:optional true} [:vector :any]]]]
    [:matrix {:optional true} [:maybe :map]]
+   ;; hive-mcp.transport.adapters/unserved-ports over the live registry.
+   [:unserved {:optional true}
+    [:maybe [:sequential [:map [:port :keyword] [:chain [:vector :keyword]]
+                          [:registered [:vector :keyword]]]]]]
    [:addons {:optional true} [:map-of :string AddonHealth]]
    ;; hive-mcp.memory.seed/seed-state, or {:state :no-store} when no memory
    ;; store is configured; absent when the seed namespace is not loadable.
@@ -356,7 +363,7 @@
 
 (defn problems
   "Pure: every problem found in the report sections, each with its fix."
-  [{:keys [backends matrix editor seed]}
+  [{:keys [backends matrix editor seed unserved]}
    {:keys [spawn tiers editor-view providers-view addons-view]}]
   (let [emacs-up? (boolean (:emacs-up? editor))
         configured (get-in spawn [:backend :configured])]
@@ -395,6 +402,12 @@
             :when (and editor-only? (not= port :spawn))]
         (problem :port-editor-only (str "[:transports " port " :chain] " (pr-str chain)
                                         " has only editor adapters")))
+      (for [{:keys [port chain registered]} unserved]
+        (problem :port-no-adapter
+                 (str "[:transports " port " :chain] " (pr-str chain) " has "
+                      (if (seq registered)
+                        (str "only " (pr-str registered) " registered, which need an editor, and none runs")
+                        "no registered adapter"))))
       (when (:invalid matrix)
         [(problem :matrix-invalid "the model matrix does not read or validate")])
       (when (:stale? matrix)
@@ -546,7 +559,8 @@
         ids       (or (soft 'hive-mcp.agent.ling.headless-registry/registered-headless) #{})
         backends  (into {} (for [id ids]
                              [id (or (soft 'hive-mcp.agent.ling.headless-registry/headless-metadata id) {})]))
-        transports (or (soft-val 'hive-mcp.config.merge/default-transports) {})]
+        transports (or (soft-val 'hive-mcp.config.merge/default-transports) {})
+        emacs-up?  (boolean (soft 'hive-mcp.emacs-ext.client/emacs-running?))]
     {:config      config
      :env         (into {} (map (fn [n] [n (System/getenv n)])) (vals env-vars))
      :backends    backends
@@ -555,7 +569,9 @@
      :spawn-modes (or (soft 'hive-spi.swarm.spawn-modes/registry) {})
      :transports  (dissoc transports :defaults)
      :shipped-tiers (or (soft-val 'hive-mcp.config.tier-route/shipped-chains) {})
-     :editor      {:emacs-up? (boolean (soft 'hive-mcp.emacs-ext.client/emacs-running?))
+     :unserved    (soft 'hive-mcp.transport.adapters/unserved-ports
+                        (soft 'hive-mcp.transport.registry/status) editor-adapters emacs-up?)
+     :editor      {:emacs-up? emacs-up?
                    :vessels (vec (keep #(soft 'hive-mcp.protocols.vessel/vessel-id %)
                                        (soft 'hive-mcp.protocols.vessel/get-vessels)))
                    :editor-services (vec (keys (soft 'hive-spi.editor.services/registered)))}
