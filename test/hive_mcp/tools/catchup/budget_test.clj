@@ -141,8 +141,9 @@
 
 (deftest a-shed-block-keeps-its-question
   (let [ask     "3 emerged memories wait: memory emerged"
+        ;; Too big for the room the lower ranks leave at 9000.
         waiting (fn [ask] (block {:_block "kg-emerged" :pending 3 :ask ask
-                                  :entries (vec (repeat 5 {:id "e" :title (filler 100)}))}))
+                                  :entries (vec (repeat 5 {:id "e" :title (filler 1000)}))}))
         stub-of (fn [ask budget]
                   (let [[_ put!] (atom-store)]
                     (json/read-str (:text (by-name (budget/fit-blocks (conj (answer) (waiting ask))
