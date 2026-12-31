@@ -5,6 +5,7 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [hive-mcp.events.write-events :as write-events]
             [hive-mcp.test.stub.memory-store :as stub]
             [hive-mcp.tools.memory.lifecycle :as lifecycle]
             [hive-spi.memory.ports :as ports]))
@@ -48,13 +49,34 @@
   (stub/install! (stub/->observing (stub/->stub [entry])))
   (is (= "long" (:duration (body (lifecycle/handle-promote {:id "e1"}))))))
 
-(deftest a-refused-write-is-not-reported-as-a-promotion
+(defn- install-refusing! []
   (stub/install! (reify
                    ports/IMemoryStore
                    (get-entry [_ _] entry)
                    ports/IMemoryStoreMetadataWrite
                    (update-metadata! [_ _ _]
-                     {:success? false :error :store/down :message "store is down"})))
+                     {:success? false :error :store/down :message "store is down"}))))
+
+(deftest a-refused-write-is-not-reported-as-a-promotion
+  (install-refusing!)
   (let [r (lifecycle/handle-promote {:id "e1"})]
     (is (:isError r))
     (is (str/includes? (str (:text r)) "store is down"))))
+
+(defn- announced
+  "[id fields] of every write announced while `f` runs."
+  [f]
+  (let [seen (atom [])]
+    (write-events/register-listener! ::seen #(swap! seen conj [(:id %) (set (:fields %))]))
+    (try (f) @seen
+         (finally (write-events/unregister-listener! ::seen)))))
+
+(deftest a-lifespan-change-is-announced-once-and-only-when-it-happened
+  (doseq [[label call] [["promote" #(lifecycle/handle-promote {:id "e1"})]
+                        ["demote" #(lifecycle/handle-demote {:id "e1"})]
+                        ["set-duration" #(lifecycle/handle-set-duration {:id "e1" :duration "long"})]]]
+    (testing label
+      (install-with-metadata!)
+      (is (= [["e1" #{:duration :expires}]] (announced call)) "written through the metadata port")
+      (install-refusing!)
+      (is (= [] (announced call)) "the store refused it"))))

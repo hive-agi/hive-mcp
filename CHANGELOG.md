@@ -37,6 +37,13 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Added
 
+- `config doctor` asks every active addon for its health. An addon that is
+  `:degraded` or `:down` is a problem (`addon-degraded`) with the reason the
+  addon gives, and one that does not answer within 3 seconds is
+  `addon-silent`. The report has them under `:addons`.
+- `config doctor` names a port of `[:transports]` that nothing can serve
+  (`port-no-adapter`): no adapter of its chain is registered, or only ones that
+  need an editor while none runs.
 - `services.mcp-http.oauth` in config.edn turns the HTTP endpoint `/mcp` into an
   OAuth resource server (MCP authorization, 2026-07-28): it accepts access
   tokens the named issuer signed (RS256) for this endpoint, checks issuer,
@@ -101,6 +108,46 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   the dispatches it kept. The awaiter used to wake later and start a second
   successor. A dispatch to a ling resumed under its own name is delivered.
 - `hivemind ask help` lists `timeout_ms` and its default.
+- While the guard addon was remounted, the `:guard/decide` hook was taken away
+  before the new guard was up, and each call that arrived in between ran
+  unjudged. The hook now stays registered until the next mount replaces it
+  (`addons.core/kept-hook-keys`), so the previous guard answers during a remount
+  and after one that failed. A server that had a guard and finds none refuses
+  the call, names the way back and counts it
+  (`server.routes.middleware/guard-floor`); only the `hot` commands that read or
+  reload addons still run. A server that never had a guard behaves as before.
+  Ejecting the guard addon therefore no longer switches the guard off: its last
+  guard judges until the process ends.
+- `memory tags`, `promote`, `demote`, `duration` and the tier promotion write
+  an entry back under the same per-entry lock as `memory edit`, and so do
+  `feedback` and the access counter. Two of them on one entry at the same time
+  no longer lose one change. A tier promotion counts from the duration the entry
+  has when it is written, not from the one the scan saw.
+- The same tools announce their write. A catchup block that waits for a tag to
+  go was still served from the cache for up to 10 minutes after the tag was
+  removed. An update event names the removed tags under `:tags-removed`. A write
+  the store refused is answered as an error and is not announced.
+- `memory promote`, `demote`, `duration` and `expire` took the failure of a store
+  that could not read for the entry itself and went on to write or delete. They
+  now answer that the read failed and change nothing, and so do `review`,
+  `log_access`, `feedback` and `helpfulness`.
+- A write whose answer was lost is read back once: when the entry shows the
+  change, the tool reports it as saved. Otherwise the answer says "not
+  confirmed" with the reason the store gave, for the tags of a duplicate `add`
+  too, which was reported as stored.
+- `memory expire` removed the KG edges first and reported a deletion the store
+  had refused. The edges now go only after the store confirmed the deletion. An
+  entry that is gone when read again counts as deleted, and edges the graph did
+  not remove are named under `kg_edges_error`.
+- `memory add` whose duplicate lookup failed says that it wrote nothing. It took
+  the failure for an existing entry.
+- A catchup block that is moved out of the answer to stay under the byte budget
+  keeps its `ask` line in the answer. The block of emerged memories was moved
+  out in 123 of 152 sessions, and 31 of those still named what was waiting.
+- The `:repl` chain found no adapter, because nothing in hive-mcp loaded
+  the namespace that registers them. Boot now loads the adapters of every
+  shipped port before the chains are bound (`transport.adapters`); a namespace
+  that does not load costs its own port only and is named in the log.
 - The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
   native crash (exit 134 or 139), as it does after an OOM death, and within
   the same restart budget. (kanban 20261123192927-04283564)

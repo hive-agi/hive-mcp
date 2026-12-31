@@ -46,8 +46,8 @@
   ;; Retiring the pre-1.0 A2A implementation removes fourteen contracted
   ;; functions; the remaining transport tree must still be fully covered.
   (let [r (coverage/coverage {:paths ["src/hive_mcp/transport"]})]
-    (is (= 106 (count (:universe r))))
-    (is (= 106 (count (:covered r))))))
+    (is (= 108 (count (:universe r))))
+    (is (= 108 (count (:covered r))))))
 
 (deftest swarm-gate-covers-task-dispatch
   (let [r (coverage/coverage {:paths ["src/hive_mcp/scheduler/task_dispatch.clj"]})]
@@ -60,6 +60,7 @@
     hive-mcp.transport.olympus.state-bridge hive-mcp.transport.olympus.stream
     hive-mcp.transport.olympus.http hive-mcp.transport.origin hive-mcp.transport.registry
     hive-mcp.transport.spawn hive-mcp.transport.repl hive-mcp.transport.prompt-watch
+    hive-mcp.transport.adapters
     hive-mcp.transport.events hive-mcp.transport.delivery])
 
 (deftest every-transport-contract-generates-both-sides

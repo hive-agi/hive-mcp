@@ -12,6 +12,7 @@
             [hive-mcp.addons.tool-claims :as claims]
             [hive-mcp.dns.result :as r]
             [hive-mcp.extensions.registry :as ext]
+            [hive-spi.guard.ports :as gp]
             [taoensso.timbre :as log]
             [hive-mcp.addons.runtime-ports :as runtime-ports]
             [hive-mcp.extensions.dispatch-wrap :as dispatch-wrap]
@@ -96,6 +97,21 @@
                         :capabilities (when addon (proto/capabilities addon))}
                  (nil? addon) (assoc :addon nil))))))
 
+(def kept-hook-keys
+  "Hook keys a teardown leaves registered. The next mount replaces them in one
+   step (`ext/register!`), so a caller never finds the seam empty while its
+   addon is remounted. Only for a hook whose addon keeps answering after its
+   shutdown!, as hive.guard does: its last guard judges until the next one is
+   seated. A remount used to take the seam away first, and every call that
+   arrived before the new guard was up ran unjudged."
+  #{gp/decide-ext-key})
+
+(defn- retract-hook!
+  "Deregister the extension hook `k`, unless a teardown keeps it."
+  [k]
+  (when-not (contains? kept-hook-keys k)
+    (ext/deregister! k)))
+
 (declare shutdown-addon!)
 
 (defn- retract-owned-by!
@@ -110,7 +126,7 @@
         (doseq [k (keys exts)] (ext/deregister! k))))
     (doseq [k hook-keys
             :when (not (#{"multi" "saa" "plan" "wf" "op-schema"} (namespace k)))]
-      (ext/deregister! k))
+      (retract-hook! k))
     (doseq [sym '[hive-mcp.multi.registry/deregister-by-owner!
                   hive-mcp.saa.registry/deregister-by-owner!
                   hive-mcp.plan.field-registry/deregister-by-owner!
@@ -362,7 +378,8 @@
    and hooks that were registered for this addon during init. Hook ownership
    is tracked per-addon (entry's `:hook-keys`) so shutdown only removes hooks
    this addon registered; schema extensions are owned by addon id in the
-   extension registry, so only this addon's params are withdrawn."
+   extension registry, so only this addon's params are withdrawn.
+   `kept-hook-keys` stay registered."
   [id]
   (if-let [{:keys [addon state init-result hook-keys]} (get-addon-entry id)]
     (if (not= state :active)
@@ -390,7 +407,7 @@
                                        id)
                                  "op-schema" ((requiring-resolve 'hive-mcp.spi.op-schema-registry/deregister-by-owner!)
                                               id)
-                                 (ext/deregister! k)))
+                                 (retract-hook! k)))
                              ;; Belt-and-suspenders: clear any leftover :multi/*, :saa/*, :plan/*, :wf/*, :op-schema/* entries by owner
                              ((requiring-resolve 'hive-mcp.multi.registry/deregister-by-owner!) id)
                              ((requiring-resolve 'hive-mcp.saa.registry/deregister-by-owner!) id)

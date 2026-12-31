@@ -139,6 +139,29 @@
     (testing "stubs drop their summary before anything else goes"
       (is (every? #(not (contains? % "summary")) (filter #(get % "shed") (parsed fitted)))))))
 
+(deftest a-shed-block-keeps-its-question
+  (let [ask     "3 emerged memories wait: memory emerged"
+        ;; Too big for the room the lower ranks leave at 9000.
+        waiting (fn [ask] (block {:_block "kg-emerged" :pending 3 :ask ask
+                                  :entries (vec (repeat 5 {:id "e" :title (filler 1000)}))}))
+        stub-of (fn [ask budget]
+                  (let [[_ put!] (atom-store)]
+                    (json/read-str (:text (by-name (budget/fit-blocks (conj (answer) (waiting ask))
+                                                                      {:budget budget :put-ref! put!})
+                                                   "kg-emerged")))))]
+    (testing "with its summary, and still there when the summaries are dropped"
+      (doseq [[budget summary?] [[9000 true] [500 false]]]
+        (let [s (stub-of ask budget)]
+          (is (true? (get s "shed")))
+          (is (= ask (get s "ask")))
+          (is (= summary? (contains? s "summary")))
+          (is (not (contains? (get s "summary" {}) "ask")) "said once"))))
+    (testing "a long question is cut"
+      (is (<= (count (get (stub-of (filler 5000) 500) "ask")) (+ 2 budget/ask-cap))))
+    (testing "no question, no key"
+      (doseq [none [nil "" 7]]
+        (is (not (contains? (stub-of none 500) "ask")))))))
+
 (deftest resolve-budget-precedence
   (is (= budget/default-inline-budget (budget/resolve-budget {} nil)))
   (is (= 12000 (budget/resolve-budget {} 12000)))

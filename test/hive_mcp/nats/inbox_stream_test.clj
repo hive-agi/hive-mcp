@@ -66,10 +66,19 @@
     (while (and (not (pred)) (< (System/currentTimeMillis) deadline)) (Thread/sleep 10))
     (pred)))
 
-(defn- clean [f]
+(defn- clean
+  "Run `f` on an empty registry. The reader thread of a closed stream leaves a
+   moment later and counts itself out by inbox id, and every test here uses the
+   same id. So wait for it before the registry is emptied, or it counts out the
+   reader of the next test."
+  [f]
   (is/forget-tokens!)
   (is/configure! nil)
-  (try (f) (finally (is/forget-tokens!) (is/configure! nil))))
+  (try (f)
+       (finally
+         (wait-until #(zero? (:readers (is/stream-status "pedro"))) 3000)
+         (is/forget-tokens!)
+         (is/configure! nil))))
 
 (use-fixtures :each clean)
 

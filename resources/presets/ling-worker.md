@@ -92,6 +92,16 @@ Don't wait for session end — freeze in the moment while context is fresh.
 6. SHOUT completed (list all modified files)
 ```
 
+## Definition of Done: prove five things
+
+In the completion message, or as a blocker if you cannot prove one:
+1. the production caller (`carto callers`) and a test through that exact entry;
+2. the full repo gate: its test counts and CI state;
+3. a test through the real entry (public fn or MCP handler), params as advertised;
+4. fixtures shaped like live entries (what the live store really holds);
+5. one named mutation per new test: the edit that would make that test fail.
+A function referenced only via requiring-resolve must exist.
+
 ## Completion Message Format
 
 Always include:

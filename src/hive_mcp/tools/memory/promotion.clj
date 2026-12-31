@@ -5,7 +5,7 @@
    - handle-xpoll-promote: MCP handler for xpoll scanning
    - run-xpoll-cycle!: Hook handler for crystallize-session
    - Pure helpers: walk-tiers, build-xpoll-plan"
-  (:require [hive-mcp.tools.memory.core :refer [with-store]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! settled-write with-entry-lock with-store write-refusal]]
             [hive-mcp.tools.memory.duration :as dur]
             [hive-mcp.tools.core :as tcore :refer [mcp-json]]
             [hive-mcp.crystal.core :as crystal]
@@ -60,28 +60,39 @@
 ;; =============================================================================
 
 (defn- persist-promotion!
-  "Persist a tier promotion to Chroma. Returns result map."
-  [id original-duration final-duration tiers-promoted]
-  (let [expires (dur/calculate-expires final-duration)]
-    (with-resilience
-      (mem-proto/update-entry! (mem-proto/get-store) id {:duration final-duration
-                                                         :expires (or expires "")}))
-    ;; Temporal dual-write: record duration promotion
-    (temporal/record-mutation-silent!
-     {:entry-id       id
-      :op             :promote
-      :data           {:old-duration original-duration
-                       :new-duration final-duration
-                       :tiers-promoted tiers-promoted}
-      :previous-value {:duration original-duration}})
-    (log/info "Cross-pollination auto-promote:" id
-              original-duration "->" final-duration
-              "(tiers:" tiers-promoted ")")
-    {:id id
-     :promoted true
-     :old_duration original-duration
-     :new_duration final-duration
-     :tiers_promoted tiers-promoted}))
+  "Persist a tier promotion of `entry`, announce and record it. Returns result
+   map. A write the store refused is `:promoted false` with the reason under
+   `:error`; it is neither announced nor recorded."
+  [{:keys [id] original-duration :duration :as entry} final-duration tiers-promoted]
+  (let [updates {:duration final-duration
+                 :expires  (or (dur/calculate-expires final-duration) "")}
+        store   (mem-proto/get-store)
+        updated (with-entry-lock id
+                  (settled-write
+                   store id updates
+                   (with-resilience (mem-proto/update-entry! store id updates))))]
+    (if-let [refused (write-refusal "Duration" id updated)]
+      (do
+        (log/warn "Cross-pollination auto-promote refused:" refused)
+        {:id id :promoted false :duration original-duration :error refused})
+      (do
+        (announce-update! id entry (merge entry updates) (keys updates))
+        ;; Temporal dual-write: record duration promotion
+        (temporal/record-mutation-silent!
+         {:entry-id       id
+          :op             :promote
+          :data           {:old-duration original-duration
+                           :new-duration final-duration
+                           :tiers-promoted tiers-promoted}
+          :previous-value {:duration original-duration}})
+        (log/info "Cross-pollination auto-promote:" id
+                  original-duration "->" final-duration
+                  "(tiers:" tiers-promoted ")")
+        {:id id
+         :promoted true
+         :old_duration original-duration
+         :new_duration final-duration
+         :tiers_promoted tiers-promoted}))))
 
 (defn promote-entry-by-tiers!
   "Promote an entry by N duration tiers. Uses walk-tiers for pure calculation,
@@ -92,7 +103,18 @@
         {:keys [final-duration tiers-promoted]} (walk-tiers original tiers)]
     (if (zero? tiers-promoted)
       {:id id :promoted false :duration original}
-      (persist-promotion! id original final-duration tiers-promoted))))
+      (persist-promotion! entry final-duration tiers-promoted))))
+
+(defn- promote-stored!
+  "`promote-entry-by-tiers!` for the row the store holds under `id` now, read
+   and written under the entry's lock: a scan may have seen the entry some time
+   ago, and a duration set since then is raised, not overwritten. nil when the
+   store does not answer with that row."
+  [id tiers]
+  (with-entry-lock id
+    (let [entry (with-resilience (mem-proto/get-entry (mem-proto/get-store) id))]
+      (when (and id (= id (:id entry)))
+        (promote-entry-by-tiers! entry tiers)))))
 
 ;; =============================================================================
 ;; MCP Handler
@@ -113,13 +135,10 @@
             plans       (mapv build-xpoll-plan candidates)
             results     (if dry_run
                           plans
-                          (vec (for [plan plans
-                                     :let [entry (mem-proto/get-entry store (:id plan))]
-                                     :when entry]
-                                 (promote-entry-by-tiers! entry (:tiers_to_promote plan)))))
+                          (into [] (keep #(promote-stored! (:id %) (:tiers_to_promote %))) plans))
             promoted-ct (count (filter :promoted results))
             plan-keys   [:id :duration :cross_projects :cross_project_count :next_duration]
-            result-keys [:id :promoted :old_duration :new_duration :tiers_promoted]
+            result-keys [:id :promoted :old_duration :new_duration :tiers_promoted :error]
             summary     {:promoted       (if dry_run 0 promoted-ct)
                          :candidates     (count candidates)
                          :total_scanned  (count all-entries)
@@ -152,7 +171,8 @@
                                      :let [tiers (crystal/scope-tiers entry)]
                                      :when (pos? tiers)]
                                  (try
-                                   (promote-entry-by-tiers! entry tiers)
+                                   (or (promote-stored! (:id entry) tiers)
+                                       {:id (:id entry) :promoted false})
                                    (catch Exception e
                                      (log/warn "run-xpoll-cycle!: failed to promote" (:id entry)
                                                ":" (.getMessage e))
@@ -164,7 +184,7 @@
         {:promoted promoted-ct
          :candidates (count candidates)
          :total-scanned (count all-entries)
-         :entries (mapv #(select-keys % [:id :promoted :old_duration :new_duration :tiers_promoted])
+         :entries (mapv #(select-keys % [:id :promoted :old_duration :new_duration :tiers_promoted :error])
                         results)}))
     (catch Exception e
       (log/warn "run-xpoll-cycle! failed (non-blocking):" (.getMessage e))
