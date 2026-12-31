@@ -299,7 +299,10 @@
     :resume-executor (Executors/newSingleThreadExecutor
                       (daemon-factory "hive-await-resume"))
     :lock            nil
-    :state           (atom {:awaiters {} :closers {} :timers {} :resumes {} :resumers {} :lock nil}
+    ;; :in-flight {id ling}: an attempt runs now; the ling is the one that somebody
+    ;; resumed by hand meanwhile (supersede!), nil for none.
+    :state           (atom {:awaiters {} :closers {} :timers {} :resumes {} :resumers {}
+                            :in-flight {} :lock nil}
                            :validator map?)}))
 
 (m/=> make-registry [:function
@@ -404,6 +407,11 @@
 
 (declare resume! redeliver-late!)
 
+(defn- waking-in?
+  "Is awaiter `id` :waking in the state map `st`?"
+  [st id]
+  (= :waking (get-in st [:awaiters id :status])))
+
 (defn- resume-after!
   "Run `resume!` for `id` in `ms`, on the resume executor: resumes run one at a
    time, so two wakes never take the same last place."
@@ -432,34 +440,48 @@
   "How long a wake that waits for a place rests before it asks again."
   5000)
 
+(defn- record-waiting!
+  "Record that the wake of awaiter `id` waits for `why`. Answers the result, or nil
+   when the awaiter left :waking while the gate was asked."
+  [reg id why]
+  (let [result  {:ok? false :waiting why}
+        [old _] (swap-vals! (:state reg)
+                            #(cond-> % (waking-in? % id) (assoc-in [:resumes id] result)))]
+    (when (waking-in? old id)
+      (when-not (get-in old [:resumes id :waiting])
+        (log/info "await: a wake waits" {:id id :why why}))
+      result)))
+
 (defn- wait-for-place
   "The recorded result of the waking awaiter `a` when it must wait before an
    attempt (hive-mcp.await.wake-gate), else nil. It spends no attempt, however
    long it waits, and asks again in `ask-again-ms`."
   [reg {:keys [id owner] :as a}]
   (when (domain/begin-attempt a (long (:max-attempts reg default-max-attempts)))
-    (when-let [why (wake-gate/why-wait owner)]
-      (when-not (:waiting (resume-result reg id))
-        (log/info "await: a wake waits" {:id id :why why}))
+    (when-let [result (some->> (wake-gate/why-wait owner) (record-waiting! reg id))]
       (resume-after! reg id (:ask-again-ms reg ask-again-ms))
-      (record-result! reg id {:ok? false :waiting why}))))
+      result)))
 
 (defn- claim-attempt!
-  "Claim the next attempt number of the :waking awaiter `id` in one swap and
-   persist the claim BEFORE the attempt runs (review N1). Answers the
-   awaiter as claimed, or nil when it is not :waking or its attempts are
-   spent."
+  "Claim the next attempt number of the :waking awaiter `id` in one swap, which
+   also marks the attempt as in flight, and persist the claim BEFORE the attempt
+   runs (review N1). Answers the awaiter as claimed, or nil when it is not
+   :waking or its attempts are spent."
   [reg id]
   (let [max-n (long (:max-attempts reg default-max-attempts))
         [old new] (swap-vals! (:state reg)
                               (fn [st]
                                 (if-let [a' (some-> (get-in st [:awaiters id])
                                                     (domain/begin-attempt max-n))]
-                                  (assoc-in st [:awaiters id] a')
+                                  (-> (assoc-in st [:awaiters id] a')
+                                      (update-in [:in-flight id] identity))
                                   st)))
         a (get-in new [:awaiters id])]
     (when-not (identical? (get-in old [:awaiters id]) a)
-      (persist! reg)
+      (try (persist! reg)
+           (catch Throwable t
+             (swap! (:state reg) update :in-flight dissoc id)
+             (throw t)))
       a)))
 
 (defn- call-resumer
@@ -483,49 +505,67 @@
         (log/warn e "await: resumer failed" {:id id :owner (:owner a)})
         {:ok? false :error (.getMessage e) :data (ex-data e)}))))
 
+(defn- end-attempt-in
+  "Pure over the state map: `st` after the attempt in flight on awaiter `id` ended
+   with `result`. A success wakes the awaiter. A failure does too when somebody
+   resumed the run by hand meanwhile (`supersede!`), with that ling as its
+   successor. An awaiter that left :waking during the attempt keeps its status."
+  [st id {:keys [ok? value]}]
+  (let [by-hand   (get-in st [:in-flight id])
+        successor (if ok? (some-> (get value :spawned) str) by-hand)]
+    (cond-> (update st :in-flight dissoc id)
+      (and (or ok? by-hand) (waking-in? st id))
+      (-> (update-in [:awaiters id] domain/mark-woken successor)
+          (update :resumers dissoc id)))))
+
+(defn- finish-attempt!
+  "Apply `result`, the outcome of the attempt claimed as awaiter `a`: end the wait
+   (`end-attempt-in`) and hand its successor the dispatches it does not know yet,
+   or schedule the next attempt while some remain. Answers `result`."
+  [reg {:keys [id attempt forwarded]} {:keys [ok?] :as result}]
+  (let [[old new] (swap-vals! (:state reg) end-attempt-in id result)
+        ended     (get-in new [:awaiters id])
+        give-up?  (>= (long attempt) (long (:max-attempts reg default-max-attempts)))]
+    (when (and (waking-in? old id) (not (waking-in? new id)))
+      (persist! reg)
+      (when-let [successor (:successor ended)]
+        ;; the prompt of an attempt that worked carried those kept before it
+        (redeliver-late! id successor (drop (if ok? (count forwarded) 0) (:forwarded ended)))))
+    (record-result! reg id (cond-> result (not ok?) (assoc :give-up? give-up?)))
+    (cond
+      ok? nil
+
+      (not (waking-in? @(:state reg) id))
+      (log/info "await: awaiter left :waking during its resume; no re-drive" {:id id})
+
+      give-up?
+      (log/error "await: wake could not be delivered; leaving it :waking for a human"
+                 {:id id :attempt attempt :error (:error result)})
+
+      :else (redrive! reg id))
+    result))
+
+(defn- no-attempt!
+  "The answer for awaiter `id` when no attempt may run: the recorded result, or why
+   there is none."
+  [reg id]
+  (let [a (lookup reg id)]
+    (or (resume-result reg id)
+        (when (domain/waking? a)
+          (log/error "await: attempts were spent before this restart; leaving it :waking for a human"
+                     {:id id :attempt (:attempt a)})
+          (record-result! reg id {:ok? false :give-up? true :attempt (:attempt a)
+                                  :error "attempts spent before this restart; left :waking for a human"}))
+        {:ok? false :error "not waking"})))
+
 (defn- attempt!
-  "Claim and run one attempt of awaiter `id`; `a0` is the awaiter as it was
-   looked up. See `resume!`."
-  [reg id a0]
+  "Claim and run one attempt of awaiter `id`. See `resume!`."
+  [reg id]
   (if-let [a (claim-attempt! reg id)]
-    (let [attempt (:attempt a)
-          result  (assoc (call-resumer reg id a) :attempt attempt)
-          _       (observe! reg a result)
-          still?  (fn [st] (domain/waking? (get-in st [:awaiters id])))]
-      (if (:ok? result)
-        (let [successor (some-> (get-in result [:value :spawned]) str)
-              [old _] (swap-vals! (:state reg)
-                                  #(if (still? %)
-                                     (-> % (update-in [:awaiters id] domain/mark-woken successor)
-                                         (update :resumers dissoc id))
-                                     %))]
-          (when (still? old)
-            (persist! reg)
-            ;; a dispatch recorded after the prompt was built is not in it
-            (when successor
-              (redeliver-late! id successor
-                               (drop (count (:forwarded a))
-                                     (get-in old [:awaiters id :forwarded])))))
-          (record-result! reg id result))
-        (let [give-up? (>= (long attempt) (long (:max-attempts reg default-max-attempts)))]
-          (record-result! reg id (assoc result :give-up? give-up?))
-          (cond
-            (not (still? @(:state reg)))
-            (log/info "await: awaiter left :waking during its resume; no re-drive" {:id id})
-
-            give-up?
-            (log/error "await: wake could not be delivered; leaving it :waking for a human"
-                       {:id id :attempt attempt :error (:error result)})
-
-            :else (redrive! reg id))
-          result)))
-    (if (domain/waking? a0)
-      (or (resume-result reg id)
-          (do (log/error "await: attempts were spent before this restart; leaving it :waking for a human"
-                         {:id id :attempt (:attempt a0)})
-              (record-result! reg id {:ok? false :give-up? true :attempt (:attempt a0)
-                                      :error "attempts spent before this restart; left :waking for a human"})))
-      (or (resume-result reg id) {:ok? false :error "not waking"}))))
+    (let [result (assoc (call-resumer reg id a) :attempt (:attempt a))]
+      (observe! reg a result)
+      (finish-attempt! reg a result))
+    (no-attempt! reg id)))
 
 (defn resume!
   "Run ONE attempt of the waking awaiter's resumer, off the deadline thread.
@@ -550,7 +590,7 @@
   (let [id (str id)]
     (when-let [a0 (lookup reg id)]
       (or (wait-for-place reg a0)
-          (attempt! reg id a0)))))
+          (attempt! reg id)))))
 
 (m/=> resume! [:=> [:cat Registry domain/AwaiterId] [:maybe ResumeResult]])
 
@@ -885,29 +925,44 @@
 
 (m/=> cancel! [:=> [:cat Registry domain/AwaiterId] [:maybe domain/Awaiter]])
 
+(defn- continues?
+  "Can awaiter `a` still start a successor of the parked run `run-id`?"
+  [a run-id]
+  (and (contains? #{:armed :waking} (:status a))
+       (= run-id (some-> (get-in a [:owner :run-id]) str))))
+
+(defn- supersede-in
+  "Pure over the state map: `st` after somebody resumed the run `run-id` by hand as
+   the ling `successor`. The awaiters of the run are woken by that ling. One whose
+   attempt is in flight keeps its status; the ling is noted for the case that the
+   attempt fails (`end-attempt-in`)."
+  [st run-id successor]
+  (reduce (fn [st id]
+            (if (contains? (:in-flight st) id)
+              (assoc-in st [:in-flight id] successor)
+              (-> (update-in st [:awaiters id] domain/mark-woken successor)
+                  (update :resumers dissoc id)
+                  (update :resumes dissoc id))))
+          st
+          (for [[id a] (:awaiters st) :when (continues? a run-id)] id)))
+
 (defn supersede!
   "End the wait of the parked run `run-id`, which somebody resumed by hand as
-   the ling `successor`: its :armed awaiters are recorded as woken by that
-   ling, their sources and timers are released, and the dispatches they kept
-   go to it. Without this the awaiter would wake later and start a second
-   successor of the same run. A :waking awaiter is left alone, its own resume
-   is under way. Answers the ids that were superseded."
+   the ling `successor`: its awaiters are recorded as woken by that ling, their
+   sources and timers are released, and the dispatches they kept go to it.
+   Without this the awaiter would wake later and start a second successor of the
+   same run. A wake that waits for a place, rests between two attempts or has
+   given up is ended too. Only an attempt that runs right now is left alone, and
+   when it fails no other follows. Answers the ids that were superseded."
   [reg run-id successor]
-  (let [run-id (str run-id)
-        parked? (fn [a] (and (domain/armed? a)
-                             (= run-id (some-> (get-in a [:owner :run-id]) str))))
-        [old _] (swap-vals! (:state reg) update :awaiters
-                            (fn [as]
-                              (reduce-kv (fn [m id a]
-                                           (assoc m id (if (parked? a)
-                                                         (domain/mark-woken a successor)
-                                                         a)))
-                                         {} as)))
-        gone    (filterv parked? (vals (:awaiters old)))]
+  (let [run-id    (str run-id)
+        [old new] (swap-vals! (:state reg) supersede-in run-id successor)
+        gone      (filterv #(and (continues? % run-id)
+                                 (= :woken (get-in new [:awaiters (:id %) :status])))
+                           (vals (:awaiters old)))]
     (when (seq gone) (persist! reg))
     (mapv (fn [{:keys [id forwarded]}]
             (release! reg id)
-            (swap! (:state reg) update :resumers dissoc id)
             (redeliver-late! id successor forwarded)
             id)
           gone)))

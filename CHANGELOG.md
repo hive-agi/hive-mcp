@@ -101,6 +101,10 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   registers one, whether it may start its successor now. A wake that has to wait
   spends no attempt, says under `waiting` in `await list` what it waits for, and
   asks again until it may go.
+- Resuming a run by hand also ends a wake of that run that waits for a place,
+  rests between two attempts or has given up. When an attempt is under way at
+  that moment and fails, no other follows. Each of them used to start a second
+  successor later, or to stay in `await list` for good.
 - The successor of a parked run takes over the kanban card that run holds. A
   spawn that only carries a successor's name does not.
 - Inbox mail stays pending when its block does not fit a tool answer. An
