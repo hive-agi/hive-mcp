@@ -136,7 +136,11 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   confirmed" with the reason the store gave, for the tags of a duplicate `add`
   too, which was reported as stored.
 - `memory expire` removed the KG edges first and reported a deletion the store
-  had refused. The edges now go only after the store confirmed the deletion.
+  had refused. The edges now go only after the store confirmed the deletion. An
+  entry that is gone when read again counts as deleted, and edges the graph did
+  not remove are named under `kg_edges_error`.
+- `memory add` whose duplicate lookup failed says that it wrote nothing. It took
+  the failure for an existing entry.
 - A catchup block that is moved out of the answer to stay under the byte budget
   keeps its `ask` line in the answer. The block of emerged memories was moved
   out in 123 of 152 sessions, and 31 of those still named what was waiting.

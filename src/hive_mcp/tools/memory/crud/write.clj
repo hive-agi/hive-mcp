@@ -35,6 +35,7 @@
             [hive-mcp.resilience.swallow :as swallow]
             [hive-dsl.result :as r]
             [hive-mcp.tools.memory.card-boundary :as card]
+            [hive-mcp.tools.memory.read-outcome :as read-outcome]
             [hive-mcp.tools.memory.evidence-provenance :as provenance]))
 
 (def ^:const ^:private memory-write-timeout-ms
@@ -902,7 +903,14 @@
                                     (or (when reserved_id
                                           (mem-proto/get-entry store reserved_id))
                                         (mem-proto/find-duplicate store type content-hash
-                                                                  {:project-id project-id}))))]
+                                                                  {:project-id project-id}))))
+            ;; A failure map is not an entry: taken for one, the add would
+            ;; answer that this content is already stored.
+            _ (when-let [cause (read-outcome/entry-read-failure existing)]
+                (throw (ex-info (str "This add wrote nothing: the lookup for an entry with this"
+                                     " content failed (" cause "). Repeat it when the store answers."
+                                     (reserved-id-note reserved_id))
+                                {:type :dedup-lookup-failed})))]
         (if existing
           (let [stored-retry? (and kanban-create? reserved_id (= (:id existing) reserved_id))
                 _ (when-not stored-retry?

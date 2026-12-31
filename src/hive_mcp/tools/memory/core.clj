@@ -62,14 +62,18 @@
   `(call-with-entry-lock ~id (fn [] ~@body)))
 
 (defn- shows-write?
-  "True when ENTRY, a fresh read, carries every field of UPDATES. Tags compare
-   as sets and no expiry equals a blank one: a store keeps neither as sent."
+  "True when ENTRY, a fresh read, carries every field of UPDATES. Stores do not
+   keep a field as sent: tags compare as sets, a duration reads back as a
+   keyword or a string, no expiry equals a blank one, and a store without a
+   column for the time of the last access reads none."
   [entry updates]
   (every? (fn [[k v]]
             (let [now (get entry k)]
               (case k
-                :tags    (= (set v) (set now))
-                :expires (= (str v) (str now))
+                :tags          (= (set v) (set now))
+                :duration      (= (some-> v name) (some-> now name))
+                :expires       (= (str v) (str now))
+                :last-accessed (or (nil? now) (= v now))
                 (= v now))))
           updates))
 

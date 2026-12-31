@@ -221,19 +221,72 @@
           (is (= [:deleted] (map :op (announced #(lifecycle/handle-expire {:id "e1"})))))
           (is (= ["e1"] @cleaned)))))))
 
+(defn- deleting-store
+  "A store that reads the entry in the atom `state`, drops it on a delete, and
+   then answers `answer`."
+  [state answer]
+  (reify proto/IMemoryStore
+    (connected? [_] true)
+    (get-entry [_ _] @state)
+    (delete-entry! [_ _] (reset! state nil) answer)))
+
+(defn- expire-with
+  "The answer of `memory expire` over a `deleting-store`, read as JSON, and the
+   writes it announced."
+  [answer]
+  (isolation/with-restored-store-registry
+    (fn []
+      (proto/set-store! (deleting-store (atom (entry)) answer))
+      (let [said (atom nil)
+            seen (announced #(reset! said (lifecycle/handle-expire {:id "e1"})))]
+        (is (not (:isError @said)))
+        [(json/read-str (:text @said) :key-fn keyword) (map :op seen)]))))
+
+(deftest a-deletion-that-landed-is-never-an-error
+  (testing "the store's answer was lost, and the entry is gone when read again"
+    (with-redefs [kg-edges/remove-edges-for-node! (constantly 2)]
+      (is (= [{:expired "e1" :kg_edges_removed 2} [:deleted]] (expire-with outage)))))
+  (testing "the graph failed after the entry was deleted"
+    (with-redefs [kg-edges/remove-edges-for-node! (fn [_] (throw (ex-info "graph is down" {})))]
+      (is (= [{:expired "e1" :kg_edges_removed 0 :kg_edges_error "graph is down"} [:deleted]]
+             (expire-with true))))))
+
+(deftest an-add-whose-duplicate-lookup-failed-stores-and-claims-nothing
+  (with-refusing-store outage outage
+    (fn [asked]
+      (let [answer (atom nil)
+            seen   (announced #(reset! answer (write/handle-add {:type "note" :content "body"})))]
+        (is (:isError @answer))
+        (is (str/includes? (str (:text @answer)) "This add wrote nothing"))
+        (is (str/includes? (str (:text @answer)) "connection refused"))
+        (is (not (str/includes? (str (:text @answer)) "already stored")))
+        (is (= [] seen))
+        (is (zero? @asked))))))
+
+(defn- read-as-columns
+  "ENTRY as a store with typed columns reads it back: the duration is a
+   keyword, a blank expiry is none, and there is no column for the last
+   access."
+  [entry]
+  (some-> entry
+          (dissoc :last-accessed)
+          (update :duration keyword)
+          (update :expires not-empty)))
+
 (defn- late-store
   "`store`, which saves every update and then answers `answer`, like a store
-   whose reply was lost."
+   whose reply was lost. An entry reads back through `read-as-columns`."
   [store answer]
   (reify proto/IMemoryStore
     (connected? [_] true)
-    (get-entry [_ id] (proto/get-entry store id))
+    (get-entry [_ id] (read-as-columns (proto/get-entry store id)))
     (find-duplicate [_ _ _ _] (proto/get-entry store "e1"))
     (update-entry! [_ id updates] (proto/update-entry! store id updates) answer)))
 
 (deftest a-write-that-landed-behind-a-failed-answer-is-a-write
   (doseq [[label f] [["tags" #(retrieve/handle-update-tags {:id "e1" :add_tags ["x"]})]
                      ["promote" #(lifecycle/handle-promote {:id "e1"})]
+                     ["duration" #(lifecycle/handle-set-duration {:id "e1" :duration "permanent"})]
                      ["access" #(analytics/handle-log-access {:id "e1"})]
                      ["feedback" #(analytics/handle-feedback {:id "e1" :feedback "helpful"})]
                      ["add of a known content" #(write/handle-add {:type "note" :content "body" :tags ["x"]})]]]

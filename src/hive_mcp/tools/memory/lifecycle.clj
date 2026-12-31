@@ -149,12 +149,30 @@
                                            :kg_edges_removed (or edges-removed 0)
                                            :repaired (or repaired 0)})})))
 
+(defn- remove-edges!
+  "Remove the KG edges of the deleted entry ID. {:removed n}, with :error, the
+   reason as text, when the graph did not take it. The entry is gone by then,
+   so a graph that fails must not turn the deletion into an error."
+  [id]
+  (try
+    {:removed (kg-edges/remove-edges-for-node! id)}
+    (catch Exception e
+      (log/warn e "KG edges of the deleted entry" id "were not removed")
+      {:removed 0 :error (or (ex-message e) (str (class e)))})))
+
+(defn- gone?
+  "True when STORE, asked again, holds no entry ID. A read that failed is no
+   evidence, so it answers false."
+  [store id]
+  (try (nil? (mem-proto/get-entry store id))
+       (catch Exception _ false)))
+
 (defn- expired!
   "Clean up after the deletion of ENTRY, which had the id ID: its KG edges go,
    the deletion is recorded with the full previous state and announced.
-   Answers the MCP response."
+   Answers the MCP response, with :kg_edges_error when the edges stayed."
   [id entry]
-  (let [edges-removed (kg-edges/remove-edges-for-node! id)]
+  (let [{edges-removed :removed edges-error :error} (remove-edges! id)]
     (temporal/record-mutation-silent!
      {:entry-id       id
       :op             :expire
@@ -169,20 +187,21 @@
                                     :project-id  (:project-id entry)})
     (when (pos? edges-removed)
       (log/info "Cleaned up" edges-removed "KG edges for expired entry" id))
-    {:type "text" :text (json/write-str {:expired id
-                                         :kg_edges_removed edges-removed})}))
+    {:type "text" :text (json/write-str (cond-> {:expired id
+                                                 :kg_edges_removed edges-removed}
+                                          edges-error (assoc :kg_edges_error edges-error)))}))
 
 (defn handle-expire
   "Force-expire (delete) a memory entry by ID and clean up its KG edges. A
-   deletion the store did not confirm is an error: the edges stay, and nothing
-   is recorded or announced."
+   deletion the store did not confirm is an error, unless the entry is gone
+   when read again: the edges stay, and nothing is recorded or announced."
   [{:keys [id]}]
   (log/info "mcp-memory-expire:" id)
   (with-entry-lock id
     (with-entry [entry id]
-      (let [deleted (with-resilience
-                      (mem-proto/delete-entry! (mem-proto/get-store) id))]
-        (if (contract/failure? deleted)
+      (let [store   (mem-proto/get-store)
+            deleted (with-resilience (mem-proto/delete-entry! store id))]
+        (if (and (contract/failure? deleted) (not (gone? store id)))
           (mcp-error (write-refusal "Deletion" id deleted))
           (expired! id entry))))))
 
