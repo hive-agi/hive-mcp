@@ -8,10 +8,21 @@
    call must behave exactly as it did before the gate existed. The two
    properties that matter are that a :deny actually prevents execution, and
    that a broken guard cannot brick the server."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.server.routes.middleware :as mw]
             [hive-mcp.context.request :as ctx]))
+
+(use-fixtures :each
+  (fn [f]
+    (ext/deregister! :guard/decide)
+    (mw/reset-guard-floor!)
+    (try (f)
+         (finally (ext/deregister! :guard/decide)
+                  (mw/reset-guard-floor!)))))
 
 (defn- with-seam*
   "Register `f` as the :guard/decide extension for the duration of `body-fn`."
@@ -103,6 +114,62 @@
               "the rule id")
           (is (re-find #"mcp__hive__bash" txt)
               "the tool it refused"))))))
+
+;;; ===========================================================================
+;;; A guard that was there and is gone
+;;; ===========================================================================
+
+(defn- call-after-the-guard-vanished
+  "One call through a floor that has seen a guard and has none now:
+   {:ran [args] :out content}."
+  [tool args]
+  (with-seam* (constantly nil)
+    #((mw/wrap-handler-guard (constantly [{:type "text" :text "ran"}]) "t") {}))
+  (let [calls (atom [])]
+    {:out ((mw/wrap-handler-guard (counting-handler calls) tool) args)
+     :ran @calls}))
+
+(deftest a-guard-that-vanished-refuses-and-counts
+  (let [{:keys [ran out]} (call-after-the-guard-vanished "mcp__hive__bash" {:command "rm -rf build"})]
+    (is (= [] ran) "nobody judged the call, so it does not run")
+    (is (true? (:isError (first out))))
+    (is (re-find #"had a guard and has none now" (text-of out)))
+    (is (re-find #"hot reload" (text-of out)) "the refusal names the way back")
+    (is (= {:seen? true :refused 1 :let-through 0} (mw/guard-floor)))))
+
+(deftest the-way-back-to-the-guard-stays-open
+  (testing "the commands that load the guard again run"
+    (is (= [{:command "reload" :addon "hive.guard"}]
+           (:ran (call-after-the-guard-vanished "hot" {:command "reload" :addon "hive.guard"}))))
+    (is (= {:seen? true :refused 0 :let-through 1} (mw/guard-floor))))
+  (testing "mounting code nobody judged is not the way back"
+    (is (= [] (:ran (call-after-the-guard-vanished "hot" {:command "inject" :dir "/tmp/x"}))))))
+
+(deftest a-guard-that-comes-back-judges-again
+  (call-after-the-guard-vanished "t" {})
+  (with-seam* (constantly {:guard/verdict :allow})
+    (fn []
+      (let [calls (atom [])]
+        ((mw/wrap-handler-guard (counting-handler calls) "t") {:x 1})
+        (is (= [{:x 1}] @calls))))))
+
+(def ^:private gen-tool (gen/elements ["hot" "bash" "memory" "mcp__hive__hot"]))
+
+(def ^:private gen-args
+  (gen/one-of [(gen/return nil)
+               (gen/fmap #(hash-map :command %)
+                         (gen/one-of [(gen/elements (sort mw/guard-recovery-commands))
+                                      (gen/elements ["inject" "eject" "core-reload" "" nil])
+                                      gen/string-alphanumeric]))]))
+
+(defspec a-missing-guard-lets-only-the-way-back-through 200
+  (prop/for-all [seen? gen/boolean, tool gen-tool, args gen-args]
+    (let [d (mw/missing-guard-decision seen? tool args)
+          way-back? (and (= "hot" tool) (contains? mw/guard-recovery-commands (:command args)))]
+      (cond
+        (not seen?) (nil? d)
+        way-back?   (= :allow (:guard/verdict d))
+        :else       (and (= :deny (:guard/verdict d)) (string? (:guard/reason d)))))))
 
 ;;; ===========================================================================
 ;;; Warn — advisory, never silent

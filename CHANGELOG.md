@@ -98,6 +98,16 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   the dispatches it kept. The awaiter used to wake later and start a second
   successor. A dispatch to a ling resumed under its own name is delivered.
 - `hivemind ask help` lists `timeout_ms` and its default.
+- While the guard addon was remounted, the `:guard/decide` hook was taken away
+  before the new guard was up, and each call that arrived in between ran
+  unjudged. The hook now stays registered until the next mount replaces it
+  (`addons.core/kept-hook-keys`), so the previous guard answers during a remount
+  and after one that failed. A server that had a guard and finds none refuses
+  the call, names the way back and counts it
+  (`server.routes.middleware/guard-floor`); only the `hot` commands that read or
+  reload addons still run. A server that never had a guard behaves as before.
+  Ejecting the guard addon therefore no longer switches the guard off: its last
+  guard judges until the process ends.
 - The launcher's supervisor (`bin/hive-mcp`) starts the server again after a
   native crash (exit 134 or 139), as it does after an OOM death, and within
   the same restart budget. (kanban 20261123192927-04283564)
