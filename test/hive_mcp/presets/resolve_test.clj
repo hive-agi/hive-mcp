@@ -193,11 +193,32 @@
     (doseq [[k n] sizes]
       (is (< 0 n 5000) (str k " sends " n " characters of preset")))
     (testing "the exact sizes, so a text change shows up here"
-      (is (= {:forge-strike-default 3525
-              :dag-default 2793
-              :direct-ling 2793
-              :direct-ling-reviewer 3567}
+      (is (= {:forge-strike-default 3726
+              :dag-default 2994
+              :direct-ling 2994
+              :direct-ling-reviewer 4191}
              sizes)))))
+
+(def ^:private five-proofs
+  "What a ling has to prove and its reviewer has to check, each named in the
+   preset text the two are handed."
+  ["production caller" "full repo gate" "real entry" "live entries"
+   "one named mutation per new test" "requiring-resolve"])
+
+(deftest a-headless-ling-and-its-reviewer-are-told-to-prove-five-things
+  (testing "read the way a spawn reads them: resolve-presets over the bundled presets"
+    (doseq [preset ["ling" "reviewer"]]
+      (with-dir {}
+        (fn [cfg]
+          (let [text (:content (pr/resolve-presets (pr/fs-reader cfg) [preset] true))]
+            (is (string? text) (str preset " resolved to nothing"))
+            (doseq [proof five-proofs]
+              (is (str/includes? (str/lower-case (or text "")) proof)
+                  (str preset " does not demand: " proof))))))))
+  (testing "ling-worker names the same five"
+    (let [text (str/lower-case (bundled "ling-worker.md"))]
+      (doseq [proof five-proofs]
+        (is (str/includes? text proof) (str "ling-worker does not demand: " proof))))))
 
 (deftest the-bundled-headless-texts-keep-their-caps-and-speak-to-a-headless-ling
   (let [texts {"ling.headless.md" 3000 "reviewer.headless.md" 1200
