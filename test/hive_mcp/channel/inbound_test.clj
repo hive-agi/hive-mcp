@@ -12,16 +12,16 @@
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
 
 (deftest reads-the-answer-off-an-emacs-message
-  (testing "keyword keys, as the WebSocket channel parses JSON"
-    (is (= ["ask-1" "use v2, keep a v1 view" "human"]
+  (testing "keyword keys, as the WebSocket channel parses JSON; `by` is not read"
+    (is (= ["ask-1" "use v2, keep a v1 view"]
            (inbound/hivemind-response {:type "hivemind-response" :ask-id "ask-1"
                                        :decision "use v2, keep a v1 view" :by "human"}))))
   (testing "string keys, as the bencode channel keeps them"
-    (is (= ["ask-1" "yes" "human"]
+    (is (= ["ask-1" "yes"]
            (inbound/hivemind-response {"type" "hivemind-response" "ask-id" "ask-1"
                                        "answer" "yes"}))))
-  (testing "answer wins over decision; by defaults to human"
-    (is (= ["a" "typed" "human"]
+  (testing "answer wins over decision"
+    (is (= ["a" "typed"]
            (inbound/hivemind-response {:type "hivemind-response" :ask-id "a"
                                        :answer "typed" :decision "old"})))))
 
@@ -38,7 +38,7 @@
       (is (true? (inbound/handle-client-message!
                   {:type "hivemind-response" :ask-id "ask-7" :decision "go ahead"} "ws-1")))
       (is (nil? (inbound/handle-client-message! {:type "ping"} "ws-1")))
-      (is (= [["ask-7" "go ahead" :by "human"]] (vec @calls))))))
+      (is (= [["ask-7" "go ahead" :by "client:ws-1"]] (vec @calls))))))
 
 (deftest a-failing-delivery-never-throws
   (with-redefs [messaging/respond-ask! (fn [& _] (throw (Exception. "boom")))]
@@ -46,5 +46,5 @@
                {:type "hivemind-response" :ask-id "a" :decision "x"} "ws-1")))))
 
 (deftest the-channel-starts-with-the-inbound-handler
-  (is (= inbound/handle-client-message! (:on-message (ws-channel/channel-opts 9999))))
+  (is (= #'inbound/handle-client-message! (:on-message (ws-channel/channel-opts 9999))))
   (is (= 9999 (:port (ws-channel/channel-opts 9999)))))

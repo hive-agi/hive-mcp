@@ -88,7 +88,7 @@
         emitted (atom [])
         ports   (fn [decision]
                   {:ask!  (fn [agent q opts] (swap! asked conj [agent opts (boolean (re-find #"TIER" q))])
-                            {:decision decision})
+                            {:decision decision :human-surface? true})
                    :emit! (fn [t data] (swap! emitted conj [t (:tier data) (:tool data)]))})]
     (is (= {:approved true :tier :tier-2 :reviewer :coordinator :reason nil}
            (perm/escalate! "ling-1" "file_edit" {"file_path" "src/core.clj" "new_string" "x"}

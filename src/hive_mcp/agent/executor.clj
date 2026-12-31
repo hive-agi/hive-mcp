@@ -34,13 +34,14 @@
        (not (contains? (set perms) :auto-approve))))
 
 (defn request-approval!
-  "Request human approval via hivemind channel."
+  "Request human approval through a hivemind ask. True only for a yes given on
+   a human surface (`permissions/human-chose?`)."
   [agent-id tool-name arguments]
   (let [question (format "Agent %s wants to call %s with:\n%s\n\nApprove?"
                          agent-id tool-name (json/write-str arguments))
         response (hivemind/ask! agent-id question ["yes" "no"]
                                 :timeout-ms 60000)]
-    (= "yes" (:decision response))))
+    (permissions/human-chose? response "yes")))
 
 (defn- grant-refusal
   "The grant gate on the delegation path (headless lings call raw handlers
