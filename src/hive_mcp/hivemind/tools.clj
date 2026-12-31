@@ -106,6 +106,14 @@
 
 (m/=> shape-status [:=> [:cat :map :map] :map])
 
+(defn answer-ask!
+  "Answer the pending ask `ask_id` as the caller of the request in flight,
+   read from the request context. Returns true when the ask was pending."
+  [{:keys [ask_id answer decision]}]
+  (messaging/respond-ask! ask_id (or answer decision) :by (ctx/current-caller-id)))
+
+(m/=> answer-ask! [:=> [:cat :map] :any])
+
 (def tools
   [{:name "hivemind_shout"
     :description "Send a message into the swarm.
@@ -314,6 +322,7 @@ The env var fallback reads from MCP server process, NOT your ling process!"
                              {:answer (:answer result (:decision result))
                               :decision (:decision result)
                               :by (:by result)
+                              :human-surface? (true? (:human-surface? result))
                               :directory effective-dir
                               :project-id effective-project-id}))})))}
 
@@ -361,14 +370,13 @@ the same answer. The first answer wins; a second one is refused."
                                "decision" {:type "string"
                                            :description "Alias of answer, kept for existing callers"}}
                   :required ["ask_id"]}
-    :handler (fn [{:keys [ask_id answer decision]}]
-               (let [reply (or answer decision)]
-                 {:type "text"
-                  :text (json/write-str
-                         (cond
-                           (str/blank? reply) {:error "answer is required"}
-                           (messaging/respond-ask! ask_id reply) {:success true}
-                           :else {:error "No pending ask with that ID"}))}))}
+    :handler (fn [{:keys [answer decision] :as args}]
+               {:type "text"
+                :text (json/write-str
+                       (cond
+                         (str/blank? (or answer decision)) {:error "answer is required"}
+                         (answer-ask! args) {:success true}
+                         :else {:error "No pending ask with that ID"}))})}
 
    {:name "hivemind_messages"
     :description "Get recent messages from a specific agent.
