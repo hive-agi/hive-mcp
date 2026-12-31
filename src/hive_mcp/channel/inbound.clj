@@ -33,32 +33,33 @@
    [:map-of [:or :keyword :string] :any]])
 
 (def AskAnswer
-  "[ask-id answer by], each non-blank."
-  [:tuple [:string {:min 1}] [:string {:min 1}] [:string {:min 1}]])
+  "[ask-id answer], each non-blank."
+  [:tuple [:string {:min 1}] [:string {:min 1}]])
 
 (defn hivemind-response
-  "Pure: [ask-id answer by] for a client's hivemind-response message, or nil
-   when `msg` is not one or carries no answer."
+  "Pure: [ask-id answer] for a client's hivemind-response message, or nil when
+   `msg` is not one or carries no answer. The message's `by` is not read: an
+   answer is recorded under its connection."
   [msg]
   (when (and (map? msg) (= "hivemind-response" (field msg "type")))
     (let [ask-id (field msg "ask-id")
-          answer (or (field msg "answer") (field msg "decision"))
-          by (field msg "by")]
+          answer (or (field msg "answer") (field msg "decision"))]
       (when (and (string? ask-id) (not (str/blank? ask-id))
                  (string? answer) (not (str/blank? answer)))
-        [ask-id answer (if (str/blank? by) "human" by)]))))
+        [ask-id answer]))))
 
 (m/=> hivemind-response [:=> [:cat ClientMessage] [:maybe AskAnswer]])
 
 (defn handle-client-message!
   "The WebSocket channel's :on-message: deliver a client's answer to the
-   pending ask it names. Other messages are logged and ignored. Never
-   throws: a bad message must not close the client's socket."
+   pending ask it names, as `client:<client-id>`. Other messages are logged
+   and ignored. Never throws: a bad message must not close the client's
+   socket."
   [msg client-id]
   (try
-    (if-let [[ask-id answer by] (hivemind-response msg)]
+    (if-let [[ask-id answer] (hivemind-response msg)]
       (let [respond! (requiring-resolve 'hive-mcp.hivemind.messaging/respond-ask!)
-            delivered? (respond! ask-id answer :by by)]
+            delivered? (respond! ask-id answer :by (str "client:" client-id))]
         (log/info "Client" client-id "answered ask" ask-id
                   (if delivered? "(delivered)" "(no such pending ask)"))
         delivered?)

@@ -69,8 +69,15 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 - The shipped skills kanban-and-memory and tools-tour say how to write, link
   and read memory: one subject per entry, which relation means what, how to
   record a fact that changed, and what to check before believing an entry.
+- The answer of `hivemind ask` carries `human-surface?`: true when the answer
+  came from a popup on a human surface.
 
 ### Changed
+
+- The `by` in the answer of `hivemind ask` names the responder: the request
+  caller for `hivemind respond`, `client:<id>` for a WebSocket client.
+- Tier 3 escalation and the executor's approval prompt take an approval only
+  from an answer with `human-surface?` true.
 
 - The embedding-space id no longer depends on `embeddings.query-template`: a
   query template changes no stored vector. Ids of stamped collections stay.
