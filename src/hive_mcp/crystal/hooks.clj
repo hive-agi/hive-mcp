@@ -165,6 +165,10 @@
 (defn- on-session-end
   "Handler for session-end event.
 
+   It fires only when the process ends (JVM shutdown, or the halt of the hooks
+   system), so it names no :lineage and takes what every session of the project
+   left behind.
+
    This is the LIVE wrap path. It resolves the SessionRef this process runs as
    and hands it to the harvest, so the wrap reads only the rows it owns; then it
    clears EXACTLY the ids it harvested. Before that pairing, the first wrap on a
