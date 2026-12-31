@@ -83,6 +83,12 @@
                       ["code carto auto directory=<your worktree>" "code carto impact"
                        "`target-not-indexed` is not proof that there is nothing to test"])))))
 
+(deftest the-paragraph-tells-a-sandboxed-ling-what-works-there
+  (doseq [s ["If your tools are sandboxed, `carto auto` and `carto run-tests` are refused"
+             "`clojure_eval` (cljw)" "let CI run your tests on the pull request"
+             "say which ones you did not run yourself"]]
+    (is (str/includes? tb/paragraph s) s)))
+
 (deftest a-spawned-ling-without-a-preset-gets-it
   (let [render (fn [cwd] (#'spawn/enrich-task {:task "Fix the bug." :cwd cwd :presets []}))]
     (testing "a Clojure project"

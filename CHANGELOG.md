@@ -81,6 +81,10 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Changed
 
+- The text of the spawn parameter `sandbox` and the Tests paragraph of a
+  spawned ling describe the sandbox as hive-agent has it now: on by default,
+  hive tools included, `carto auto` and `carto run-tests` refused.
+
 - The `by` in the answer of `hivemind ask` names the responder: the request
   caller for `hivemind respond`, `client:<id>` for a WebSocket client.
 - Tier 3 escalation and the executor's approval prompt take an approval only
