@@ -60,6 +60,21 @@ silently needs one.
 - **Check before you spawn.** Run the spawn first as a dry run (`agent spawn` with `dry_run`, the preflight HIVE-FB-2 adds). It answers the backend, provider and model the spawn would get, and why, without starting anything. Without dry_run, use `config doctor`.
 - **Never print a secret.** `config get` and `config doctor` report a credential's source, never its value; keep it that way.
 
+## Changing config while hive runs
+
+- `config set` writes the value to the running config and to the file. Code that reads its config on each call uses it at once.
+- **A hand edit of the file does nothing until `config reload`.** Nothing watches the file.
+- The parts below are built at boot and keep their old config until they are rebuilt. `config reload` rebuilds those whose keys differ between the running config and the file, and reports it under `rewire` (`changed`, `ran`, `failed`). `config set` rebuilds nothing, and a reload after it finds no difference. So change these keys in the file, then reload. A rebuild can disturb live sessions: ask the operator first.
+- Check the effect, not only the value: `config get` shows the value, `agent spawn` with `dry_run` shows what a spawn resolves to.
+- With the hive-knowledge addon, wraps and catchup synthesis use `[:models :synthesis]` on the provider `[:models :synthesis-backend]`, then the `<provider>:<model>` entries of `[:models :synthesis-fallback-models]` in order. Keep them off the account your lings use: one rate limit then does not stop both.
+
+| Built at boot | Keys it reads |
+|---|---|
+| embeddings | `[:embeddings]`, `[:embedder]`, `[:services :chroma]`, `[:services :ollama]`, `[:secrets :openrouter-api-key]` |
+| memory-store | `[:memory]`, `[:services :memory-store]`, `[:services :milvus]`, `[:services :vector-store]`, `[:addons]` |
+| redecorate | `[:services :seal]` |
+| transports | `[:transports]` |
+
 ## By role
 
 **Operator (configure).** Edit `~/.config/hive-mcp/config.edn` with `config set`, check it with `config validate`, then `config doctor`. The keys that decide a spawn: `[:ling :default-spawn-mode]`, `[:headless :default-backend]`, `[:ling :tiers]`, `[:transports :spawn :chain]`. Credentials go under `[:secrets]` (prefer `pass:<path>`) or in env vars; providers under `[:llm-providers]`.

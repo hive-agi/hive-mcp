@@ -22,7 +22,8 @@
             [hive-mcp.config.doctor :as doctor]
             [hive-mcp.config.merge :as merge]
             [hive-spi.swarm.spawn-modes :as modes]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.server.config-reload :as config-reload]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -41,7 +42,7 @@
 
 (def named-verbs
   "Every [tool verb] the prose names. Each must be in that tool's schema."
-  [["config" "doctor"] ["config" "get"] ["config" "set"] ["config" "validate"]
+  [["config" "doctor"] ["config" "get"] ["config" "set"] ["config" "reload"] ["config" "validate"]
    ["workflow" "catchup"] ["workflow" "wrap"]
    ["agent" "spawn"] ["agent" "status"] ["agent" "collect"]
    ["git" "commit"] ["git" "push"] ["magit" "commit"]])
@@ -144,6 +145,17 @@
      "- **Review before land.** A ling's branch is a proposal. The coordinator reviews the diff and the tests, then lands it. A ling never pushes to a shared branch.\n"
      "- **Check before you spawn.** Run the spawn first as a dry run (" (code "agent spawn") " with " (code "dry_run") ", the preflight HIVE-FB-2 adds). It answers the backend, provider and model the spawn would get, and why, without starting anything. Without dry_run, use " (code "config doctor") ".\n"
      "- **Never print a secret.** " (code "config get") " and " (code "config doctor") " report a credential's source, never its value; keep it that way.\n\n"
+     "## Changing config while hive runs\n\n"
+     "- " (code "config set") " writes the value to the running config and to the file. Code that reads its config on each call uses it at once.\n"
+     "- **A hand edit of the file does nothing until " (code "config reload") ".** Nothing watches the file.\n"
+     "- The parts below are built at boot and keep their old config until they are rebuilt. " (code "config reload") " rebuilds those whose keys differ between the running config and the file, and reports it under " (code "rewire") " (" (str/join ", " (map code ["changed" "ran" "failed"])) "). "
+     (code "config set") " rebuilds nothing, and a reload after it finds no difference. So change these keys in the file, then reload. A rebuild can disturb live sessions: ask the operator first.\n"
+     "- Check the effect, not only the value: " (code "config get") " shows the value, " (code "agent spawn") " with " (code "dry_run") " shows what a spawn resolves to.\n"
+     "- With the hive-knowledge addon, wraps and catchup synthesis use " (path [:models :synthesis]) " on the provider " (path [:models :synthesis-backend]) ", then the " (code "<provider>:<model>") " entries of " (path [:models :synthesis-fallback-models]) " in order. Keep them off the account your lings use: one rate limit then does not stop both.\n\n"
+     (table ["Built at boot" "Keys it reads"]
+            (for [{:keys [step paths]} config-reload/steps]
+              [(name step) (str/join ", " (map path paths))]))
+     "\n\n"
      "## By role\n\n"
      "**Operator (configure).** Edit " (code "~/.config/hive-mcp/config.edn") " with " (code "config set") ", check it with " (code "config validate") ", then " (code "config doctor") ". "
      "The keys that decide a spawn: " (str/join ", " (map path (vals (select-keys cp [:ling-default-spawn-mode :headless-default-backend :tiers :spawn-chain])))) ". "
