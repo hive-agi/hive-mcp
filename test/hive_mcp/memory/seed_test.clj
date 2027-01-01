@@ -32,7 +32,7 @@
 
 (def ^:private skill-names
   #{"hive-getting-started" "tools-tour" "carto-editing" "repl-and-ports" "git-and-shipping"
-    "kanban-and-memory" "swarm-and-lings" "guards"})
+    "kanban-and-memory" "memory-sharing" "swarm-and-lings" "guards"})
 
 (defn- shipped
   "The pack exactly as shipped: no seed-maps.edn overlay, whatever this
@@ -62,7 +62,7 @@
 (deftest the-shipped-pack-is-well-formed
   (let [p (shipped)]
     (is (m/validate pack/Pack p) (pr-str (m/explain pack/Pack p)))
-    (is (= skill-names (set (map :skill/name (:pack/skills p)))) "getting started plus the seven core areas")
+    (is (= skill-names (set (map :skill/name (:pack/skills p)))) "getting started plus the eight core areas")
     (doseq [{:skill/keys [name primer body memory]} (:pack/skills p)]
       (testing name
         (is (and primer (<= (count primer) pack/max-primer-chars)) "a primer line within the budget")
@@ -172,7 +172,7 @@
         [kg edges] (mem-kg)
         r          (seed/seed! store (shipped) kg {:dry-run? true})]
     (is (:dry-run? r))
-    (is (= 9 (count (:created r))) "it reports what it would create: the hub and eight skills")
+    (is (= 10 (count (:created r))) "it reports what it would create: the hub and nine skills")
     (is (nil? (ports/get-entry store "seed-hive-tools-tour")))
     (is (empty? @edges))))
 
@@ -310,7 +310,7 @@
       (let [s (seed/seed-state (stub/create-store) p)]
         (is (= :not-seeded (:state s)))
         (is (= "memory seed" (:fix s)))
-        (is (= 9 (count (:missing s))))))
+        (is (= 10 (count (:missing s))))))
     (testing "a seeded store is seeded, and reading it writes nothing"
       (let [store (stub/create-store)]
         (seed/seed! store p nil {})

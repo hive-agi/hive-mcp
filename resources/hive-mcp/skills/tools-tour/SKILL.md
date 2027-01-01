@@ -23,6 +23,7 @@ lists its verbs; `<verb> help` lists one verb's params.
 | Git, pull requests, landing | the `git` tool (skill git-and-shipping) |
 | Track a task | `project kanban ...` (skill kanban-and-memory) |
 | Remember something | `memory add` linked to a hub (below) |
+| Share entries with another person, or open what they sent | `memory share ...` (skill memory-sharing) |
 | Run other agents | `swarm`, `ling-wave` (skill swarm-and-lings) |
 | Why was my call refused | the guard reason names a rule id (skill guards) |
 

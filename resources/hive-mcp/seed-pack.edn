@@ -30,7 +30,7 @@
 ;; version that wrote each entry. The classpath resources below are the whole
 ;; contract (hive-agent's skill-pack primer source reads them without
 ;; depending on hive-mcp).
-{:pack/version "4"
+{:pack/version "5"
  :pack/project-id "hive"
  :pack/hub {:id      "seed-hive-memory-map"
             :title   "Hive operating knowledge (seed pack hub)"
@@ -76,6 +76,13 @@
    :skill/memory {:id      "seed-hive-kanban-and-memory"
                   :type    "convention"
                   :tags    ["kanban" "memory" "workspace" "card-as-brief" "catchup-priority"]
+                  :maps-to []}}
+
+  {:skill/name   "memory-sharing"
+   :skill/path   "hive-mcp/skills/memory-sharing/SKILL.md"
+   :skill/memory {:id      "seed-hive-memory-sharing"
+                  :type    "convention"
+                  :tags    ["memory" "sharing" "hive-share" "memory-hub" "public-hubs"]
                   :maps-to []}}
 
   {:skill/name   "swarm-and-lings"
