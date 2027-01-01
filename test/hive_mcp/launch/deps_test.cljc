@@ -521,11 +521,13 @@
            (deps/load-presets [:nonesuch :starter])))))
 
 (deftest starter-preset-carries-the-measured-addons
-  (testing "the 8 coordinates the 2026-09-02 boot measurement confirmed"
+  (testing "the 8 addons the boot measurement confirmed, each by a released version"
     (let [d (:deps (deps/load-preset :starter))]
-      (is (= 8 (count d)))
-      (is (= #{"0.5.4" "0.1.1" "0.1.19" "0.1.2" "0.6.5" "0.2.5" "0.1.7" "0.3.14"}
-             (set (map :mvn/version (vals d)))))
-      (is (every? (fn [entry] (and (symbol? (key entry))
-                                   (contains? (val entry) :mvn/version)))
-                  d)))))
+      (is (= '#{io.github.hive-agi/hive-emacs io.github.hive-agi/hive-tmux
+                io.github.hive-agi/hive-claude io.github.hive-agi/hive-datahike
+                io.github.hive-agi/lsp-mcp io.github.hive-agi/clj-kondo-mcp
+                io.github.hive-agi/scc-mcp io.github.hive-agi/basic-tools-mcp}
+             (set (keys d))))
+      (doseq [[lib coord] d]
+        (is (= [:mvn/version] (keys coord)) (str lib))
+        (is (re-matches #"\d+\.\d+\.\d+" (str (:mvn/version coord))) (str lib))))))

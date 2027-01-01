@@ -118,6 +118,19 @@
       (is (:editor-only? git))
       (is (str/includes? (:editor-free git) ":hive-git")))))
 
+(deftest a-port-nothing-can-serve-is-a-problem
+  (testing "a chain that names an editor-free adapter which never registered"
+    (let [r (doctor/diagnose
+             (facts :unserved [{:port :repl :chain [:headless-nrepl :emacs-cider] :registered []}
+                               {:port :git-editor :chain [:hive-git :emacs] :registered [:emacs]}]))
+          whats (map :what (filter #(= :port-no-adapter (:id %)) (:problems r)))]
+      (is (= 2 (count whats)))
+      (is (str/includes? (first whats) "[:transports :repl :chain]"))
+      (is (str/includes? (first whats) "no registered adapter"))
+      (is (str/includes? (second whats) "need an editor"))))
+  (testing "the live facts carry the check"
+    (is (sequential? (:unserved (doctor/collect-facts))))))
+
 (deftest configured-backend-not-mounted
   (let [r (doctor/diagnose (facts :config {:headless {:default-backend :ghost}}))]
     (is (contains? (ids r) :configured-backend-missing))
@@ -142,10 +155,58 @@
 (deftest every-problem-id-is-in-the-catalog
   (doseq [id [:no-backends :backend-no-providers :configured-backend-missing :no-credentials
               :tier-keyless :tier-unknown-provider :tier-no-route :default-spawn-needs-editor
-              :spawn-chain-editor-only :port-editor-only :matrix-invalid :matrix-stale
+              :spawn-chain-editor-only :port-editor-only :port-no-adapter :matrix-invalid :matrix-stale
+              :addon-degraded :addon-silent
               :seed-not-seeded :seed-diverged :seed-store-down :no-memory-store]]
     (is (get-in doctor/problem-catalog [id :fix]) (str id " has a fix"))
     (is (get-in doctor/problem-catalog [id :symptom]) (str id " has a symptom"))))
+
+;;; ----------------------------------------------------------- addon health
+
+(deftest an-addon-that-is-not-healthy-is-a-problem-with-its-own-reason
+  (let [r (doctor/diagnose (facts :addons {"a.fine"   {:status :ok}
+                                           "b.partly" {:status :degraded :reason "two rules are off"}
+                                           "c.dead"   {:status :down :reason nil}
+                                           "d.silent" {:status :no-answer}}))
+        whats (fn [id] (mapv :what (filter #(= id (:id %)) (:problems r))))]
+    (is (= ["addon b.partly is degraded: two rules are off"
+            "addon c.dead is down; it gives no reason"]
+           (whats :addon-degraded)))
+    (is (= ["addon d.silent did not answer its health check"] (whats :addon-silent)))
+    (is (= {:checked 4
+            :unhealthy [{:id "b.partly" :status :degraded :reason "two rules are off"}
+                        {:id "c.dead" :status :down :reason nil}
+                        {:id "d.silent" :status :no-answer :reason nil}]}
+           (:addons r))))
+  (testing "no addon facts is no problem"
+    (is (= {:checked 0 :unhealthy []} (:addons (doctor/diagnose (facts)))))))
+
+(deftest addon-health-is-read-from-every-active-addon
+  (let [healths {:a {:status :ok :details {}}
+                 :b {:status :degraded :details {:reason "why"}}
+                 :c {:status :degraded :details {:reason :some/keyword}}
+                 :d {:status :down :details {:error "broke"}}}
+        hang    (promise)
+        entry   (fn [k] {:addon k :state :active})
+        read    (doctor/collect-addon-health
+                 {"a" (entry :a) "b" (entry :b) "c" (entry :c) "d" (entry :d)
+                  "throws" (entry :throws) "hangs" (entry :hangs)
+                  "not-active" {:addon :b :state :registered}
+                  "no-instance" {:addon nil :state :active}}
+                 (fn [k] (case k
+                           :throws (throw (ex-info "no health" {}))
+                           :hangs  @hang
+                           (healths k)))
+                 200)]
+    (deliver hang nil)
+    (is (= {"a" {:status :ok :reason nil}
+            "b" {:status :degraded :reason "why"}
+            "c" {:status :degraded :reason ":some/keyword"}
+            "d" {:status :down :reason "broke"}
+            "throws" {:status :down :reason "its health check threw: no health"}
+            "hangs" {:status :no-answer :reason nil}}
+           read)
+        "only active addons; one that throws or hangs is told apart from a healthy one")))
 
 ;;; ------------------------------------------------------------ seed state
 

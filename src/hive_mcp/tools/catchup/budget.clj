@@ -15,6 +15,9 @@
      (counts, ids, short scalars, the hint).
    - If the stubs alone still overflow, their summaries are dropped in the
      same order. The refs always stay.
+   - A block that waits for a decision says so in one string under `ask`.
+     Its stub always keeps that line, cut to `ask-cap` characters: a
+     question nobody can see is never answered.
    - When anything was shed, one small `inline-budget` block after the
      header says what was shed and how to fetch it.
 
@@ -145,16 +148,28 @@
   [now-ms]
   (str (java.time.Instant/ofEpochMilli (+ now-ms ref-ttl-ms))))
 
+(def ask-cap
+  "Most characters of a block's `ask` line a stub keeps."
+  240)
+
+(defn- ask-line
+  [data]
+  (let [ask (get data "ask")]
+    (when (and (string? ask) (not (str/blank? ask)))
+      (cut ask ask-cap))))
+
 (defn- stub
   [name data ref bytes summary? expires]
-  (cond-> {"_block"   name
-           "shed"     true
-           "bytes"    bytes
-           "ref"      ref
-           "fetch"    (fetch-call ref)
-           "expires"  expires
-           "fallback" fallback-call}
-    summary? (assoc "summary" (summarize data))))
+  (let [ask (ask-line data)]
+    (cond-> {"_block"   name
+             "shed"     true
+             "bytes"    bytes
+             "ref"      ref
+             "fetch"    (fetch-call ref)
+             "expires"  expires
+             "fallback" fallback-call}
+      ask      (assoc "ask" ask)
+      summary? (assoc "summary" (summarize (dissoc data "ask"))))))
 
 (defn- text-block [data] {:type "text" :text (json/write-str data)})
 

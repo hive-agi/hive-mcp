@@ -10,7 +10,8 @@
             [hive-dsl.result :as result]
             [taoensso.timbre :as log]
             [hive-mcp.config.source :as src]
-            [malli.core :as m]))
+            [malli.core :as m]
+            [hive-mcp.config.sensitive :as sensitive]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -348,7 +349,7 @@
              (let [disk (or (:ok on-disk) {})]
                (config-io/write-config! (assoc-in disk (merge/resolve-key-path disk kp0) value) path))
              (log/warn "Config file unreadable, not persisting" key-str on-disk))
-           (log/info "Config updated:" key-str "=" value)
+           (log/info "Config updated:" key-str (sensitive/value-shape value))
            updated))))))
 
 ;; =============================================================================

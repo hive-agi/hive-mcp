@@ -65,7 +65,9 @@
   "One parked wait. :deadline is epoch ms or nil (wait forever). :prompt is
    the continuation the owner resumes with. :seen holds dedup values already
    consumed; :pending-wake is the wake recorded before arming; :wake is the
-   wake being delivered; :attempt counts resume attempts."
+   wake being delivered; :attempt counts resume attempts. :by-hand names the
+   ling somebody resumes the run as (nil: a name not known yet); while it is
+   there no attempt starts."
   [:map
    [:id :string]
    [:owner Owner]
@@ -79,6 +81,7 @@
    [:wake {:optional true} [:maybe :map]]
    [:attempt {:optional true} [:maybe :int]]
    [:forwarded {:optional true} [:maybe [:vector Forwarded]]]
+   [:by-hand {:optional true} [:maybe [:map [:ling [:maybe :string]]]]]
    [:successor {:optional true} [:maybe :string]]])
 
 (def Event
@@ -316,12 +319,12 @@
 (m/=> begin-wake [:=> [:cat Awaiter [:maybe :map]] Awaiter])
 
 (defn mark-woken
-  "`awaiter` woken: its resume is done. `successor` (optional) is the name
-   of the ling the resumer started, kept so a dispatch sent to the parked
-   ling's old id can be redirected to it. Pure."
-  ([awaiter] (assoc awaiter :status :woken))
+  "`awaiter` woken: its resume is done, by a wake or by hand. `successor`
+   (optional) is the name of the ling that continues the run, kept so a
+   dispatch sent to the parked ling's old id can be redirected to it. Pure."
+  ([awaiter] (-> (dissoc awaiter :by-hand) (assoc :status :woken)))
   ([awaiter successor]
-   (cond-> (assoc awaiter :status :woken)
+   (cond-> (mark-woken awaiter)
      (and (string? successor) (seq successor)) (assoc :successor successor))))
 
 (m/=> mark-woken [:function
@@ -360,7 +363,7 @@
    :waking awaiter is cancelled too: a cancel outranks an in-flight resume,
    and the registry checks the status before it records the outcome. Pure."
   [awaiter]
-  (if (live? awaiter) (assoc awaiter :status :cancelled) awaiter))
+  (if (live? awaiter) (-> (dissoc awaiter :by-hand) (assoc :status :cancelled)) awaiter))
 
 (m/=> cancel [:=> [:cat Awaiter] Awaiter])
 

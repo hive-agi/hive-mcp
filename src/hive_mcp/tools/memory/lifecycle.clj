@@ -8,7 +8,7 @@
 
    Re-exports handle-decay and handle-xpoll-promote for backward compatibility
    with tools/memory.clj facade."
-  (:require [hive-mcp.tools.memory.core :refer [with-store with-entry]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! settled-write with-entry with-entry-lock with-store write-refusal]]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.tools.memory.format :as fmt]
             [hive-mcp.tools.memory.duration :as dur]
@@ -31,8 +31,8 @@
             [hive-mcp.tools.memory.schema :as ms]
             [hive-mcp.tools.memory.read-outcome :as read-outcome]
             [hive-mcp.memory.domain :as domain]
-            [clojure.string :as str]
-            [hive-spi.memory.contract :as contract]))
+            [hive-spi.memory.contract :as contract]
+            [clojure.string :as str]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -42,46 +42,51 @@
 ;; =============================================================================
 
 (defn- write-lifespan!
-  "Store DURATION and its expiry on entry ID; answers the MCP response. The
-   text is untouched, so a store that can keep the stored vector
-   (IMemoryStoreMetadataWrite) is asked to, and no embedding runs. A write the
-   store refused is an error, never a changed duration."
-  [id duration]
+  "Store DURATION and its expiry on ENTRY, which has the id ID, and announce
+   the change; answers the MCP response. The text is untouched, so a store that
+   can keep the stored vector (IMemoryStoreMetadataWrite) is asked to, and no
+   embedding runs. A write the store refused is an error, never a changed
+   duration, and is not announced. The caller read ENTRY under its lock and
+   still holds it."
+  [id entry duration]
   (let [store   (mem-proto/get-store)
         updates {:duration duration
                  :expires  (or (dur/calculate-expires duration) "")}
-        updated (with-resilience
-                  (if (mem-proto/metadata-write-store? store)
-                    (mem-proto/update-metadata! store id updates)
-                    (mem-proto/update-entry! store id updates)))]
-    (cond
-      (nil? updated)
-      (mcp-error "Entry not found")
-
-      (contract/failure? updated)
-      (mcp-error (str "Duration of " id " not changed; store said "
-                      (pr-str (:error updated)) " "
-                      (or (:message updated) (str/join "; " (:errors updated)))))
-
-      :else
-      {:type "text" :text (json/write-str (fmt/entry->json-alist updated))})))
+        updated (settled-write
+                 store id updates
+                 (with-resilience
+                   (if (mem-proto/metadata-write-store? store)
+                     (mem-proto/update-metadata! store id updates)
+                     (mem-proto/update-entry! store id updates))))]
+    (if-let [refused (write-refusal "Duration" id updated)]
+      (mcp-error refused)
+      (do
+        (announce-update! id entry (merge entry updates) (keys updates))
+        {:type "text" :text (json/write-str (fmt/entry->json-alist updated))}))))
 
 (defn handle-set-duration
   "Set duration category for a memory entry."
   [{:keys [id duration]}]
   (log/info "mcp-memory-set-duration:" id duration)
   (with-store
-    (write-lifespan! id duration)))
+    (with-entry-lock id
+      (let [entry (with-resilience (mem-proto/get-entry (mem-proto/get-store) id))
+            cause (read-outcome/entry-read-failure entry)]
+        (cond
+          cause        (mcp-error (read-outcome/read-failure-message id cause))
+          (nil? entry) (mcp-error "Entry not found")
+          :else        (write-lifespan! id entry duration))))))
 
 (defn- shift-entry-duration
   "Shift entry duration by delta steps."
   [id delta boundary-msg]
-  (with-entry [entry id]
-    (let [{:keys [new-duration changed?]} (dur/shift-duration (:duration entry) delta)]
-      (if changed?
-        (write-lifespan! id new-duration)
-        {:type "text" :text (json/write-str {:message boundary-msg
-                                             :duration new-duration})}))))
+  (with-entry-lock id
+    (with-entry [entry id]
+      (let [{:keys [new-duration changed?]} (dur/shift-duration (:duration entry) delta)]
+        (if changed?
+          (write-lifespan! id entry new-duration)
+          {:type "text" :text (json/write-str {:message boundary-msg
+                                               :duration new-duration})})))))
 
 (defn handle-promote
   "Promote memory entry to longer duration."
@@ -144,31 +149,70 @@
                                            :kg_edges_removed (or edges-removed 0)
                                            :repaired (or repaired 0)})})))
 
+(defn- remove-edges!
+  "Remove the KG edges of the deleted entry ID. {:removed n}, with :error, the
+   reason as text, when the graph did not take it. The entry is gone by then,
+   so a graph that fails must not turn the deletion into an error."
+  [id]
+  (try
+    {:removed (kg-edges/remove-edges-for-node! id)}
+    (catch Exception e
+      (log/warn e "KG edges of the deleted entry" id "were not removed")
+      {:removed 0 :error (or (ex-message e) (str (class e)))})))
+
+(defn- delete-answer
+  "What STORE said to the deletion of the entry ID. A throw is answered as a
+   failure: a store that throws on a timeout can still have deleted it."
+  [store id]
+  (try
+    (with-resilience (mem-proto/delete-entry! store id))
+    (catch Exception e
+      {:success? false :errors [(or (ex-message e) (str (class e)))]})))
+
+(defn- gone?
+  "True when STORE, asked again, holds no entry ID. A read that failed is no
+   evidence, so it answers false."
+  [store id]
+  (try (nil? (mem-proto/get-entry store id))
+       (catch Exception _ false)))
+
+(defn- expired!
+  "Clean up after the deletion of ENTRY, which had the id ID: its KG edges go,
+   the deletion is recorded with the full previous state and announced.
+   Answers the MCP response, with :kg_edges_error when the edges stayed."
+  [id entry]
+  (let [{edges-removed :removed edges-error :error} (remove-edges! id)]
+    (temporal/record-mutation-silent!
+     {:entry-id       id
+      :op             :expire
+      :data           {:edges-removed edges-removed}
+      :previous-value (select-keys entry [:type :content :tags :duration
+                                          :helpful-count :unhelpful-count
+                                          :access-count :project-id])
+      :project-id     (:project-id entry)})
+    (write-events/notify! :deleted {:id          id
+                                    :memory-type (:type entry)
+                                    :tags        (:tags entry)
+                                    :project-id  (:project-id entry)})
+    (when (pos? edges-removed)
+      (log/info "Cleaned up" edges-removed "KG edges for expired entry" id))
+    {:type "text" :text (json/write-str (cond-> {:expired id
+                                                 :kg_edges_removed edges-removed}
+                                          edges-error (assoc :kg_edges_error edges-error)))}))
+
 (defn handle-expire
-  "Force-expire (delete) a memory entry by ID and clean up its KG edges."
+  "Force-expire (delete) a memory entry by ID and clean up its KG edges. A
+   deletion the store did not confirm is an error, unless the entry is gone
+   when read again: the edges stay, and nothing is recorded or announced."
   [{:keys [id]}]
   (log/info "mcp-memory-expire:" id)
-  (with-entry [entry id]
-    (let [edges-removed (kg-edges/remove-edges-for-node! id)]
-      ;; Temporal dual-write: record deletion with full previous state
-      (temporal/record-mutation-silent!
-       {:entry-id       id
-        :op             :expire
-        :data           {:edges-removed edges-removed}
-        :previous-value (select-keys entry [:type :content :tags :duration
-                                            :helpful-count :unhelpful-count
-                                            :access-count :project-id])
-        :project-id     (:project-id entry)})
-      (with-resilience
-        (mem-proto/delete-entry! (mem-proto/get-store) id))
-      (write-events/notify! :deleted {:id          id
-                                      :memory-type (:type entry)
-                                      :tags        (:tags entry)
-                                      :project-id  (:project-id entry)})
-      (when (pos? edges-removed)
-        (log/info "Cleaned up" edges-removed "KG edges for expired entry" id))
-      {:type "text" :text (json/write-str {:expired id
-                                           :kg_edges_removed edges-removed})})))
+  (with-entry-lock id
+    (with-entry [entry id]
+      (let [store   (mem-proto/get-store)
+            deleted (delete-answer store id)]
+        (if (and (contract/failure? deleted) (not (gone? store id)))
+          (mcp-error (write-refusal "Deletion" id deleted))
+          (expired! id entry))))))
 
 ;; =============================================================================
 ;; Expiring-Soon Query

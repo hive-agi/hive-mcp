@@ -39,10 +39,9 @@
 (defn- expected [msg]
   (when (and (map? msg) (= "hivemind-response" (field msg "type")))
     (let [id (field msg "ask-id")
-          a  (or (field msg "answer") (field msg "decision"))
-          by (field msg "by")]
+          a  (or (field msg "answer") (field msg "decision"))]
       (when (and (string? id) (not (str/blank? id)) (string? a) (not (str/blank? a)))
-        [id a (if (str/blank? by) "human" by)]))))
+        [id a]))))
 
 (deftrifecta-from-schema hivemind-response-trifecta
   hive-mcp.channel.inbound/hivemind-response
@@ -54,8 +53,8 @@
    :golden-path "test/golden/channel/inbound-hivemind-response.edn"})
 
 (deftest answers-are-recognised-across-key-styles-test
-  (is (= ["q" "yes" "human"] (inbound/hivemind-response {:type "hivemind-response" :ask-id "q" :answer "yes"})))
-  (is (= ["q" "ok" "emacs"] (inbound/hivemind-response {"type" "hivemind-response" "ask-id" "q" "decision" "ok" "by" "emacs"}))))
+  (is (= ["q" "yes"] (inbound/hivemind-response {:type "hivemind-response" :ask-id "q" :answer "yes"})))
+  (is (= ["q" "ok"] (inbound/hivemind-response {"type" "hivemind-response" "ask-id" "q" "decision" "ok" "by" "emacs"}))))
 
 (deftest handle-client-message-never-throws-test
   (doseq [m [{:type "ping"} {"type" "hivemind-response" "ask-id" "q"} nil "text" [1 2]

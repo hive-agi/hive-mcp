@@ -18,33 +18,33 @@
   ;; Each mounts when its host environment is reachable and stays dormant
   ;; otherwise, so having all three costs nothing when only one is present.
   ;; Emacs vessel + CIDER bridge.
-  io.github.hive-agi/hive-emacs {:mvn/version "0.5.4"}
+  io.github.hive-agi/hive-emacs {:mvn/version "0.7.3"}
   ;; tmux vessel: IVessel + ITerminalAddon, panes through libtmux.
   ;; Needs tmux, Python 3 and the libtmux package on the interpreter
   ;; libpython-clj binds; without them it stays dormant like any other vessel
   ;; whose host is unreachable. 0.1.1 is the first release whose manifest
   ;; :addon/init-fn is a constructor returning an IAddon, so it is the first
   ;; that mount-compose can mount at all.
-  io.github.hive-agi/hive-tmux {:mvn/version "0.1.1"}
+  io.github.hive-agi/hive-tmux {:mvn/version "0.2.15"}
   ;; Claude vessel: terminal + headless backends.
-  io.github.hive-agi/hive-claude {:mvn/version "0.1.19"}
+  io.github.hive-agi/hive-claude {:mvn/version "0.2.7"}
 
   ;; --- knowledge graph persistence ------------------------------------
   ;; Datahike is the core's default :kg-backend, so this store is what the
   ;; unconfigured boot persists into. To switch, set :kg-backend :datalevin
   ;; in .hive-project.edn (or -Dhive.kg.backend=datalevin) and swap in
-  ;; io.github.hive-agi/hive-datalevin {:mvn/version "0.1.6"}.
-  io.github.hive-agi/hive-datahike {:mvn/version "0.1.2"}
+  ;; io.github.hive-agi/hive-datalevin {:mvn/version "0.2.6"}.
+  io.github.hive-agi/hive-datahike {:mvn/version "0.2.5"}
 
   ;; --- code intelligence ------------------------------------------------
   ;; Each contributes subcommands into the consolidated `code` supertool.
-  ;; Measured 2026-09-02 with dev/addon_boot_probe.clj against these exact
+  ;; Measured 2026-12-31 with dev/addon_boot_probe.clj against these exact
   ;; published jars, no local roots and no hive-mcp on the addon's own
   ;; classpath: all four report :active.
-  io.github.hive-agi/lsp-mcp         {:mvn/version "0.6.5"}
-  io.github.hive-agi/clj-kondo-mcp   {:mvn/version "0.2.5"}
-  io.github.hive-agi/scc-mcp         {:mvn/version "0.1.7"}
-  io.github.hive-agi/basic-tools-mcp {:mvn/version "0.3.14"}}
+  io.github.hive-agi/lsp-mcp         {:mvn/version "0.7.6"}
+  io.github.hive-agi/clj-kondo-mcp   {:mvn/version "0.3.5"}
+  io.github.hive-agi/scc-mcp         {:mvn/version "0.2.5"}
+  io.github.hive-agi/basic-tools-mcp {:mvn/version "0.4.7"}}
 
  ;; --- pending: not in :deps yet, with the measured reason ----------------
  ;; Two faults used to keep the code-intelligence addons out of this list, and
@@ -71,6 +71,6 @@
  ;; registers a SECOND memory store under :proximum, which is a storage
  ;; choice, not part of a default harness. Add it deliberately.
  ;;
- ;;  io.github.hive-agi/hive-overarch  {:mvn/version "0.1.9"}
- ;;  io.github.hive-agi/hive-proximum  {:mvn/version "0.1.18"}
+ ;;  io.github.hive-agi/hive-overarch  {:mvn/version "0.2.8"}
+ ;;  io.github.hive-agi/hive-proximum  {:mvn/version "0.2.6"}
  }

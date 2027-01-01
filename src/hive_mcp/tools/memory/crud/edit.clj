@@ -13,7 +13,7 @@
    Batch edit runs sequentially for now. Addendum 20260423133956-0aa648bc
    tracks the single-Chroma-upsert + single-Datalevin-tx optimization as
    follow-up work; correctness ships first."
-  (:require [hive-mcp.tools.memory.core :refer [with-store]]
+  (:require [hive-mcp.tools.memory.core :refer [announce-update! with-entry-lock with-store]]
             [hive-mcp.tools.memory.duration :as duration]
             [hive-mcp.tools.core :as core :refer [mcp-json mcp-error]]
             [hive-mcp.protocols.memory :as mem-proto]
@@ -21,7 +21,6 @@
             [hive-mcp.memory.type-registry :as type-registry]
             [clojure.string :as str]
             [taoensso.timbre :as log]
-            [hive-mcp.memory.write-events :as write-events]
             [malli.core :as m]
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.tools.memory.card-boundary :as card]))
@@ -285,9 +284,6 @@
                                                          {:id id :readback :pending})
              :else (readback-verified store id updates)))))))
 
-(def ^:private edit-locks
-  (vec (repeatedly 256 #(Object.))))
-
 (defn- plan-entry?
   "True when `entry` is a plan record — the only type mirrored into the
    dedicated plans collection."
@@ -350,7 +346,7 @@
    aggregate cleanly. Announces a successful write through write-events, and
    re-mirrors a plan edit into the plans index (`reindex-plan!`)."
   [{:keys [id reason] :as params}]
-  (locking (nth edit-locks (mod (hash id) (count edit-locks)))
+  (with-entry-lock id
     (when-let [[store existing] (store-holding id)]
       (let [[updates content-changed? refusal] (build-updates existing params)]
         (when refusal (invalid-edit! refusal {:id id}))
@@ -377,11 +373,7 @@
                         "fields:" (vec (keys updates))
                         (when content-changed? "[re-embed]")
                         (when reason (str "reason:" reason)))
-              (write-events/notify! :updated {:id          id
-                                              :memory-type (:type updated)
-                                              :tags        (:tags updated)
-                                              :project-id  (:project-id updated)
-                                              :fields      (vec (keys updates))})
+              (announce-update! id existing updated (keys updates))
               (when (plan-entry? updated)
                 (reindex-plan! updated))
               {:id               id

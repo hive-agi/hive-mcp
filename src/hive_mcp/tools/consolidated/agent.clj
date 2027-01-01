@@ -92,37 +92,71 @@
 
 (m/=> with-preset-report [:=> [:cat :map [:maybe :map]] :map])
 
+(defn- run-by-hand
+  "The run that a spawn with PARAMS continues by hand at its tip, or nil: no
+   resume, a malformed one, a fork (`resume.at`) or a dry run."
+  [{:keys [resume] :as params}]
+  (when (and resume (not (spawn/dry-run? params)))
+    (let [{:keys [run-id at]} (try (spawn/normalize-resume resume)
+                                   (catch Exception _refused-by-the-spawn nil))]
+      (when-not at (not-empty run-id)))))
+
+(m/=> run-by-hand [:=> [:cat :map] [:maybe :string]])
+
 (defn end-parked-wait!
   "After a spawn that RESUMED a run by hand: end the wait that run was parked
-   on (`await.registry/supersede!`), so its awaiter cannot start a second
-   successor, and name the ended awaiters in RESPONSE as
+   on (`await.registry/supersede!`) in the await registry REG, so its awaiter
+   cannot start a second successor, and name the ended awaiters in RESPONSE as
    :superseded-awaiters. RESPONSE unchanged for a fork (`resume.at`), a dry
    run, a refused spawn, or a run nobody waits for."
-  [{:keys [resume]} response]
-  (let [run-id  (:run_id resume)
-        payload (when (and (string? run-id) (not (:at resume))) (payload-of response))
-        ling    (when (true? (get payload "success")) (get payload "agent-id"))
-        reg     (when ling (await-registry/current-registry))
-        ended   (when reg (await-registry/supersede! reg run-id ling))]
-    (if (seq ended)
-      (assoc response :text (json/write-str (assoc payload "superseded-awaiters" ended)))
-      response)))
+  ([params response] (end-parked-wait! (await-registry/current-registry) params response))
+  ([reg params response]
+   (let [run-id  (when reg (run-by-hand params))
+         payload (when run-id (payload-of response))
+         ling    (when (true? (get payload "success")) (get payload "agent-id"))
+         ended   (when ling (await-registry/supersede! reg run-id ling))]
+     (if (seq ended)
+       (assoc response :text (json/write-str (assoc payload "superseded-awaiters" ended)))
+       response))))
 
-(m/=> end-parked-wait! [:=> [:cat :map :map] :map])
+(m/=> end-parked-wait! [:function
+                        [:=> [:cat :map :map] :map]
+                        [:=> [:cat [:maybe :map] :map :map] :map]])
+
+(defn spawn-in-place-of-wake!
+  "The answer of SPAWN! (0-arg, an MCP response) to a spawn with PARAMS. When they
+   resume a run by hand, that run is reserved in the await registry REG (nil: none
+   is up) from before the spawn until its answer: its wake waits, and is over when
+   a ling started (`end-parked-wait!`). A run that a wake or another resume by hand
+   is starting right now is refused, and SPAWN! is not called."
+  [reg params spawn!]
+  (let [run-id  (when reg (run-by-hand params))
+        refused (when run-id (:refused (await-registry/reserve! reg run-id (:name params))))]
+    (if refused
+      (mcp-error (str refused " Nothing was spawned."))
+      (try
+        (end-parked-wait! reg params (spawn!))
+        (finally
+          (when run-id (await-registry/unreserve! reg run-id)))))))
+
+(m/=> spawn-in-place-of-wake! [:=> [:cat [:maybe :map] :map ifn?] :map])
 
 (defn handle-gated-spawn
   "`agent spawn`: refused with the gate's message, nothing spawned, when
-   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn. A
+   `spawn-gate-refusal` answers one; otherwise spawn/handle-spawn, in place of
+   the wake of the run it resumes (`spawn-in-place-of-wake!`). A
    headless spawn that named a preset found nowhere answers
    :presets-missing and :preset-dirs-searched beside its usual keys."
   [params]
   (if-let [refusal (spawn-gate-refusal :spawn params)]
     (mcp-error refusal)
-    (let [report (atom nil)
-          response (binding [ling-spawn/*preset-report* report]
-                     (spawn/handle-spawn params))]
-      (->> (with-preset-report response @report)
-           (end-parked-wait! params)))))
+    (spawn-in-place-of-wake!
+     (await-registry/current-registry) params
+     (fn []
+       (let [report (atom nil)
+             response (binding [ling-spawn/*preset-report* report]
+                        (spawn/handle-spawn params))]
+         (with-preset-report response @report))))))
 
 (m/=> handle-gated-spawn [:=> [:cat :map] hive-mcp.tools.core/McpResponse])
 

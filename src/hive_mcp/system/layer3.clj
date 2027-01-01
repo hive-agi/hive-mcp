@@ -131,6 +131,7 @@
                 scan!        (resolve 'hive-mcp.tools.hive-project/scan-and-generate-missing!)]
             (load-config!)
             (result/rescue-log ":hive/config transport chains" nil
+              ((requiring-resolve 'hive-mcp.transport.adapters/load-adapters!))
               ((requiring-resolve 'hive-mcp.transport.registry/install!)))
             (let [scan-result (scan!)]
               (log/info ":hive/config global config loaded + auto-gen .hive-project.edn:" scan-result)

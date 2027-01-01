@@ -46,6 +46,7 @@
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.server.registration :as registration]
             [hive-mcp.server.routes :as routes]
+            [hive-mcp.server.routes.middleware :as mw]
             [hive-mcp.tools.core :as tc]
             [hive-mcp.transport.mcp-http :as mcp-http])
   (:import [com.fasterxml.jackson.databind ObjectMapper]
@@ -311,7 +312,8 @@
           (is (= {} (result-violations result)))
           (is (nil? (:isError result)) iserror-on-content-item)
           (is (true? (:isError (first (:content result)))))))
-      (finally (ext/deregister! :guard/decide)))))
+      (finally (ext/deregister! :guard/decide)
+               (mw/reset-guard-floor!)))))
 
 (deftest known-failing-nil-message-error-is-not-a-text-block
   (testing (str "KNOWN-FAILING " nil-message-error-text
