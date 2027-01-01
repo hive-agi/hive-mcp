@@ -80,6 +80,7 @@ Do not reach for another tool to get around it.
 | Know which tool answers which question | `tools-tour` |
 | Set up or check this machine | `tools-tour` (Bootstrap), then run `project command="config doctor"`; for more, `memory command="search" query="config doctor setup"` |
 | Work with cards and memory in depth | `kanban-and-memory` |
+| Read how-tos that other hives published, or send yours to a friend | `memory-sharing` |
 | Read or edit Clojure code | `carto-editing` |
 | Run code or tests in a REPL | `repl-and-ports` |
 | Branch, commit, open a pull request | `git-and-shipping` |

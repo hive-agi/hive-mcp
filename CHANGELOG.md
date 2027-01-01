@@ -76,6 +76,8 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 - The shipped skills kanban-and-memory and tools-tour say how to write, link
   and read memory: one subject per entry, which relation means what, how to
   record a fact that changed, and what to check before believing an entry.
+- New shipped skill memory-sharing: how to find, open, approve, share and publish
+  memory hubs with the hive-share addon, and what an agent leaves to the human.
 - The answer of `hivemind ask` carries `human-surface?`: true when the answer
   came from a popup on a human surface.
 
