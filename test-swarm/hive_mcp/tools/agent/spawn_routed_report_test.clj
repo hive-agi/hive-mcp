@@ -15,14 +15,15 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [hive-mcp.agent.ling.start-preflight :as preflight]
             [hive-mcp.agent.ling.terminal-registry :as treg]
-            [hive-mcp.agent.provider.collect :as provider-collect]
             [hive-mcp.extensions.registry :as ext]
             [hive-mcp.isolation-methods]
             [hive-mcp.swarm.logic :as logic]
             [hive-mcp.test.stub.terminal-addon :as term-stub]
             [hive-mcp.tools.agent.spawn :as spawn]
             [hive-spi.swarm.guards :as guards]
-            [hive-test.isolation :as iso]))
+            [hive-test.isolation :as iso]
+            [hive-spi.agent.spawn-route.registry :as slot]
+            [hive-spi.agent.spawn-route.stub :as route-stub]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -56,17 +57,14 @@
   (stub-router opts spawn-ctx))
 
 (defn- host-fixture
-  "Isolated swarm store, an open spawn guard, a host model default (the test
-   config declares none), and a recording stub :claude terminal so neither the
-   editor nor ~/.claude.json decides what runs."
+  "Isolated swarm store, an open spawn guard, and a recording stub :claude
+   terminal so neither the editor nor ~/.claude.json decides what runs."
   [f]
   (logic/reset-db!)
   (reset! calls 0)
   (let [stub (term-stub/register-terminal! :claude)]
     (try
-      (with-redefs [guards/child-ling? (constantly false)
-                    provider-collect/agent-type-defaults
-                    (constantly {:provider :anthropic :model "claude-test-model"})]
+      (with-redefs [guards/child-ling? (constantly false)]
         (binding [spawn/*editor-reachable?* (constantly true)
                   preflight/*folder-trust*
                   (reify preflight/IFolderTrust
@@ -80,6 +78,17 @@
 (defn- with-router [f]
   (ext/register! router-key counting-router)
   (try (f) (finally (ext/deregister! router-key))))
+
+(defn- with-spawn-route
+  "Run F with a stub router over ROUTES in the hive-spi spawn-route slot, which
+   is where a spawn that names no model gets its seed. This slot is not the
+   opts-overlay router of `with-router`."
+  [routes f]
+  (let [prev (slot/get-router)]
+    (slot/set-router! (route-stub/make-router routes))
+    (try (f)
+         (finally
+           (if (slot/noop? prev) (slot/clear-router!) (slot/set-router! prev))))))
 
 (use-fixtures :each (iso/with-isolations :swarm-ds) host-fixture)
 
@@ -106,11 +115,10 @@
           (is (= "deepseek-v4-flash" (:model body)))
           (is (= "venice" (:provider body)))
           (is (= "cheap" (:tier body))))
-        (testing "the seed and the decision stay readable next to it"
+        (testing "what the caller asked for and the decision stay readable next to it"
           (is (true? (:routed? body)))
-          (is (= "claude-test-model" (:requested-model body)))
-          ;; the response is JSON, so the seed's keyword provider reads as a string
-          (is (= "anthropic" (:requested-provider body)))
+          (is (= "requested-model" (:requested-model body)))
+          (is (nil? (:requested-provider body)) "the caller named no provider")
           (is (= {:pool "cheap" :strategy "weighted" :work-class "grunt"}
                  (:router-choice body))))
         (testing "the backend was handed the routed model too, not just the report"
@@ -125,12 +133,15 @@
           "route in the handler; spawn! must not route the same spawn again"))))
 
 (deftest without-a-router-nothing-is-claimed-to-be-routed
-  (let [stub (treg/get-terminal-addon :claude)
-        {:keys [body opts]} (spawn!* {:name "ling-plain"} stub)]
-    (is (false? (:routed? body)))
-    (is (nil? (:router-choice body)))
-    (is (= "claude-test-model" (:model body)) "the seed stands")
-    (is (= "claude-test-model" (:model opts)))))
+  (with-spawn-route
+    {{:provider nil :model nil} {:provider "anthropic" :model "claude-test-model"}}
+    (fn []
+      (let [stub (treg/get-terminal-addon :claude)
+            {:keys [body opts]} (spawn!* {:name "ling-plain"} stub)]
+        (is (false? (:routed? body)))
+        (is (nil? (:router-choice body)))
+        (is (= "claude-test-model" (:model body)) "the seed stands")
+        (is (= "claude-test-model" (:model opts)))))))
 
 (deftest an-explicit-frontier-model-survives-the-router
   (with-router

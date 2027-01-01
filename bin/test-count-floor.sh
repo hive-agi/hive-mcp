@@ -45,10 +45,16 @@ rc="${2:-0}"
 [ -r "$log" ] || { echo "test-count-floor: cannot read $log" >&2; exit 2; }
 
 # A namespace that does not compile is reported by the runner as an
-# exception from load/require before (or instead of) the summary.
-if grep -Eq 'Syntax error (compiling|macroexpanding)|CompilerException|Could not locate .* on classpath|Execution error .* at clojure\.lang\.Compiler' "$log"; then
+# exception from load/require before (or instead of) the summary. A line the
+# code under test logged at INFO or below is not such a report: a soft lookup
+# of an optional library logs "Could not locate ..." and carries on.
+logged='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+ [^ ]+ (TRACE|DEBUG|INFO) \['
+aborts="$(grep -Env "$logged" "$log" \
+  | grep -E 'Syntax error (compiling|macroexpanding)|CompilerException|Could not locate .* on classpath|Execution error .* at clojure\.lang\.Compiler' \
+  || true)"
+if [ -n "$aborts" ]; then
   echo "test-count-floor: LOAD ABORT — a namespace failed to compile or load:" >&2
-  grep -En 'Syntax error|CompilerException|Could not locate' "$log" | head -10 >&2
+  sed -n '1,10p' <<<"$aborts" >&2
   exit 2
 fi
 

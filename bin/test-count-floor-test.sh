@@ -21,11 +21,20 @@ case_() {
 }
 
 green=$'Running tests in #{"test"}\n\nTesting hive-mcp.foo-test\n\nRan 13805 tests containing 53607 assertions.\n0 failures, 0 errors.'
+missing='Could not locate hive_carto/q__init.class, hive_carto/q.clj or hive_carto/q.cljc on classpath.'
+logged="2026-12-31T22:52:28.638Z host-1 DEBUG [hive-agent.swarm.claim.graph:104] - carto not available: $missing"
+many="$(for _ in $(seq 5000); do printf '%s\n' "$missing"; done)"
 
 case_ "green log passes"                       0 0 "$green"
 case_ "no summary (crash before Ran line)"     2 1 $'Running tests in #{"test"}\nException in thread "main" java.lang.OutOfMemoryError'
 case_ "empty log"                              2 0 ""
 case_ "namespace load abort"                   2 1 $'Syntax error compiling at (hive_mcp/foo_test.clj:1:1).\nRan 13805 tests containing 53607 assertions.\n0 failures, 0 errors.'
+case_ "missing library reported by the runner" 2 1 "Execution error (FileNotFoundException) at user/eval1 (REPL:1)."$'\n'"$missing"$'\n'"$green"
+case_ "load abort with thousands of lines"     2 1 "$many"$'\n'"$green"
+case_ "optional library absent, only logged"   0 0 "$logged"$'\n'"$green"
+case_ "logged absence does not hide an abort"  2 1 "$logged"$'\n'"$missing"$'\n'"$green"
+case_ "logged absence does not hide red tests" 1 1 "$logged"$'\n''Ran 13805 tests containing 53607 assertions.'$'\n''2 failures, 0 errors.'
+case_ "load failure logged as an error"        2 0 "${logged/DEBUG/ERROR}"$'\n'"$green"
 case_ "zero tests ran"                         3 0 $'Ran 0 tests containing 0 assertions.\n0 failures, 0 errors.'
 case_ "zero tests ran even with floor at 0"    3 0 $'Ran 0 tests containing 0 assertions.\n0 failures, 0 errors.' MIN_TESTS=0 MIN_ASSERTIONS=0
 case_ "suite shrank below floor"               3 0 $'Ran 900 tests containing 4000 assertions.\n0 failures, 0 errors.'

@@ -60,13 +60,21 @@ bb dev/foss_compliance.clj hive-mcp        # packaging, versions, licence, deps
 ```
 
 `test/` is the addon-free tree: it loads and runs green from the committed
-`deps.edn` alone, and it is what CI runs. Suites that exercise the swarm addon
-(hive-agent, hive-datascript) live in `test-swarm/` and run only where the
-addon is on the classpath, through `local.deps.edn`:
+`deps.edn` alone, without the swarm addon. Suites that exercise the addon
+(hive-agent, hive-datascript) live in `test-swarm/`. The `:test-swarm` alias
+pins the released addon:
 
 ```bash
-clj -Sdeps "$(cat local.deps.edn)" -M:test:test-swarm
+clojure -M:test:test-swarm
 ```
+
+To run it against a local checkout of the addon, put your overlay in front:
+`clj -Sdeps "$(cat local.deps.edn)" -M:test:test-swarm`.
+
+The suites write a swarm ledger and a signing key below the home directory. On
+a machine that also runs a Hive, give the run a home of its own: set
+`XDG_STATE_HOME` to an empty directory and put `-J-Duser.home=<that directory>`
+before the aliases.
 
 A new test that needs a swarm store or a live ling belongs in `test-swarm/`.
 The runner requires every namespace its `-r` regex selects before any

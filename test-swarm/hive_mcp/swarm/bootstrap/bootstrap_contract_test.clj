@@ -66,12 +66,15 @@
 
 (mut/deftest-mutations make-bootstrap-mutants-caught
   hive-mcp.swarm.bootstrap.factory/make-bootstrap
-  [["always-null" (fn [_ _] (factory/->NullBootstrap))]
-   ["ignores-explicit" (fn [_ config-fn]
-                         (if (= "none" (try (config-fn :swarm-sync :source) (catch Exception _ nil)))
-                           (factory/->NullBootstrap)
-                           (factory/make-bootstrap {:source :datahike :addon-available? false}
-                                                   (constantly nil))))]]
+  ;; The mutant replaces the var, so it builds through the original captured
+  ;; here: through the var it would call itself until the stack ran out.
+  (let [original factory/make-bootstrap]
+    [["always-null" (fn [_ _] (factory/->NullBootstrap))]
+     ["ignores-explicit" (fn [_ config-fn]
+                           (if (= "none" (try (config-fn :swarm-sync :source) (catch Exception _ nil)))
+                             (factory/->NullBootstrap)
+                             (original {:source :datahike :addon-available? false}
+                                       (constantly nil))))]])
   (fn []
     (let [r (routing)]
       (is (= :null (:explicit-none r)))
@@ -166,7 +169,7 @@
 
 (deftest factory-without-the-addon-test
   (testing "the :emacs source is built in hive-mcp and needs no addon"
-    (is (= :null (kind (factory/make-bootstrap {} (constantly nil))))
+    (is (= :null (kind (factory/make-bootstrap {:addon-available? false} (constantly nil))))
         "with no addon the shipped default is :none, never :emacs")
     (is (= :emacs (kind (factory/make-bootstrap {:source :emacs} (constantly nil))))
         ":emacs is still buildable, opt-in")

@@ -350,12 +350,15 @@
           (is (= "timeout" (:status parsed))))))))
 
 (deftest handle-swarm-status-addon-not-loaded-test
-  (testing "Returns error when hive-mcp-swarm addon not loaded"
+  (testing "status is NOT addon-gated: with no vessel this JVM's registry answers, and says so"
     (with-addon-unavailable
-      (let [result (swarm/handle-swarm-status {})]
+      (let [result (swarm/handle-swarm-status {})
+            parsed (json/read-str (:text result) :key-fn keyword)]
         (is (= "text" (:type result)))
-        (is (true? (:isError result)))
-        (is (str/includes? (:text result) "unavailable"))))))
+        (is (nil? (:isError result)))
+        (is (= "headless-registry" (:via parsed)))
+        (is (vector? (:slaves-detail parsed)))
+        (is (= (count (:slaves-detail parsed)) (:count parsed)))))))
 
 ;; =============================================================================
 ;; handle-swarm-collect Tests
@@ -573,7 +576,6 @@
   (testing "Addon-gated swarm handlers return a consistent error format"
     (with-addon-unavailable
       (doseq [[name handler-fn] [["swarm-spawn"  #(swarm/handle-swarm-spawn {:name "s"})]
-                                 ["swarm-status" #(swarm/handle-swarm-status {})]
                                  ["swarm-kill"   #(swarm/handle-swarm-kill {:slave_id "s"})]]]
         (let [result (handler-fn)]
           (is (= "text" (:type result))
