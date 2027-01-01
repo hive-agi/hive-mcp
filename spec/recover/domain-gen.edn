@@ -1,0 +1,17 @@
+;; hive-domain.proto configuration for the OOM-RECOVER spec module.
+;; Run from this directory: scripts/gen.sh (generate, verify, drift check).
+;;
+;; :proto-paths names the hive-domain options proto from the pinned reference
+;; worktree (hive-domain PR 49 at 9a54dfc); it moves with the dependency to the
+;; released hive-domain 0.3.0. :domain-version mirrors VERSION (the workspace
+;; gen task rewrites it from VERSION).
+{:project-dir "."
+ :proto-paths ["proto" "../../../hive-domain-ref-pr49/proto"]
+ :files ["hive/recover/v1/recover.proto"]
+ :namespace hive.recover.domain.generated.recover-v1
+ :output-dir "lib/clojure/src-generated"
+ :domain-id :hive.recover/v1
+ :domain-version "0.1.0"
+ :kondo-export {:group "hive-mcp"
+                :artifact "recover-spec"
+                :resources-dir "lib/clojure/resources"}}
