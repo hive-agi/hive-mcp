@@ -19,9 +19,12 @@
        "to test: index, ask again, and look for the namespace's own test. Add the tests you "
        "wrote, and run only those with `code carto run-tests namespace=<ns> scope=<your "
        "worktree>` (raise `timeout_ms` for a slow one), or in the warm nREPL your worktree "
-       "already has. Name them in your report. Do not run the whole suite: CI runs it on the "
-       "pull request. If the repository has no CI workflow, say so in your report; the suite "
-       "was then not run."))
+       "already has. If your tools are sandboxed, `carto auto` and `carto run-tests` are "
+       "refused, because they run your files on the host: skip them, try your code with "
+       "`clojure_eval` (cljw) and `bash`, and let CI run your tests on the pull request. "
+       "Name the tests in your report, and say which ones you did not run yourself. Do not run "
+       "the whole suite: CI runs it on the pull request. If the repository has no CI workflow, "
+       "say so in your report; the suite was then not run."))
 
 (def clojure-markers
   "Files that make a directory a Clojure project."
