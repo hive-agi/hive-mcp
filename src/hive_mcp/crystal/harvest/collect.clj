@@ -35,7 +35,9 @@
             [hive-mcp.crystal.harvest.git-scopes :as git-scopes]
             [malli.core :as m]
             [hive-mcp.crystal.harvest.by-scope :as bs]
-            [malli.util :as mu]))
+            [malli.util :as mu]
+            [hive-mcp.crystal.ownership :as ownership]
+            [hive-mcp.crystal.harvest.ledger :as ledger]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -100,7 +102,9 @@
            [:agent-id    {:optional true} [:maybe :string]]
            [:session-ref {:optional true} [:maybe :map]]
            [:parent-of   {:optional true} [:maybe [:map-of :string :string]]]
-           [:lineage     {:optional true} [:maybe [:set :string]]]]])
+           [:lineage     {:optional true} [:maybe [:set :string]]]
+           [:spans       {:optional true} [:maybe ownership/Spans]]
+           [:roots       {:optional true} [:maybe [:sequential :string]]]]])
 
 (def HarvestErr
   "A source failure carried under :error / :errors."
@@ -228,31 +232,42 @@
   (when (and (string? t) (str/starts-with? t prefix))
     (subs t (count prefix))))
 
-(defn authored-by-lineage?
-  "True when memory entry ENTRY carries an `agent:<id>` or `agent-session:<id>`
-   tag whose id is in LINEAGE. Pure. The bare `coordinator` role is never in a
-   lineage, so the shared `agent:coordinator` tag attributes nothing; the
-   per-session `agent-session:coordinator:<hex>` tag does.
-   Kanban 20261214102140-0d437abb."
-  [entry lineage]
-  (boolean (some (fn [t] (or (contains? lineage (tag-id t "agent:"))
-                             (contains? lineage (tag-id t "agent-session:"))))
-                 (:tags entry))))
+(defn- entry-authors
+  "The agents the tags of memory entry ENTRY name as its writer. The
+   `agent-session:` tag is who made the request, `agent:` what the caller put
+   down, so beside a session an `agent:` counts only when the session is a
+   process of that ling (`<slave-id>:<instance>`)."
+  [entry]
+  (let [ids      (fn [prefix] (keep #(tag-id % prefix) (:tags entry)))
+        sessions (ids "agent-session:")]
+    (cond->> (ids "agent:")
+      (seq sessions) (filter (fn [id] (and (not= ctx/coordinator-role id)
+                                           (some #(str/starts-with? % (str id ":")) sessions))))
+      :always        (concat sessions))))
 
-(m/=> authored-by-lineage? [:=> [:cat [:maybe :map] [:set :string]] :boolean])
+(defn authored-by-lineage?
+  "True when memory entry ENTRY was written by an agent of LINEAGE
+   (`entry-authors`), at a time the agent was LINEAGE's. Pure. The bare
+   `coordinator` role is never in a lineage, so the shared `agent:coordinator`
+   tag attributes nothing; the per-session `agent-session:coordinator:<hex>` tag
+   does. Kanban 20261214102140-0d437abb."
+  [entry lineage]
+  (boolean (some #(ownership/names? lineage % (:created entry)) (entry-authors entry))))
+
+(m/=> authored-by-lineage? [:=> [:cat [:maybe :map] ownership/Lineage] :boolean])
 
 (defn scope-rows-by-agent
-  "Keep the registry rows whose AGENT-KEY value is in LINEAGE. Pure. A nil
-   lineage means the caller asked for no scoping and ROWS come back as they
-   are; with a lineage, a row that names no agent cannot be attributed to the
-   caller and is dropped.
+  "Keep the registry rows whose AGENT-KEY value is in LINEAGE at the time under
+   AT-KEY. Pure. A nil lineage means the caller asked for no scoping and ROWS
+   come back as they are; with a lineage, a row that names no agent cannot be
+   attributed to the caller and is dropped.
    Kanban 20261214102140-0d437abb."
-  [rows agent-key lineage]
+  [rows agent-key at-key lineage]
   (if (nil? lineage)
     rows
-    (filterv #(contains? lineage (get % agent-key)) rows)))
+    (filterv #(ownership/names? lineage (get % agent-key) (get % at-key)) rows)))
 
-(m/=> scope-rows-by-agent [:=> [:cat [:maybe [:sequential [:maybe :map]]] :keyword [:maybe [:set :string]]] [:sequential :any]])
+(m/=> scope-rows-by-agent [:=> [:cat [:maybe [:sequential [:maybe :map]]] :keyword :keyword [:maybe ownership/Lineage]] [:sequential :any]])
 
 (defn scope-task-harvest
   "Narrow a `harvest-tasks-direct` result to LINEAGE. Pure. A DataScript row is
@@ -264,23 +279,23 @@
     h
     (let [mine (filterv #(if (= :chroma (:source %))
                            (authored-by-lineage? % lineage)
-                           (contains? lineage (:agent-id %)))
+                           (ownership/names? lineage (:agent-id %) (:completed-at %)))
                         (:tasks h))]
       (assoc h :tasks mine :count (count mine)
              :ds-count (count (filter #(= :datascript (:source %)) mine))
              :chroma-count (count (filter #(= :chroma (:source %)) mine))))))
 
-(m/=> scope-task-harvest [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+(m/=> scope-task-harvest [:=> [:cat [:maybe :map] [:maybe ownership/Lineage]] [:maybe :map]])
 
 (defn scope-kanban-activity
   "Narrow a `harvest-kanban-activity` result to LINEAGE by :agent-id. Pure."
   [h lineage]
   (if (nil? lineage)
     h
-    (let [mine (scope-rows-by-agent (:tasks-completed h) :agent-id lineage)]
+    (let [mine (scope-rows-by-agent (:tasks-completed h) :agent-id :completed-at lineage)]
       (assoc h :tasks-completed mine :completed-count (count mine)))))
 
-(m/=> scope-kanban-activity [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+(m/=> scope-kanban-activity [:=> [:cat [:maybe :map] [:maybe ownership/Lineage]] [:maybe :map]])
 
 (defn scope-kanban-movements
   "Narrow a `harvest-kanban-movements-direct` result to LINEAGE by the
@@ -289,13 +304,13 @@
   [h lineage]
   (if (nil? lineage)
     h
-    (let [mine (scope-rows-by-agent (:movements h) :kanban-movement/agent-id lineage)]
+    (let [mine (scope-rows-by-agent (:movements h) :kanban-movement/agent-id :kanban-movement/at lineage)]
       (assoc h :movements mine :count (count mine)
              :transitions (frequencies
                            (map #(str (or (:kanban-movement/from %) "nil") "->" (:kanban-movement/to %))
                                 mine))))))
 
-(m/=> scope-kanban-movements [:=> [:cat [:maybe :map] [:maybe [:set :string]]] [:maybe :map]])
+(m/=> scope-kanban-movements [:=> [:cat [:maybe :map] [:maybe ownership/Lineage]] [:maybe :map]])
 
 (defn moved-cards
   "The cards a harvest's kanban movements moved: [{:id :from :to :title}] in
@@ -410,15 +425,33 @@
                       (git-scopes/harvest-descendant-commits (partial git-log-since since) repos))
                      root-result))))
 
+(defn- session-start
+  "Boundary: when the work of a wrap began: the earliest start recorded for one
+   of ROOTS, else that of AGENT-ID, else the server's. A root nothing was
+   recorded for answers the server's, so that one is not taken for its own."
+  [agent-id roots]
+  (let [server (crystal/get-session-start nil)]
+    (or (first (sort (remove #{server} (keep crystal/get-session-start roots))))
+        (crystal/get-session-start agent-id)
+        (crystal/get-session-start "_global")
+        server)))
+
+(defn- read-since
+  "Pure: how far back the shouts and KG edges of a wrap are read: to START, or
+   to where one of the stretches of CLAIM begins, when that is earlier. A ling
+   goes on working after its coordinator's wrap, before the coordinator's next
+   session start is recorded."
+  [^java.time.Instant start claim]
+  (let [begins (into (if start [(.toEpochMilli start)] [])
+                     (comp (mapcat val) (map first) (filter pos?))
+                     (:spans claim))]
+    (when (seq begins) (java.time.Instant/ofEpochMilli (apply min begins)))))
+
 (defn- harvest-commits-direct
-  "Harvest git commits via JVM subprocess (no Emacs roundtrip)."
-  [{:keys [directory agent-id]}]
+  "Harvest git commits since START via JVM subprocess (no Emacs roundtrip)."
+  [{:keys [directory ^java.time.Instant start]}]
   (result/rescue {:commits [] :count 0}
                  (let [dir (or directory (ctx/current-directory))
-                       effective-agent (or agent-id (ctx/current-agent-id))
-                       start (or (crystal/get-session-start effective-agent)
-                                 (crystal/get-session-start "_global")
-                                 (crystal/get-session-start nil))
                        since (if start (.toString start) "midnight")
                        t0 (System/currentTimeMillis)
                        {:keys [exit out err]} (sh "git" "log"
@@ -446,32 +479,28 @@
                          dir since))))))
 
 (defn- harvest-hivemind-messages
-  "Harvest hivemind shouts since session start (no Emacs roundtrip).
+  "Harvest hivemind shouts since SINCE (no Emacs roundtrip).
 
-   :lineage, when given, is the set of agent ids whose shouts belong to this
-   wrap: the caller and its own lings. Without it every author in the project
+   :lineage, when given, is the `ownership/Lineage` whose shouts belong to this
+   wrap: the caller's and its own lings'. Without it every author in the project
    (and every author's `global` shouts) is returned, which is how a wrap came
    to summarize other sessions' work. Kanban 20261002152638-34671747."
-  [{:keys [directory agent-id lineage]}]
+  [{:keys [directory ^java.time.Instant since lineage]}]
   (result/rescue {:messages [] :count 0}
                  (let [dir (or directory (ctx/current-directory))
                        project-id (when dir (scope/get-current-project-id dir))
-                       effective-agent (or agent-id (ctx/current-agent-id))
-                       start (or (crystal/get-session-start effective-agent)
-                                 (crystal/get-session-start "_global")
-                                 (crystal/get-session-start nil))
-                       since-ms (if start (.toEpochMilli start) 0)
+                       since-ms (if since (.toEpochMilli since) 0)
                        t0 (System/currentTimeMillis)
                        fetched (piggyback/fetch-history :since since-ms
                                                         :limit (if lineage 5000 100)
                                                         :project-id project-id)
                        messages (if lineage
-                                  (->> fetched (filter #(contains? lineage (:a %))) (take 100) vec)
+                                  (->> fetched (filter #(ownership/names? lineage (:a %) (:ts %))) (take 100) vec)
                                   fetched)
                        ms (- (System/currentTimeMillis) t0)]
                    (log/info "harvest-hivemind-messages:" (count messages) "shouts in" ms "ms"
-                             "since" (or (some-> start .toString) "epoch")
-                             "lineage:" (some-> lineage count))
+                             "since" (or (some-> since .toString) "epoch")
+                             "scoped?" (some? lineage))
                    {:messages (vec messages)
                     :count (count messages)
                     :project-id project-id})))
@@ -505,31 +534,39 @@
                     :completed-count (count completed)
                     :project-id project-id})))
 
+(def ^:private harvested-edge-cap
+  "The most KG edges one harvest carries, oldest first."
+  200)
+
+(defn- session-edges
+  "Boundary: the KG edges written in PROJECT-ID since START, only those of
+   LINEAGE when there is one. The cap applies after the authors are known, so
+   the edges of a busy neighbour cannot crowd out the caller's own."
+  [start project-id lineage]
+  (let [since (fn [limit]
+                (kg-edges/get-edges-since start
+                                          :scope project-id
+                                          :limit limit
+                                          :exclude-relations #{:co-accessed}))]
+    (vec (if lineage
+           (take harvested-edge-cap (ownership/own-edges (since Integer/MAX_VALUE) lineage))
+           (since harvested-edge-cap)))))
+
 (defn- harvest-kg-edges-direct
-  "Harvest KG edges created since session start (no Emacs roundtrip)."
-  [{:keys [directory agent-id]}]
+  "Harvest the KG edges created since SINCE (no Emacs roundtrip), by the agents
+   of :lineage when it is given."
+  [{:keys [directory since lineage]}]
   (result/rescue {:edges [] :count 0 :by-relation {}}
                  (let [dir (or directory (ctx/current-directory))
                        project-id (when dir (scope/get-current-project-id dir))
-                       effective-agent (or agent-id (ctx/current-agent-id))
-                       start (or (crystal/get-session-start effective-agent)
-                                 (crystal/get-session-start "_global")
-                                 (crystal/get-session-start nil))
                        t0 (System/currentTimeMillis)]
-                   (if start
-                     (let [edges (kg-edges/get-edges-since start
-                                                           :scope project-id
-                                                           :limit 200
-                                                           :exclude-relations #{:co-accessed})
-                           by-relation (reduce (fn [acc e]
-                                                 (let [rel (keyword (or (:kg-edge/relation e) "unknown"))]
-                                                   (update acc rel (fnil inc 0))))
-                                               {}
-                                               edges)
+                   (if since
+                     (let [edges (session-edges since project-id lineage)
+                           by-relation (frequencies (map #(keyword (or (:kg-edge/relation %) "unknown")) edges))
                            ms (- (System/currentTimeMillis) t0)]
                        (log/info "harvest-kg-edges-direct:" (count edges) "edges in" ms "ms"
                                  "by-relation:" by-relation)
-                       {:edges (vec edges)
+                       {:edges edges
                         :count (count edges)
                         :by-relation by-relation
                         :project-id project-id})
@@ -570,69 +607,22 @@
 ;; Harvest Result Assembly (pure)
 ;; =============================================================================
 
-(defn lineage-agent-ids
-  "The agent ids whose activity belongs to `agent-id`'s wrap: itself plus every
-   slave whose parent chain reaches it. Pure over `slaves`, the swarm rows
-   ({:slave/id, :slave/parent-id or :slave/parent {:slave/id}}).
-
-   nil for a blank id or the bare `coordinator` role: the role names every
-   coordinator session at once, so it owns no one's shouts.
-   Kanban 20261002152638-34671747."
-  [agent-id slaves]
-  (when (and (string? agent-id)
-             (not (str/blank? agent-id))
-             (not= ctx/coordinator-role agent-id))
-    (let [parent (into {}
-                       (keep (fn [s]
-                               (let [id (:slave/id s)
-                                     p  (or (:slave/parent-id s)
-                                            (get-in s [:slave/parent :slave/id]))]
-                                 (when (and id p (not= id p)) [id p]))))
-                       slaves)
-          owned? (fn [id]
-                   (loop [cur id seen #{}]
-                     (cond
-                       (= cur agent-id)      true
-                       (nil? cur)            false
-                       (contains? seen cur)  false
-                       :else (recur (get parent cur) (conj seen cur)))))]
-      (into #{agent-id} (filter owned?) (keys parent)))))
-
-(m/=> lineage-agent-ids [:=> [:cat :any [:maybe [:sequential [:maybe :map]]]] [:maybe [:set :string]]])
-
 (defn scope-recalls
   "Keep the recall-buffer entries read by `lineage` in `project-id`. Pure.
-   An event carries its reader as :agent-id and its project as :project; an
-   event that names neither cannot be attributed and is dropped."
+   An event carries its reader as :agent-id, its :timestamp and its project as
+   :project; an event that names no reader or no project cannot be attributed
+   and is dropped."
   [recalls lineage project-id]
   (into {}
         (keep (fn [[id events]]
-                (let [mine (filterv #(and (contains? lineage (:agent-id %))
-                                          (= project-id (:project %)))
+                (let [mine (filterv #(and (= project-id (:project %))
+                                          (ownership/names? (or lineage #{}) (:agent-id %) (:timestamp %)))
                                     events)]
                   (when (seq mine) [id mine]))))
         recalls))
 
-(m/=> scope-recalls [:=> [:cat [:maybe [:map-of :any [:sequential [:maybe :map]]]] [:maybe [:set :string]] [:maybe :string]]
+(m/=> scope-recalls [:=> [:cat [:maybe [:map-of :any [:sequential [:maybe :map]]]] [:maybe ownership/Lineage] [:maybe :string]]
                      [:map-of :any [:vector :map]]])
-
-(defn scope-created-ids
-  "Keep the created entries scoped to `project-id`. Pure. An unscoped entry
-   names no project, so it is not this wrap's to summarize."
-  [entries project-id]
-  (filterv #(= project-id (:project-id %)) entries))
-
-(m/=> scope-created-ids [:=> [:cat [:maybe [:sequential [:maybe :map]]] [:maybe :string]] [:vector [:maybe :map]]])
-
-(defn caller-lineage
-  "Effectful: `lineage-agent-ids` of `agent-id` over the live swarm rows, the
-   value a wrap passes to `harvest-all` as :lineage. Never nil: a caller with
-   no resolvable id (blank, or the bare coordinator role) owns nothing."
-  [agent-id]
-  (or (lineage-agent-ids agent-id (result/rescue [] (ds/get-all-slaves)))
-      #{}))
-
-(m/=> caller-lineage [:=> [:cat :any] [:set :string]])
 
 (defn assemble-harvest-result
   "Pure fn: assembles the final harvest result map from deref'd harvest data.
@@ -763,19 +753,20 @@
 
 (defn- start-harvest-sources!
   "Boundary: start the 8 parallel source reads on the IO pool. Returns a map of
-   source key -> future."
-  [{:keys [dir effective-agent project-id scoped lineage]}]
-  {:progress   (pool/with-io (harvest-progress-direct {:directory dir :lineage lineage}))
-   :tasks      (pool/with-io (scope-task-harvest (harvest-tasks-direct scoped) lineage))
-   :commits    (pool/with-io (harvest-commits-direct {:directory dir :agent-id effective-agent}))
+   source key -> future. :writers is the `ownership/Lineage` every row is
+   matched against; git commits name no agent and are taken as they are."
+  [{:keys [dir project-id scoped writers start since]}]
+  {:progress   (pool/with-io (harvest-progress-direct {:directory dir :lineage writers}))
+   :tasks      (pool/with-io (scope-task-harvest (harvest-tasks-direct scoped) writers))
+   :commits    (pool/with-io (harvest-commits-direct {:directory dir :start start}))
    :recalls    (pool/with-io (let [all (result/rescue {} (recall/get-buffered-recalls))]
-                               (if lineage
-                                 (scope-recalls all lineage project-id)
+                               (if writers
+                                 (scope-recalls all writers project-id)
                                  all)))
-   :hivemind   (pool/with-io (harvest-hivemind-messages {:directory dir, :agent-id effective-agent, :lineage lineage}))
-   :kanban     (pool/with-io (scope-kanban-activity (harvest-kanban-activity scoped) lineage))
-   :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :agent-id effective-agent}))
-   :kanban-mvs (pool/with-io (scope-kanban-movements (harvest-kanban-movements-direct scoped) lineage))})
+   :hivemind   (pool/with-io (harvest-hivemind-messages {:directory dir :since since :lineage writers}))
+   :kanban     (pool/with-io (scope-kanban-activity (harvest-kanban-activity scoped) writers))
+   :kg-edges   (pool/with-io (harvest-kg-edges-direct {:directory dir :since since :lineage writers}))
+   :kanban-mvs (pool/with-io (scope-kanban-movements (harvest-kanban-movements-direct scoped) writers))})
 
 (defn- await-harvest-sources
   "Boundary: deref every source future against the harvest deadline. A source
@@ -798,37 +789,49 @@
   (filterv some? (map :error [progress tasks commits hivemind kanban kg-edges kanban-mvs])))
 
 (defn- harvest-session-timing
-  "Boundary: the session's temporal metadata, empty when it cannot be read."
-  [effective-agent]
-  (let [session-start (or (crystal/get-session-start effective-agent)
-                          (crystal/get-session-start "_global")
-                          (crystal/get-session-start nil))]
-    (result/rescue
-     {:session-start nil :session-end nil :duration-minutes 0}
-     (crystal/session-timing-metadata session-start (java.time.Instant/now)))))
+  "Boundary: the temporal metadata of a session begun at START, empty when it
+   cannot be read."
+  [start]
+  (result/rescue
+   {:session-start nil :session-end nil :duration-minutes 0}
+   (crystal/session-timing-metadata start (java.time.Instant/now))))
 
 (defn- flush-created-ids!
-  "Boundary: drain the buffered created-memory ids for PROJECT-ID, narrowed to
-   the caller's lineage when it has one."
+  "Boundary: drain the buffered created-memory ids of PROJECT-ID. With a
+   LINEAGE only what its agents wrote is taken: another session working in the
+   same project keeps its entries for its own wrap."
   [project-id lineage]
-  (let [flushed (result/rescue [] (recall/flush-created-ids! project-id))]
-    (if lineage
-      (scope-created-ids flushed project-id)
-      flushed)))
+  (result/rescue []
+                 (if lineage
+                   (recall/flush-created-ids! project-id lineage)
+                   (recall/flush-created-ids! project-id))))
 
 (defn- harvest-world
   "Boundary: resolve who and where this harvest is for. The swarm world is read
    ONCE for the whole harvest: a coordinator owns a row by walking the parent map
-   upward, and paying for it per source would read the store three times."
-  [{:keys [directory agent-id session-ref parent-of lineage]}]
-  (let [dir (or directory (ctx/current-directory))
+   upward, and paying for it per source would read the store three times.
+   With SPANS it takes this wrap's :claim on them, last, so that nothing here
+   can fail with the claim taken. :writers is the `ownership/Lineage` the
+   harvested rows are matched against, the finest one there is."
+  [{:keys [directory agent-id session-ref parent-of lineage spans roots]}]
+  (let [now (System/currentTimeMillis)
+        dir (or directory (ctx/current-directory))
         parent-of (or parent-of
                       (when session-ref
-                        (result/rescue {} (session/parent-of))))]
+                        (result/rescue {} (session/parent-of))))
+        effective-agent (or agent-id (ctx/current-agent-id))
+        project-id (when dir (scope/get-current-project-id dir))
+        start (session-start effective-agent roots)
+        claim (when spans (ledger/take! project-id spans now))]
     {:dir dir
-     :effective-agent (or agent-id (ctx/current-agent-id))
-     :project-id (when dir (scope/get-current-project-id dir))
+     :effective-agent effective-agent
+     :project-id project-id
      :lineage lineage
+     :spans spans
+     :claim claim
+     :writers (or claim lineage)
+     :start start
+     :since (read-since start claim)
      :scoped {:directory dir :session-ref session-ref :parent-of parent-of}}))
 
 (defn- log-harvest-timing!
@@ -847,7 +850,7 @@
    harvest consumed (so the wrap clears exactly that and leaves a concurrent
    session's rows alone) and, for a caller-scoped harvest, the scope the
    synthesizer's own shout filter reads."
-  [{:keys [dir effective-agent project-id lineage]} sources extras session-ref]
+  [{:keys [dir effective-agent project-id lineage spans]} sources extras session-ref]
   (let [{:keys [tasks kanban-mvs]} sources]
     (cond->
      (assoc
@@ -862,8 +865,26 @@
                                                    (:movements kanban-mvs))))
       :cards-moved            (moved-cards kanban-mvs)
       :session-ref            session-ref)
-      lineage (assoc :project-id project-id
-                     :coordination-agent-ids (vec (sort lineage))))))
+      (or spans lineage) (assoc :project-id project-id
+                                :coordination-agent-ids (vec (sort (if spans (keys spans) lineage)))))))
+
+(defn- put-back!
+  "Boundary: undo what a harvest TAKEN: its CREATED memories wait again, and its
+   CLAIM is free for the next wrap."
+  [{:keys [project-id claim created]}]
+  (recall/restore-created-ids! created)
+  (when claim (ledger/give-back! project-id claim)))
+
+(defn give-back!
+  "Boundary: put back what the harvest HARVESTED took, for a wrap that stored
+   nothing. The memories wait in their buffer again and the next wrap counts
+   what this one did not. A HARVESTED that took nothing, or that came from
+   somewhere else, changes nothing."
+  [harvested]
+  (some-> harvested meta ::taken put-back!)
+  nil)
+
+(m/=> give-back! [:=> [:cat [:maybe :map]] :nil])
 
 (defn harvest-all
   "Harvest all session data for wrap crystallization.
@@ -886,6 +907,18 @@
      :parent-of   -- session-id -> parent session-id, for the ownership walk.
                      Derived from the swarm world when a ref is given and this
                      is absent.
+     :lineage     -- the agent ids this harvest speaks for
+                     (`crystal.wrap-scope/caller-scope`);
+                     without it every author's activity is read.
+     :spans       -- those ids with the times they were this session's. With
+                     them each row is counted by one wrap only
+                     (`crystal.harvest.ledger`).
+     :roots       -- the agents among them the wrap was asked for; the harvest
+                     reaches back to the earliest session start of these.
+
+   The created memories and the counted time are TAKEN: a caller that then
+   stores nothing hands the harvest to `give-back!`. A harvest that fails puts
+   them back itself.
 
    CPPB: `harvest-world` (collect scope) -> `start-harvest-sources!` /
    `await-harvest-sources` (collect) -> `finish-harvest` (pure assemble)."
@@ -893,21 +926,28 @@
   ([{:keys [session-ref], :as opts}]
    (result/rescue
     (harvest-failure-fallback)
-    (let [world (harvest-world opts)
-          t0 (System/currentTimeMillis)
-          sources (await-harvest-sources (start-harvest-sources! world))
-          _ (log-harvest-timing! t0 sources session-ref)
-          {:keys [effective-agent project-id lineage]} world
-          created (flush-created-ids! project-id lineage)
-          _ (log/info "harvest-all: flushed" (count created)
-                      "created-ids for project-id" project-id
-                      "ids:" (mapv :id created))]
-      (finish-harvest world sources
-                      {:session-timing (harvest-session-timing effective-agent)
-                       :memory-ids-created created
-                       :memory-ids-accessed (vec (keys (:recalls sources)))
-                       :session (crystal/session-id)}
-                      session-ref)))))
+    (let [{:keys [project-id claim start spans lineage] :as world} (harvest-world opts)
+          taken (volatile! {:project-id project-id :claim claim :created []})]
+      (try
+        (let [t0 (System/currentTimeMillis)
+              sources (await-harvest-sources (start-harvest-sources! world))
+              _ (log-harvest-timing! t0 sources session-ref)
+              ;; Whole spans, not the claim: the buffer gives each entry once.
+              created (flush-created-ids! project-id (or spans lineage))
+              _ (vswap! taken assoc :created created)
+              _ (log/info "harvest-all: flushed" (count created)
+                          "created-ids for project-id" project-id
+                          "ids:" (mapv :id created))]
+          (vary-meta (finish-harvest world sources
+                                     {:session-timing (harvest-session-timing start)
+                                      :memory-ids-created created
+                                      :memory-ids-accessed (vec (keys (:recalls sources)))
+                                      :session (crystal/session-id)}
+                                     session-ref)
+                     assoc ::taken @taken))
+        (catch Throwable t
+          (put-back! @taken)
+          (throw t)))))))
 
 (m/=> harvest-all
       [:function
@@ -954,7 +994,7 @@
                "scope-datums:" (part/scope-datum-count hbs)
                "umbrella-datums:" (part/umbrella-datum-count hbs)
                "source-pid:" source-pid)
-     (assoc hbs
+     (assoc (vary-meta hbs merge (select-keys (meta legacy) [::taken]))
             :directory dir
             :agent-id  (or agent-id (:agent-id legacy))
             :session   (:session legacy)

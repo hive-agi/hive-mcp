@@ -13,35 +13,6 @@
 
 (def ^:private Id [:enum "coord" "ling-a" "ling-b" "ling-c" "stranger"])
 
-(hst/deftrifecta-from-schema lineage-agent-ids-contract
-  hive-mcp.crystal.harvest.collect/lineage-agent-ids
-  {:in  [:cat [:enum "coord" "ling-a" "" "coordinator" nil]
-         [:vector [:map [:slave/id Id] [:slave/parent-id {:optional true} Id]]]]
-   :out [:maybe [:set :string]]
-   :rel (fn [[root slaves] out]
-          (if (contains? #{"" "coordinator" nil} root)
-            (nil? out)
-            (let [parent (into {} (keep (fn [{:slave/keys [id parent-id]}]
-                                          (when (and parent-id (not= id parent-id)) [id parent-id])))
-                               slaves)
-                  reaches? (fn [id] (loop [c id seen #{}]
-                                      (cond (= c root) true
-                                            (or (nil? c) (seen c)) false
-                                            :else (recur (parent c) (conj seen c)))))]
-              (= out (into #{root} (filter reaches?) (keys parent))))))
-   :num-tests 200
-   :golden-path "test/golden/hive-mcp/crystal/harvest/lineage-agent-ids-contract.edn"})
-
-(hst/deftrifecta-from-schema scope-created-ids-contract
-  hive-mcp.crystal.harvest.collect/scope-created-ids
-  {:in  [:cat [:vector [:map [:id :string] [:project-id {:optional true} [:enum "hive" "funeraria"]]]]
-         [:enum "hive" "funeraria"]]
-   :out [:vector :map]
-   :rel (fn [[entries pid] out]
-          (= out (filterv #(= pid (:project-id %)) entries)))
-   :num-tests 200
-   :golden-path "test/golden/hive-mcp/crystal/harvest/scope-created-ids-contract.edn"})
-
 (hst/deftrifecta-from-schema scope-recalls-contract
   hive-mcp.crystal.harvest.collect/scope-recalls
   {:in  [:cat [:map-of [:enum "m1" "m2" "m3"]

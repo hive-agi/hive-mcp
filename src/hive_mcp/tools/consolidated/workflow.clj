@@ -10,7 +10,8 @@
    Includes defense-in-depth guard: child lings (spawned agents) are
    denied from executing forge-strike to prevent recursive self-call
    chains."
-  (:require [hive-mcp.tools.cli :refer [make-cli-handler]]
+  (:require [hive-mcp.crystal.wrap-scope :as wrap-scope]
+            [hive-mcp.tools.cli :refer [make-cli-handler]]
             [hive-mcp.tools.core :refer [mcp-error mcp-json]]
             [hive-mcp.tools.result-bridge :as rb]
             [hive-mcp.tools.consolidated.session :as c-session]
@@ -289,7 +290,7 @@
                               "task_filter" {:type "string"
                                              :description "Title prefix filter for survey. E.g. 'result-dsl:' matches all tasks starting with that prefix. More LLM-friendly than exact task_ids."}
                               "agent_id" {:type "string"
-                                          :description "Agent ID for session attribution"}
+                                          :description (str "[wrap/complete] " wrap-scope/agent-id-help)}
                               "directory" {:type "string"
                                            :description "Working directory for project scoping"}
                               "ast" {:type "string"

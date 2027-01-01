@@ -14,6 +14,7 @@
             [hive-mcp.crystal.harvest.collect :as collect]
             [hive-mcp.crystal.wrap-context :as wrap-context]
             [hive-mcp.crystal.synthesis :as synthesis]
+            [hive-mcp.crystal.wrap-scope :as wrap-scope]
             [hive-mcp.swarm.datascript :as ds]
             [hive-mcp.tools.memory.scope :as scope]
             [hive-mcp.events.core :as ev]
@@ -135,34 +136,68 @@
 ;;; Harvest / Crystallize Helpers
 ;;; =============================================================================
 
-(defn- harvest
-  "Harvest session data. Returns Result.
+(defn- caller-scope
+  "`wrap-scope/caller-scope` of a wrap asked for AGENT-ID by the request in
+   flight."
+  [agent-id]
+  (wrap-scope/caller-scope agent-id (:id (ctx/current-attribution agent-id))))
 
-   Scoped to the caller: :lineage (the agent and its own lings) restricts the
-   hivemind shouts, the recall buffer and the created ids to what that lineage
-   did in the directory's project, so a wrap cannot summarize another
-   session's work. Kanban 20261002152638-34671747."
-  ([effective-dir] (harvest effective-dir nil))
-  ([effective-dir agent-id]
-   (result/try-effect* :crystal/harvest-failed
-                       (collect/harvest-all {:directory effective-dir
-                                             :agent-id agent-id
-                                             :lineage (collect/caller-lineage agent-id)}))))
+(defn wrap-refusal
+  "Why the request in flight may not wrap AGENT-ID, naming both, or nil when it
+   may. For an entry point that changes something before the harvest, which
+   refuses by itself."
+  [agent-id]
+  (:refused (caller-scope agent-id)))
+
+(m/=> wrap-refusal [:=> [:cat [:maybe :string]] [:maybe :string]])
+
+(defn- harvest
+  "Harvest session data. Returns Result, its :ok the harvest with the :roots it
+   was taken for.
+
+   Scoped to the caller (`wrap-scope/caller-scope`): the agent, its own lings
+   and the identity its writes are attributed to restrict everything but the git
+   commits to what they did in the directory's project, so a wrap cannot
+   summarize another session's work. An agent the caller may not wrap is
+   refused, with nothing taken. Kanban 20261002152638-34671747."
+  [effective-dir agent-id]
+  (let [scope (caller-scope agent-id)]
+    (if-let [why (:refused scope)]
+      (result/err :crystal/wrap-refused {:message why})
+      (result/let-ok [harvested (result/try-effect*
+                                 :crystal/harvest-failed
+                                 (collect/harvest-all
+                                  (merge {:directory effective-dir :agent-id agent-id} scope)))]
+        (if (some #(= "harvest-all" (:fn %)) (:errors harvested))
+          (result/err :crystal/harvest-failed
+                      {:message "The harvest failed; what it had taken is kept for the next wrap."})
+          (result/ok (vary-meta harvested assoc ::roots (:roots scope))))))))
+
+(defn- reset-session-starts!
+  "Boundary: the sessions a finished wrap of HARVESTED was taken for, AGENT-ID's
+   among them, begin anew."
+  [agent-id harvested]
+  (run! crystal/reset-session-start! (distinct (cons agent-id (::roots (meta harvested))))))
 
 (defn- crystallize-session-result
   "Run crystallize-session, handling domain-level :error. Returns Result.
    A result with BOTH :summary-id and :error/:lifecycle-error is a partial
-   success — the entry was stored but lifecycle ops had issues. Treat as ok."
+   success — the entry was stored but lifecycle ops had issues. Treat as ok.
+   When no summary was stored, whatever the reason, HARVESTED goes back to the
+   queue it was taken from (`collect/give-back!`)."
   [harvested project-id]
-  (try
-    (let [r (synthesis/synthesize harvested)]
-      (if (and (:error r) (not (:summary-id r)))
-        (result/err :crystal/crystallize-failed
-                    {:message (:error r) :project-id project-id})
-        (result/ok r)))
-    (catch Exception e
-      (result/err :crystal/crystallize-failed
-                  {:message (.getMessage e)}))))
+  (let [r (try
+            (let [r (synthesis/synthesize harvested)]
+              (if (and (:error r) (not (:summary-id r)))
+                (result/err :crystal/crystallize-failed
+                            {:message (:error r) :project-id project-id})
+                (result/ok r)))
+            (catch Throwable t
+              (result/err :crystal/crystallize-failed
+                          {:message (or (ex-message t) (str (class t)))})))]
+    (when-not (:summary-id (:ok r))
+      (collect/give-back! harvested))
+    r))
 
 (defn wrap-notify-data
   "Build the notification from harvested memory IDs and successfully stored
@@ -199,12 +234,14 @@
 ;;; =============================================================================
 
 (defn- gather*
-  "Gather session data. Returns Result with combined crystal + elisp data."
+  "Gather session data. Returns Result with combined crystal + elisp data. It
+   stores nothing, so what the harvest took goes back at once."
   [{:keys [directory] :as params}]
   (let [effective-dir (or directory (ctx/current-directory))
         effective-agent (resolve-agent params)]
     (log/info "wrap-gather with crystal harvesting" (str "directory:" effective-dir))
-    (result/let-ok [harvested (harvest effective-dir effective-agent)]
+    (result/let-ok [harvested (harvest effective-dir effective-agent)
+                    _ (result/ok (collect/give-back! harvested))]
                    (let [elisp-result (fetch-elisp-data effective-dir)
                          context (gather-context effective-dir elisp-result)]
                      (result/ok {:crystal harvested
@@ -255,7 +292,8 @@
         (do
           (log/info "wrap-crystallize: skipped no-activity"
                     "agent:" effective-agent "project:" project-id)
-          (crystal/reset-session-start! effective-agent)
+          (collect/give-back! harvested)
+          (reset-session-starts! effective-agent harvested)
           (result/ok (no-activity-answer harvested effective-agent project-id)))
         (result/let-ok [cr-result (crystallize-session-result harvested project-id)
                         _t2 (do (log/info "wrap-crystallize: crystallize" (- (System/currentTimeMillis) t-start) "ms")
@@ -271,7 +309,8 @@
                   (catch Throwable t
                     (log/warn "wrap-crystallize: KG edges failed" (ex-message t)))))))
             (emit-wrap-notify! effective-agent harvested cr-result project-id safe-stats)
-            (crystal/reset-session-start! effective-agent)
+            (when summary-id
+              (reset-session-starts! effective-agent harvested))
             (log/info "wrap-crystallize: total" (- (System/currentTimeMillis) t-start) "ms")
             (result/ok (assoc cr-result
                               :project-id project-id

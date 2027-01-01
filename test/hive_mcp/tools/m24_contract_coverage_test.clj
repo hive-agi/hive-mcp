@@ -57,8 +57,9 @@
     ;; (L1216-PHASE-AGENTS: the snake/kebab readers of kanban create/update)
     ;; 169 = 167 + memory-kanban handle-mem-kanban-release,
     ;; handle-mem-kanban-transfer (KANBAN-RELEASE-IF-OWNER)
-    (is (= 169 (count (:universe report))) "every public defn of the batch")
-    (is (= 169 (count (:covered report))))))
+    ;; 170 = 169 + crystal/wrap-refusal (why a wrap of another session is refused)
+    (is (= 170 (count (:universe report))) "every public defn of the batch")
+    (is (= 170 (count (:covered report))))))
 
 (deftest every-m24-contract-generates-both-sides
   (doseq [ns-sym batch-nss

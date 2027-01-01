@@ -45,6 +45,36 @@
       (log/warn "native-wrap: fold planning failed, writing fresh:" (ex-message t))
       (vec wraps))))
 
+(defn- store-wraps!
+  "Boundary: write the wraps of the harvest HBS, folding into the summaries CH
+   already holds of today. Answers [persist-result synthesis folded-count], the
+   middle one nil unless the synthesis is delegated. When nothing was written,
+   the harvest goes back to where it was taken from (`coll/give-back!`)."
+  [ch hbs]
+  (try
+    (let [[persist-result :as stored]
+          (if-not (core/synthesis-delegated?)
+            (let [wraps (plan-folds ch (fan/synthesize-wraps hbs))]
+              [(persist/persist-wraps! wraps)
+               nil
+               (count (filter :consolidate-into wraps))])
+            (let [mech (plan-folds ch (fan/mechanical-wraps hbs))
+                  written (persist/persist-wraps! mech)]
+              (try
+                [(persist/upgrade-wraps! written (fan/synthesize-wraps hbs))
+                 "upgraded"
+                 (count (filter :consolidate-into mech))]
+                (catch Throwable t
+                  (log/warn t "native-wrap: synthesis failed, mechanical wrap kept")
+                  [written (str "failed: " (ex-message t))
+                   (count (filter :consolidate-into mech))]))))]
+      (when-not (pos? (or (:persisted persist-result) 0))
+        (coll/give-back! hbs))
+      stored)
+    (catch Throwable t
+      (coll/give-back! hbs)
+      (throw t))))
+
 (defn handle-native-wrap
   "Native multi-scope wrap implementation — Step 8 of plan
    `20260504173159-46dc47f1`.
@@ -88,22 +118,7 @@
         (let [hbs (coll/harvest-all-by-scope {:directory directory
                                               :agent-id  agent-id})
               ch (chain/store-chain)
-              [persist-result synthesis folded]
-              (if-not (core/synthesis-delegated?)
-                (let [wraps (plan-folds ch (fan/synthesize-wraps hbs))]
-                  [(persist/persist-wraps! wraps)
-                   nil
-                   (count (filter :consolidate-into wraps))])
-                (let [mech (plan-folds ch (fan/mechanical-wraps hbs))
-                      written (persist/persist-wraps! mech)]
-                  (try
-                    [(persist/upgrade-wraps! written (fan/synthesize-wraps hbs))
-                     "upgraded"
-                     (count (filter :consolidate-into mech))]
-                    (catch Throwable t
-                      (log/warn t "native-wrap: synthesis failed, mechanical wrap kept")
-                      [written (str "failed: " (ex-message t))
-                       (count (filter :consolidate-into mech))]))))
+              [persist-result synthesis folded] (store-wraps! ch hbs)
               chained (when ch
                         (chain/chain-wraps! ch persist-result))]
           (log/info "native-wrap: completed"

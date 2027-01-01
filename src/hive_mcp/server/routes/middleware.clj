@@ -22,6 +22,7 @@
             [clojure.string :as str]
             [hive-mcp.channel.task-signal :as task-signal]
             [hive-mcp.channel.activation :as activation]
+            [hive-mcp.channel.lineage :as lineage]
             [hive-mcp.channel.blocks :as blocks]
             [hive-spi.guard.ports :as gp]
             [hive-mcp.agent.grant :as grant]
@@ -193,7 +194,9 @@
 (defn touch-caller-activity!
   "Refresh :slave/last-active-at for the registry row `caller-id` belongs to
    (itself, or `<slave-id>` of `<slave-id>:<instance>`). Rows that are absent
-   or explicitly dead are left alone. Never throws."
+   or explicitly dead are left alone. What an instance writes is recorded under
+   its own id, so it is journaled below its slave: the wrap that takes the
+   slave's work then finds the instance's too. Never throws."
   [get-slave caller-id]
   (try
     (when-let [caller (some-> caller-id str not-empty)]
@@ -201,6 +204,8 @@
                                   (grant/slave-ids caller))]
         (let [sid (or (:slave/id slave) id)
               now (System/currentTimeMillis)]
+          (when (not= caller sid)
+            (lineage/remember-spawn! caller sid))
           (when (and (not (false? (:slave/alive? slave))) (claim-touch! sid now))
             (*touch-slave!* sid {:slave/last-active-at now})))))
     (catch Throwable e

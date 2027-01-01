@@ -245,7 +245,7 @@
                               "commit_msg" {:type "string" :description "[session complete] Git commit message"}
                               "task_ids" {:type "array" :items {:type "string"}
                                           :description "[session/workflow] Kanban task IDs to mark done"}
-                              "agent_id" {:type "string" :description "[session/workflow] Agent ID"}
+                              "agent_id" {:type "string" :description "[session/workflow] Agent ID. wrap/complete: yourself (default) or a ling below you; another session only once it has ended"}
                               "ctx_refs" {:type "object"
                                           :description "[session context-reconstruct] Map of category->ctx-id for ref resolution"}
                               "kg_node_ids" {:type "array" :items {:type "string"}

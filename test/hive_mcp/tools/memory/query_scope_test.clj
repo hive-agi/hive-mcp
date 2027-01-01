@@ -38,7 +38,7 @@
                      :tags (conj tags (str "scope:project:" project-id) "test:query-scope")
                      :project-id project-id
                      :duration "ephemeral"
-                     :expires "2026-12-31T23:59:59Z"}))
+                     :expires (str (.plusDays (java.time.ZonedDateTime/now) 30))}))
 
 (defn- query-entries
   "Exercise the registered memory port with legacy keyword options."
