@@ -616,6 +616,8 @@
   ;; supplies its own main and is unaffected.
   :test-swarm
   {:extra-paths ["test-swarm"]
+   :extra-deps {io.github.hive-agi/hive-agent {:mvn/version "1.1.2"}
+                io.github.hive-agi/hive-datascript {:mvn/version "0.2.7"}}
    :jvm-opts ["-Xmx2g" "-Dhive.test=true" "-Dhive.mcp.config=target/test-config/config.edn" "-Dhive.kg.backend=datascript"]
    :main-opts ["-m" "cognitect.test-runner"
                "-d" "test-swarm"
