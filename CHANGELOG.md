@@ -146,6 +146,33 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 - A catchup block that is moved out of the answer to stay under the byte budget
   keeps its `ask` line in the answer. The block of emerged memories was moved
   out in 123 of 152 sessions, and 31 of those still named what was waiting.
+- `session wrap` takes only the memories and KG edges that its own session and
+  the lings below it wrote. Two sessions of one project shared one list, so the
+  first wrap took what the other had written. The rest now waits for the session
+  that wrote it, a write that lands during a wrap is no longer lost, and the
+  limit of 200 edges counts after the filter. A ling counts at any depth, also
+  after it was killed, and so does a live one below a killed one. Lings that
+  Emacs started count too, and so do the writes a ling's process makes under
+  `<slave-id>:<instance>`. When two sessions used one ling name, each gets what
+  was written while the name was its own, and a row that does not say when it
+  was written goes to the present holder. The server remembers the last 10000
+  spawns for this (`hive.spawn-journal.capacity`), in memory only: a restart
+  forgets them.
+- `session wrap agent_id=<name>`, when no agent has that name, also takes what
+  the calling session wrote: a write is recorded under the caller, not under
+  the name. Before, such a wrap missed its own memories.
+- `session wrap` and `session complete` refuse an `agent_id` that is neither the
+  caller nor a ling below it, and say who asked for whom. Before, they took the
+  work of any session they were given. Once that session and every session above
+  it have ended, any caller may still wrap it, so a dead session can be closed.
+  A refused `session complete` makes no commit.
+- What one `session wrap` has counted, the next one does not count again: not
+  after a wrap under a free name, and not in the coordinator's wrap after a ling
+  wrapped itself. Git commits name no agent, so they still show up in both.
+- A `session wrap` that stores no summary gives back the memories it had taken,
+  and the next wrap finds them. Before, they were lost when the synthesis or the
+  store failed. A harvest that breaks now answers an error, not "no activity",
+  and `wrap gather` only shows what is waiting without taking it.
 - The `:repl` chain found no adapter, because nothing in hive-mcp loaded
   the namespace that registers them. Boot now loads the adapters of every
   shipped port before the chains are bound (`transport.adapters`); a namespace

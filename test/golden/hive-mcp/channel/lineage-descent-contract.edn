@@ -1,0 +1,56 @@
+{:case-0
+ {:out {:spans {}, :lineage #{}},
+  :in {:root "coordinator", :pairs [["coord" "ling-c"]]}},
+ :case-1
+ {:out {:spans {}, :lineage #{}},
+  :in
+  {:root nil,
+   :pairs
+   [["ling-c" "ling-b"]
+    ["coord" "ling-b"]
+    ["ling-c" "coord"]
+    ["ling-b" "coord"]
+    ["coord" "ling-c"]
+    ["coord" "coord"]
+    ["ling-c" "ling-b"]
+    ["ling-a" "ling-c"]]}},
+ :case-2
+ {:out
+  {:spans {"ling-a" [[1 nil]], "ling-b" [[4 nil]], "coord" [[0 nil]]},
+   :lineage #{"ling-a" "ling-b" "coord"}},
+  :in
+  {:root "coord",
+   :pairs
+   [["ling-a" "coord"]
+    ["ling-b" "ling-c"]
+    ["ling-b" "ling-c"]
+    ["ling-b" "coord"]]}},
+ :case-3
+ {:out {:spans {}, :lineage #{}},
+  :in
+  {:root "",
+   :pairs
+   [["ling-c" "ling-b"]
+    ["ling-b" "coord"]
+    ["ling-a" "ling-c"]
+    ["ling-b" "ling-a"]
+    ["ling-a" "ling-c"]]}},
+ :case-4
+ {:out {:spans {"coord" [[3 nil]]}, :lineage #{"coord"}},
+  :in
+  {:root "coord",
+   :pairs
+   [["ling-c" "coord"] ["ling-c" "ling-c"] ["coord" "ling-a"]]}},
+ :case-5
+ {:out {:spans {"coord" [[0 nil]]}, :lineage #{"coord"}},
+  :in
+  {:root "coord",
+   :pairs
+   [["ling-a" "ling-a"] ["ling-b" "ling-c"] ["ling-a" "ling-a"]]}},
+ :case-6
+ {:out {:spans {"ling-a" [[0 nil]]}, :lineage #{"ling-a"}},
+  :in
+  {:root "ling-a", :pairs [["ling-c" "coord"] ["coord" "ling-b"]]}},
+ :case-7
+ {:out {:spans {}, :lineage #{}},
+  :in {:root nil, :pairs [["ling-c" "ling-b"] ["ling-c" "ling-c"]]}}}

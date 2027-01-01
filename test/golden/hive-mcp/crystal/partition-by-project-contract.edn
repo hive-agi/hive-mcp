@@ -5,12 +5,14 @@
    [{:adt/variant :entry/scoped,
      :id "l",
      :timestamp "",
-     :project-id ""}]],
+     :project-id "",
+     :type "t"}]],
   :in
   ([{:adt/variant :entry/scoped,
      :id "l",
      :timestamp "",
-     :project-id ""}]
+     :project-id "",
+     :type "t"}]
    "proj-b")},
  :case-2 {:out [[] []], :in ([] "proj-b")},
  :case-3
@@ -19,59 +21,81 @@
    [{:adt/variant :entry/scoped,
      :id "rw",
      :timestamp "",
-     :project-id "9e"}]],
+     :project-id "9e",
+     :type "50"}]],
   :in
   ([{:adt/variant :entry/scoped,
      :id "rw",
      :timestamp "",
-     :project-id "9e"}]
+     :project-id "9e",
+     :type "50"}]
    "proj-b")},
  :case-4
  {:out
-  [[{:adt/variant :entry/unscoped, :id "W12", :timestamp "KT"}]
+  [[{:adt/variant :entry/unscoped,
+     :id "W12",
+     :timestamp "KT",
+     :type "6m3e"}]
    [{:adt/variant :entry/scoped,
      :id "39s",
      :timestamp "59d",
-     :project-id "4"}
+     :project-id "4",
+     :agent-id "5xiN"}
     {:adt/variant :entry/scoped,
      :id "dp",
      :timestamp "NN",
      :project-id "q7",
-     :type "hDJS"}
+     :type "R5x",
+     :agent-id "r8X4"}
     {:adt/variant :entry/scoped,
      :id "2",
      :timestamp "g",
-     :project-id "W2"}]],
+     :project-id "W2",
+     :agent-id "462"}]],
   :in
   ([{:adt/variant :entry/scoped,
      :id "39s",
      :timestamp "59d",
-     :project-id "4"}
+     :project-id "4",
+     :agent-id "5xiN"}
     {:adt/variant :entry/scoped,
      :id "dp",
      :timestamp "NN",
      :project-id "q7",
-     :type "hDJS"}
-    {:adt/variant :entry/unscoped, :id "W12", :timestamp "KT"}
+     :type "R5x",
+     :agent-id "r8X4"}
+    {:adt/variant :entry/unscoped,
+     :id "W12",
+     :timestamp "KT",
+     :type "6m3e"}
     {:adt/variant :entry/scoped,
      :id "2",
      :timestamp "g",
-     :project-id "W2"}]
+     :project-id "W2",
+     :agent-id "462"}]
    "proj-a")},
  :case-5
  {:out
   [[{:adt/variant :entry/unscoped,
      :id "c6L0",
      :timestamp "m",
-     :type "h5I"}
-    {:adt/variant :entry/unscoped, :id "Sfy5i", :timestamp "0ZH"}]
+     :type "Bp",
+     :agent-id "A2aG"}
+    {:adt/variant :entry/unscoped,
+     :id "Sfy5i",
+     :timestamp "0ZH",
+     :type "v"}]
    []],
   :in
   ([{:adt/variant :entry/unscoped,
      :id "c6L0",
      :timestamp "m",
-     :type "h5I"}
-    {:adt/variant :entry/unscoped, :id "Sfy5i", :timestamp "0ZH"}]
+     :type "Bp",
+     :agent-id "A2aG"}
+    {:adt/variant :entry/unscoped,
+     :id "Sfy5i",
+     :timestamp "0ZH",
+     :type "v"}]
    "proj-a")},
  :case-6
  {:out
@@ -80,24 +104,26 @@
      :id "2OaZtR",
      :timestamp "yZp",
      :project-id "vnf3",
-     :type "ftY"}]],
+     :agent-id "p86h6Q"}]],
   :in
   ([{:adt/variant :entry/scoped,
      :id "2OaZtR",
      :timestamp "yZp",
      :project-id "vnf3",
-     :type "ftY"}]
+     :agent-id "p86h6Q"}]
    "proj-a")},
  :case-7
  {:out
   [[{:adt/variant :entry/unscoped,
      :id "jC5MI",
      :timestamp "o",
-     :type "1OiCe2M"}
+     :type "jyI",
+     :agent-id "5"}
     {:adt/variant :entry/unscoped,
      :id "2",
      :timestamp "74lN",
-     :type "3pGRQ0L"}]
+     :type "38c4n",
+     :agent-id "alPD8jB"}]
    [{:adt/variant :entry/scoped,
      :id "9qL",
      :timestamp "9ag2Q2",
@@ -106,7 +132,8 @@
   ([{:adt/variant :entry/unscoped,
      :id "jC5MI",
      :timestamp "o",
-     :type "1OiCe2M"}
+     :type "jyI",
+     :agent-id "5"}
     {:adt/variant :entry/scoped,
      :id "9qL",
      :timestamp "9ag2Q2",
@@ -114,5 +141,6 @@
     {:adt/variant :entry/unscoped,
      :id "2",
      :timestamp "74lN",
-     :type "3pGRQ0L"}]
+     :type "38c4n",
+     :agent-id "alPD8jB"}]
    "proj-a")}}

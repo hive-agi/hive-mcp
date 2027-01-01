@@ -12,8 +12,11 @@
 
    The event handlers and start-sync! need the swarm store (hive-datascript)
    and run in test-swarm/hive_mcp/swarm/sync_test.clj."
-  (:require [clojure.test :refer [deftest is use-fixtures]]
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+            [hive-mcp.agent.grant :as grant]
+            [hive-mcp.channel.lineage :as lineage]
             [hive-mcp.hooks.core :as hooks]
+            [hive-mcp.spi.emacs :as daemon-store]
             [hive-mcp.swarm.sync :as sync]
             [hive-schemas.test :as hst]
             [hive-spi.swarm.bootstrap :as bootstrap]
@@ -27,7 +30,9 @@
 (use-fixtures :each
   (fn [f]
     (let [before (sync/get-hooks-registry)]
-      (try (f) (finally (sync/set-hooks-registry! before))))))
+      (try
+        (with-redefs [lineage/spawn-journal (atom [])] (f))
+        (finally (sync/set-hooks-registry! before))))))
 
 (def ^:private Row
   [:map
@@ -164,3 +169,79 @@
     (is (= {:slave/restored-at now :slave/restored-status :idle :slave/parent-id "gone"}
            (select-keys (get updates "stray") restore-keys))
         "an absent parent is kept as an id, never as a dangling lookup ref")))
+
+(defn- journaled
+  "The journal's [parent known-time?] of agent ID, nil when it holds none."
+  [id]
+  (some #(when (= id (:id %)) [(:parent %) (pos? (:at %))]) (lineage/spawns [])))
+
+(deftest a-ling-this-server-did-not-spawn-is-journaled-too-test
+  (testing "restored from the snapshot, a child before its parent"
+    (restore-through-registry
+     [{:slave-id "journal-child" :status :idle :spawn-mode :headless :project-id "p"
+       :parent-id "journal-ling"}
+      {:slave-id "journal-ling" :status :idle :spawn-mode :headless :project-id "p"
+       :parent-id "coordinator:journal"}
+      {:slave-id "journal-orphan" :status :idle :spawn-mode :headless :project-id "p"}]
+     #{} #inst "2026-10-22T12:00:00Z")
+    (is (= ["journal-ling" false] (journaled "journal-child")))
+    (is (= ["coordinator:journal" false] (journaled "journal-ling")))
+    (is (nil? (journaled "journal-orphan")))
+    (is (= #{"coordinator:journal" "journal-ling" "journal-child"}
+           (:lineage (lineage/descent "coordinator:journal" (lineage/spawns []))))))
+  (testing "announced by the editor"
+    (let [slot   @#'sync/swarm-registry-atom
+          before @slot]
+      (sync/set-swarm-registry! (recording-registry (atom []) #{"journal-known"}))
+      (try
+        (with-redefs [grant/registry-get-slave (constantly nil)
+                      daemon-store/ensure-default-daemon! (constantly nil)
+                      daemon-store/select-daemon-for-ling (constantly {:daemon-id "d"})
+                      daemon-store/bind-ling! (constantly nil)]
+          (doseq [id ["journal-emacs" "journal-known"]]
+            (#'sync/handle-slave-spawned {:slave-id id :parent-id "coordinator:journal"})))
+        (finally (reset! slot before))))
+    (is (= ["coordinator:journal" true] (journaled "journal-emacs")))
+    (is (= ["coordinator:journal" false] (journaled "journal-known"))
+        "a row that is already there may have come without its parent: the event names it")))
+
+(defn- announce!
+  "Hand EVENT to the handler of the editor's slave-spawned event. ROWS, id -> row,
+   is what the registry holds. Answers the registry writes."
+  [rows event]
+  (let [calls  (atom [])
+        slot   @#'sync/swarm-registry-atom
+        before @slot]
+    (sync/set-swarm-registry!
+     (reify proto/ISwarmRegistry
+       (add-slave! [_ id opts] (swap! calls conj [:add id opts]) {})
+       (get-slave [_ id] (get rows id))
+       (update-slave! [_ id updates] (swap! calls conj [:update id updates]) {})))
+    (try
+      (with-redefs [grant/registry-get-slave (constantly nil)
+                    daemon-store/ensure-default-daemon! (constantly nil)
+                    daemon-store/select-daemon-for-ling (constantly {:daemon-id "d"})
+                    daemon-store/bind-ling! (constantly nil)]
+        (#'sync/handle-slave-spawned event))
+      @calls
+      (finally (reset! slot before)))))
+
+(deftest an-announced-ling-is-journaled-below-the-parent-it-has-test
+  (testing "a row that is there and names its parent wins over the event"
+    (lineage/remember-spawn! "live" "coordinator:A")
+    (announce! {"live" {:slave/id "live" :slave/parent {:slave/id "coordinator:A"}}}
+               {:slave-id "live" :parent-id "coordinator:B"})
+    (is (= ["coordinator:A" true] (journaled "live"))))
+  (testing "an event without a parent, for a ling that is registered, ends nothing"
+    (announce! {"live" {:slave/id "live"}} {:slave-id "live"})
+    (is (= #{"coordinator:A" "live"} (:lineage (lineage/descent "coordinator:A" (lineage/spawns []))))))
+  (testing "a parent without a row is never written as a lookup ref, which the store refuses"
+    (let [writes (announce! {"coordinator:A" {:slave/id "coordinator:A"}}
+                            {:slave-id "orphan" :parent-id "coordinator:gone"})
+          below  (announce! {"coordinator:A" {:slave/id "coordinator:A"}}
+                            {:slave-id "child" :parent-id "coordinator:A"})
+          added  (fn [writes] (some (fn [[op _ opts]] (when (= :add op) (:parent opts))) writes))]
+      (is (nil? (added writes)))
+      (is (some #{[:update "orphan" {:slave/parent-id "coordinator:gone"}]} writes))
+      (is (= "coordinator:A" (added below)))
+      (is (= [["coordinator:gone" true] ["coordinator:A" true]] (map journaled ["orphan" "child"]))))))
