@@ -77,12 +77,13 @@
           (rest (grant/slave-ids caller)))))
 
 (defn- upward
-  "ID and every agent above it, by the last spawn of each."
+  "ID and every agent above it, by the last spawn of each. The role every
+   coordinator shares is not one of them: it names no session that could end."
   [spawns id]
   (let [parent (into {} (map (juxt :id :parent)) spawns)]
     (loop [chain [id]]
       (let [up (parent (peek chain))]
-        (if (or (nil? up) (some #{up} chain)) chain (recur (conj chain up)))))))
+        (if (and (names-one? up) (not-any? #{up} chain)) (recur (conj chain up)) chain)))))
 
 (defn- refusal
   [caller asked runs]

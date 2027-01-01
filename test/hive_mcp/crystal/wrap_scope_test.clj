@@ -47,6 +47,26 @@
     (is (= {:roots ["ling-b"]} (ask "coordinator:A" "ling-b" :dead #{"ling-b" "coordinator:B"})))
     (is (= {:roots ["coordinator:B"]} (ask "coordinator:A" "coordinator:B" :dead #{"coordinator:B"})))))
 
+(deftest the-role-every-coordinator-shares-keeps-nobody-from-being-closed
+  (let [below-role [{:id "ling-c" :parent "coordinator" :at 0}
+                    {:id "ling-c2" :parent "ling-c" :at 0}]
+        ask        (fn [asked & dead] (ask "coordinator:A" asked :spawns below-role :dead (set dead)))]
+    (is (= {:roots ["ling-c"]} (ask "ling-c" "ling-c")))
+    (is (= {:roots ["ling-c2"]} (ask "ling-c2" "ling-c" "ling-c2")))
+    (testing "a ling that runs, itself or above, still does"
+      (is (refuses (ask "ling-c") "coordinator:A" "ling-c"))
+      (is (refuses (ask "ling-c2" "ling-c2") "coordinator:A" "ling-c2" "ling-c,"))))
+  (testing "the server registers a row under the role, which never ends"
+    (with-redefs [lineage/spawn-journal (atom [])
+                  ds/get-all-slaves     (constantly
+                                         [{:slave/id "coordinator" :slave/status :idle}
+                                          {:slave/id "ended" :slave/parent "coordinator" :slave/status :terminated}
+                                          {:slave/id "below" :slave/parent "ended" :slave/status :terminated}
+                                          {:slave/id "runs" :slave/parent "coordinator" :slave/status :working}])]
+      (is (= ["ended"] (:roots (wrap-scope/caller-scope "ended" "coordinator:A"))))
+      (is (= ["below"] (:roots (wrap-scope/caller-scope "below" "coordinator:A"))))
+      (is (refuses (wrap-scope/caller-scope "runs" "coordinator:A") "coordinator:A" "runs")))))
+
 (deftest one-session-under-two-names-is-itself
   (testing "a session that moved to another process"
     (is (= {:roots ["coordinator:A0" "coordinator:A"]}
