@@ -120,9 +120,9 @@
               (is (empty? (hb/calls-of b :spawn!)))))
           (testing "a single spawn with an unknown key is refused too"
             (let [resp (agent/handle-agent (assoc base :command "spawn" :name "gate-3"
-                                                  :_caller_id caller :dry_run true))]
+                                                  :_caller_id caller :max_budget 5))]
               (is (:isError resp))
-              (is (str/includes? (:text resp) "`dry_run`"))
+              (is (str/includes? (:text resp) "`max_budget`"))
               (is (empty? (hb/calls-of b :spawn!)))))
           (testing "a clean batch, host keys included, still spawns"
             (let [resp (agent/handle-agent
@@ -175,12 +175,12 @@
   ;; kanban 20261014203049-18f1d5f2 (COV-OPS-heap): heap admission must be
   ;; re-read on EVERY spawn of a batch, not once per batch.
   ;;
-  ;; Deliberately NO :bx/j override here. The wave executor then defaults to
-  ;; `mapv` (batch.clj execute-wave), so op N has finished spawning before op
-  ;; N+1 reads the heap. Under the concurrent :bx/j of the tests above, every
-  ;; op could read before any other has spawned, so a stub keyed on reading
-  ;; count would pass or fail on thread scheduling. Sequential is what makes
-  ;; "crossed after op 2" a fact rather than a race.
+  ;; Op 2 depends on op 1, and ops 3 and 4 on op 2. Spawn ops of one wave run
+  ;; concurrently (batch.clj execute-wave), so without the dependencies every
+  ;; op could read the heap before any other has spawned, and a stub keyed on
+  ;; reading count would pass or fail on thread scheduling. The waves are what
+  ;; make "crossed after op 2" a fact rather than a race. Op 4 does not depend
+  ;; on op 3: dependents of a failed op are skipped without reading the heap.
   ;;
   ;; Op 1 reads :ok, op 2 :soft (admitted), then the heap reads :hard for op 3
   ;; and every later op.
@@ -190,10 +190,10 @@
         (fn []
           (let [resp (agent/handle-agent
                       {:command "batch-spawn" :_caller_id caller
-                       :operations [(assoc base :name "heap-1")
-                                    (assoc base :name "heap-2")
-                                    (assoc base :name "heap-3")
-                                    (assoc base :name "heap-4")]})
+                       :operations [(assoc base :name "heap-1" :id "op-1")
+                                    (assoc base :name "heap-2" :id "op-2" :depends_on ["op-1"])
+                                    (assoc base :name "heap-3" :id "op-3" :depends_on ["op-2"])
+                                    (assoc base :name "heap-4" :id "op-4" :depends_on ["op-2"])]})
                 rows (batch-rows resp)]
             (is (not (:isError resp)) (:text resp))
             (testing "the members read below the hard watermark spawned"

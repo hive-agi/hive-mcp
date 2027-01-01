@@ -21,7 +21,8 @@
             [hive-mcp.agent.provider.collect :as provider-collect]
             [hive-test.isolation :as iso]
             [hive-mcp.isolation-methods]
-            [hive-mcp.test.stub.headless-backend :as headless-stub]))
+            [hive-mcp.test.stub.headless-backend :as headless-stub]
+            [clojure.string :as str]))
 
 ;; =============================================================================
 ;; Test Fixtures
@@ -225,7 +226,8 @@
                                            :model "claude-frontier-model"}))]
         (is (= "claude-cheap-route" (:model cheap))
             "cheap tier ignores the requested model and takes its chain's route")
-        (is (= "claude-cheap-route" (get-in cheap [:tier-route :route])))
+        (is (str/ends-with? (str (:resolved cheap)) ":claude-cheap-route")
+            "the route taken is reported once, as the resolved provider:model")
         (is (= ["provider-credit-exhausted"]
                (mapv :reason (get-in cheap [:tier-route :skipped])))
             "the spawn result names the skipped routes with their reasons")

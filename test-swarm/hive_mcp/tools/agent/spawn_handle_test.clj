@@ -83,8 +83,19 @@
                 :type "ling"
                 :parent "coordinator:qh3"
                 :spawn-mode "claude"
+                :requested-mode "claude"
+                :backend "claude"
+                :mode-resolved-by "explicit"
+                :vessel {:needs "emacs-daemon"
+                         :mode "claude"
+                         :alternative "headless"
+                         :note (str "spawn_mode claude runs in an Emacs buffer and needs a "
+                                    "running Emacs daemon; spawn_mode=\"headless\" needs no editor")}
                 :provider "routed-provider"
                 :model "routed-model"
+                :resolved "routed-provider:routed-model"
+                :why (str "the request: the router's cheap pool (weighted, work class grunt)"
+                          " chose routed-provider:routed-model")
                 :tier nil
                 :routed? true
                 :requested-model "claude-test-model"
