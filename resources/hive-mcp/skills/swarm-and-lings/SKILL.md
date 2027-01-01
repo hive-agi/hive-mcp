@@ -55,6 +55,20 @@ climbs to the next ancestor.
 `grant <n> [<m>m]` (turns, minutes), `yes`, `no`, `kill`, `split [n]` (n turns to
 hand the work out), `escalate <model>`, `respawn` or `defer <id>`.
 
+## When a provider is rate-limited
+
+A 429 puts a hold on the whole account: hive refuses every model of that
+provider, for every ling, until the time the refusal names. A resumed ling
+keeps its provider, and a new config default does not move it. For a short
+cooldown, wait. For a daily or weekly limit, move the run:
+
+1. Find the run and the provider's own error: `project command="transcript list" agent=<ling id>` gives the `run_id`, `transcript tail agent_id=<ling id>` the error and often the reset time.
+2. Check that the work is free: the card's claim (`kanban get`), live lings on the same worktree (`agent status`), and the coordinator that owns the project (`swarm inbox who`). Two lings in one worktree overwrite each other. Not your ling? Ask its coordinator first.
+3. Resume it on another provider: `swarm command="agent spawn" type=ling name=<new id> spawn_mode=headless provider=<other> model=<model> cwd=<same cwd> parent=<coordinator> kanban_task_id=<card> resume={"run_id": "<run id>", "prompt": "<what changed, what to check first, the limits that still hold>"}`. The recorded history comes along, and uncommitted files stay in the worktree.
+4. Read its first turns (`transcript tail`). The replayed history shows first; judge the ling by the turns after your prompt.
+
+Only the operator lifts a hold by hand.
+
 ## Machine limits
 
 At most one capped test JVM per ling (`-J-Xmx3g`); uncapped JVMs from several
