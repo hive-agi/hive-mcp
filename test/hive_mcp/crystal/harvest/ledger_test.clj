@@ -43,7 +43,9 @@
 
 (deftest a-stretch-is-taken-once-and-given-back-whole
   (let [spans {"a" [[0 nil]]}
+        shown (ledger/waiting "hive" spans 10)
         one   (ledger/take! "hive" spans 10)]
+    (is (= one shown) "looking takes nothing")
     (is (= {:spans {"a" [[0 10]]} :now 10} one))
     (is (= {:spans {"a" [[10 12]]} :now 12} (ledger/take! "hive" spans 12)))
     (testing "another project's wraps count for themselves"

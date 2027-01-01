@@ -165,14 +165,21 @@ bump, not a quiet minor, because a consumer's storage would change under it.
   caller nor a ling below it, and say who asked for whom. Before, they took the
   work of any session they were given. Once that session and every session above
   it have ended, any caller may still wrap it, so a dead session can be closed.
-  A refused `session complete` makes no commit.
+  That it ended must be measurable: a session whose process cannot be checked
+  counts as running, and so does every ling while the registry cannot be read.
+  The bare `coordinator` role
+  names no session, so a ling spawned under it can be closed once it, and every
+  ling above it, has ended. A caller without an id of its own is not checked: it
+  is taken at its word. A refused `session complete` makes no commit.
 - What one `session wrap` has counted, the next one does not count again: not
   after a wrap under a free name, and not in the coordinator's wrap after a ling
   wrapped itself. Git commits name no agent, so they still show up in both.
 - A `session wrap` that stores no summary gives back the memories it had taken,
   and the next wrap finds them. Before, they were lost when the synthesis or the
   store failed. A harvest that breaks now answers an error, not "no activity",
-  and `wrap gather` only shows what is waiting without taking it.
+  and `wrap gather` only shows what is waiting without taking it, also while a
+  wrap runs. A native wrap that stores the summaries of some projects gives back
+  the memories of the others.
 - The `:repl` chain found no adapter, because nothing in hive-mcp loaded
   the namespace that registers them. Boot now loads the adapters of every
   shipped port before the chains are bound (`transport.adapters`); a namespace

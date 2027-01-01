@@ -207,6 +207,8 @@
         (is (= #{"coordinator:A" "ling-a" "ling-a:41"} (held "coordinator:A"))
             "what the process writes under its own id is the ling's, and so its coordinator's")
         (is (= 2 (count (lineage/spawns []))) "once for each process, and only for a registered ling")
+        ;; A name that two sessions register within one millisecond was the first one's for no time.
+        (Thread/sleep 2)
         (lineage/remember-spawn! "ling-a" "coordinator:B")
         (call "ling-a:42")
         (is (= [#{"coordinator:A" "ling-a:41"} #{"coordinator:B" "ling-a" "ling-a:42"}]

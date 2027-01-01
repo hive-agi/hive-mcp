@@ -48,29 +48,32 @@
 (defn- store-wraps!
   "Boundary: write the wraps of the harvest HBS, folding into the summaries CH
    already holds of today. Answers [persist-result synthesis folded-count], the
-   middle one nil unless the synthesis is delegated. When nothing was written,
-   the harvest goes back to where it was taken from (`coll/give-back!`)."
+   middle one nil unless the synthesis is delegated. The memories of a scope
+   without a stored summary go back to where they were taken from
+   (`coll/give-back-unstored!`). A scope keeps its mechanical summary when the
+   synthesised one cannot be written."
   [ch hbs]
   (try
-    (let [[persist-result :as stored]
+    (let [stored (fn [report] (into #{} (comp (filter :success?) (map :pid)) (:results report)))
+          [answer scopes]
           (if-not (core/synthesis-delegated?)
-            (let [wraps (plan-folds ch (fan/synthesize-wraps hbs))]
-              [(persist/persist-wraps! wraps)
-               nil
-               (count (filter :consolidate-into wraps))])
-            (let [mech (plan-folds ch (fan/mechanical-wraps hbs))
-                  written (persist/persist-wraps! mech)]
+            (let [wraps  (plan-folds ch (fan/synthesize-wraps hbs))
+                  report (persist/persist-wraps! wraps)]
+              [[report nil (count (filter :consolidate-into wraps))]
+               (stored report)])
+            (let [mech    (plan-folds ch (fan/mechanical-wraps hbs))
+                  written (persist/persist-wraps! mech)
+                  folded  (count (filter :consolidate-into mech))]
               (try
-                [(persist/upgrade-wraps! written (fan/synthesize-wraps hbs))
-                 "upgraded"
-                 (count (filter :consolidate-into mech))]
+                (let [report (persist/upgrade-wraps! written (fan/synthesize-wraps hbs))]
+                  [[report "upgraded" folded]
+                   (into (stored written) (stored report))])
                 (catch Throwable t
                   (log/warn t "native-wrap: synthesis failed, mechanical wrap kept")
-                  [written (str "failed: " (ex-message t))
-                   (count (filter :consolidate-into mech))]))))]
-      (when-not (pos? (or (:persisted persist-result) 0))
-        (coll/give-back! hbs))
-      stored)
+                  [[written (str "failed: " (ex-message t)) folded]
+                   (stored written)]))))]
+      (coll/give-back-unstored! hbs scopes)
+      answer)
     (catch Throwable t
       (coll/give-back! hbs)
       (throw t))))

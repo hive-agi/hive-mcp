@@ -98,6 +98,14 @@
 
 (m/=> take! [:=> [:cat [:maybe :string] ownership/Spans [:int {:min 0}]] ownership/Claim])
 
+(defn waiting
+  "Boundary: the claim `take!` would answer, with nothing counted: for a reader
+   that only shows what the next wrap will take."
+  [project-id spans now]
+  {:spans (uncounted @counted project-id spans now) :now now})
+
+(m/=> waiting [:=> [:cat [:maybe :string] ownership/Spans [:int {:min 0}]] ownership/Claim])
+
 (defn give-back!
   "Boundary: put CLAIM, taken by a wrap of PROJECT-ID that stored nothing, back
    for the next one."
