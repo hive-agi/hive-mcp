@@ -103,6 +103,8 @@ bump, not a quiet minor, because a consumer's storage would change under it.
 
 ### Fixed
 
+- `config set` logs the key with the type and size of the value, never the value.
+  A value under a key that does not name a secret used to be logged as it is.
 - Open async `hivemind ask` calls run on a lane of their own (64 slots). They
   used to take the eight slots every other async call shares, so eight open
   questions stopped all of them. The ack of an async call that finds no free
