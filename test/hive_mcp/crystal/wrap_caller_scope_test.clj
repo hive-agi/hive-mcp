@@ -170,6 +170,8 @@
       (record-two-sessions!)
       (as-caller "coordinator:AAA" dir-a
                  #(recall/register-created-id! "mem-made-by-a" "proj-a" "note"))
+      ;; A wrap leaves what is written in the millisecond it begins for the next.
+      (Thread/sleep 2)
       (let [r (parse (as-caller "coordinator:AAA" dir-a
                                 #(crystal/handle-wrap-crystallize {:directory dir-a})))
             h @captured
@@ -471,6 +473,37 @@
       (is (= {:mem ["kept"] :edge ["kept"]} (wrapped (wrap-as! "coordinator:AAA" {:edges edges}))))
       (is (= [] (waiting)))
       (is (nil? (wrap-as! "coordinator:AAA" {:edges edges}))))))
+
+(deftest a-wrap-during-a-gather-misses-nothing
+  (let [edges    [(writes! "coordinator:AAA" "kept")]
+        finish   @#'collect/finish-harvest
+        overlaps (fn [then]
+                   ;; THEN runs once the gather has read its sources, before it answers.
+                   (fn [params]
+                     (let [once (atom false)]
+                       (with-redefs [collect/finish-harvest
+                                     (fn [& args]
+                                       (when (compare-and-set! once false true) (then params))
+                                       (apply finish args))]
+                         (crystal/handle-wrap-gather params)))))]
+    (testing "a gather that breaks frees nothing a wrap has counted"
+      (let [{:keys [harvest answer]}
+            (wrap! "coordinator:AAA" {:edges   edges
+                                      :handler (overlaps (fn [params]
+                                                           (crystal/handle-wrap-crystallize params)
+                                                           (throw (ex-info "gather down" {}))))})]
+        (is (:isError answer))
+        (is (= {:mem ["kept"] :edge ["kept"]} (wrapped harvest)))
+        (is (= [] (recall/get-created-ids)))
+        (is (nil? (wrap-as! "coordinator:AAA" {:edges edges})))))
+    (testing "both see what was waiting, and only the wrap takes it"
+      (let [edges (conj edges (writes! "coordinator:AAA" "new"))
+            {:keys [harvest answer]}
+            (wrap! "coordinator:AAA" {:edges edges :handler (overlaps crystal/handle-wrap-crystallize)})]
+        (is (= {:mem ["new"] :edge ["new"]} (wrapped harvest)))
+        (is (= ["mem-new"] (mapv :id (get-in (parse answer) [:crystal :memory-ids-created]))))
+        (is (= [] (recall/get-created-ids)))
+        (is (nil? (wrap-as! "coordinator:AAA" {:edges edges})))))))
 
 (deftest wrap-writes-nothing-when-only-someone-elses-activity-exists
   (let [called (atom false)]

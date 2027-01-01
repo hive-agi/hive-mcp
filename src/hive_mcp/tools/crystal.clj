@@ -153,25 +153,26 @@
 
 (defn- harvest
   "Harvest session data. Returns Result, its :ok the harvest with the :roots it
-   was taken for.
+   was taken for. OPTS go to `collect/harvest-all` too.
 
    Scoped to the caller (`wrap-scope/caller-scope`): the agent, its own lings
    and the identity its writes are attributed to restrict everything but the git
    commits to what they did in the directory's project, so a wrap cannot
    summarize another session's work. An agent the caller may not wrap is
    refused, with nothing taken. Kanban 20261002152638-34671747."
-  [effective-dir agent-id]
-  (let [scope (caller-scope agent-id)]
-    (if-let [why (:refused scope)]
-      (result/err :crystal/wrap-refused {:message why})
-      (result/let-ok [harvested (result/try-effect*
-                                 :crystal/harvest-failed
-                                 (collect/harvest-all
-                                  (merge {:directory effective-dir :agent-id agent-id} scope)))]
-        (if (some #(= "harvest-all" (:fn %)) (:errors harvested))
-          (result/err :crystal/harvest-failed
-                      {:message "The harvest failed; what it had taken is kept for the next wrap."})
-          (result/ok (vary-meta harvested assoc ::roots (:roots scope))))))))
+  ([effective-dir agent-id] (harvest effective-dir agent-id {}))
+  ([effective-dir agent-id opts]
+   (let [scope (caller-scope agent-id)]
+     (if-let [why (:refused scope)]
+       (result/err :crystal/wrap-refused {:message why})
+       (result/let-ok [harvested (result/try-effect*
+                                  :crystal/harvest-failed
+                                  (collect/harvest-all
+                                   (merge opts {:directory effective-dir :agent-id agent-id} scope)))]
+         (if (some #(= "harvest-all" (:fn %)) (:errors harvested))
+           (result/err :crystal/harvest-failed
+                       {:message "The harvest failed; what it had taken is kept for the next wrap."})
+           (result/ok (vary-meta harvested assoc ::roots (:roots scope)))))))))
 
 (defn- reset-session-starts!
   "Boundary: the sessions a finished wrap of HARVESTED was taken for, AGENT-ID's
@@ -235,13 +236,12 @@
 
 (defn- gather*
   "Gather session data. Returns Result with combined crystal + elisp data. It
-   stores nothing, so what the harvest took goes back at once."
+   stores nothing, so its harvest only looks (:peek?)."
   [{:keys [directory] :as params}]
   (let [effective-dir (or directory (ctx/current-directory))
         effective-agent (resolve-agent params)]
     (log/info "wrap-gather with crystal harvesting" (str "directory:" effective-dir))
-    (result/let-ok [harvested (harvest effective-dir effective-agent)
-                    _ (result/ok (collect/give-back! harvested))]
+    (result/let-ok [harvested (harvest effective-dir effective-agent {:peek? true})]
                    (let [elisp-result (fetch-elisp-data effective-dir)
                          context (gather-context effective-dir elisp-result)]
                      (result/ok {:crystal harvested

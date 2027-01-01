@@ -104,7 +104,8 @@
            [:parent-of   {:optional true} [:maybe [:map-of :string :string]]]
            [:lineage     {:optional true} [:maybe [:set :string]]]
            [:spans       {:optional true} [:maybe ownership/Spans]]
-           [:roots       {:optional true} [:maybe [:sequential :string]]]]])
+           [:roots       {:optional true} [:maybe [:sequential :string]]]
+           [:peek?       {:optional true} [:maybe :boolean]]]])
 
 (def HarvestErr
   "A source failure carried under :error / :errors."
@@ -806,14 +807,24 @@
                    (recall/flush-created-ids! project-id lineage)
                    (recall/flush-created-ids! project-id))))
 
+(defn- waiting-created-ids
+  "Boundary: what `flush-created-ids!` would drain, left where it is."
+  [project-id lineage]
+  (let [entries (recall/get-created-ids)]
+    (cond
+      lineage    (first (ownership/split-created entries project-id lineage))
+      project-id (first (recall/partition-by-project entries project-id))
+      :else      entries)))
+
 (defn- harvest-world
   "Boundary: resolve who and where this harvest is for. The swarm world is read
    ONCE for the whole harvest: a coordinator owns a row by walking the parent map
    upward, and paying for it per source would read the store three times.
    With SPANS it takes this wrap's :claim on them, last, so that nothing here
-   can fail with the claim taken. :writers is the `ownership/Lineage` the
+   can fail with the claim taken; with PEEK? it only reads what the claim would
+   be. :writers is the `ownership/Lineage` the
    harvested rows are matched against, the finest one there is."
-  [{:keys [directory agent-id session-ref parent-of lineage spans roots]}]
+  [{:keys [directory agent-id session-ref parent-of lineage spans roots peek?]}]
   (let [now (System/currentTimeMillis)
         dir (or directory (ctx/current-directory))
         parent-of (or parent-of
@@ -822,7 +833,7 @@
         effective-agent (or agent-id (ctx/current-agent-id))
         project-id (when dir (scope/get-current-project-id dir))
         start (session-start effective-agent roots)
-        claim (when spans (ledger/take! project-id spans now))]
+        claim (when spans ((if peek? ledger/waiting ledger/take!) project-id spans now))]
     {:dir dir
      :effective-agent effective-agent
      :project-id project-id
@@ -886,6 +897,20 @@
 
 (m/=> give-back! [:=> [:cat [:maybe :map]] :nil])
 
+(defn give-back-unstored!
+  "Boundary: `give-back!` for a wrap that writes one summary per scope and
+   STORED those of some: the memories of every other scope wait again. STORED
+   holds project ids, and :umbrella for what belongs to none. With nothing
+   STORED all goes back."
+  [harvested stored]
+  (if (empty? stored)
+    (give-back! harvested)
+    (let [{:keys [project-id created]} (::taken (meta harvested))
+          scope-of #(:pid (attr/attribute-memory-id-created project-id %))]
+      (recall/restore-created-ids! (into [] (remove (comp stored scope-of)) created)))))
+
+(m/=> give-back-unstored! [:=> [:cat [:maybe :map] [:set [:or [:= :umbrella] :string]]] :nil])
+
 (defn harvest-all
   "Harvest all session data for wrap crystallization.
    Orchestrates 8 sources in parallel with 10s timeout.
@@ -915,27 +940,29 @@
                      (`crystal.harvest.ledger`).
      :roots       -- the agents among them the wrap was asked for; the harvest
                      reaches back to the earliest session start of these.
+     :peek?       -- only show what a wrap would take, and take nothing. A
+                     wrap that runs meanwhile misses nothing.
 
-   The created memories and the counted time are TAKEN: a caller that then
-   stores nothing hands the harvest to `give-back!`. A harvest that fails puts
-   them back itself.
+   Without :peek? the created memories and the counted time are TAKEN: a caller
+   that then stores nothing hands the harvest to `give-back!`. A harvest that
+   fails puts them back itself.
 
    CPPB: `harvest-world` (collect scope) -> `start-harvest-sources!` /
    `await-harvest-sources` (collect) -> `finish-harvest` (pure assemble)."
   ([] (harvest-all nil))
-  ([{:keys [session-ref], :as opts}]
+  ([{:keys [session-ref peek?], :as opts}]
    (result/rescue
     (harvest-failure-fallback)
     (let [{:keys [project-id claim start spans lineage] :as world} (harvest-world opts)
-          taken (volatile! {:project-id project-id :claim claim :created []})]
+          taken (volatile! {:project-id project-id :claim (when-not peek? claim) :created []})]
       (try
         (let [t0 (System/currentTimeMillis)
               sources (await-harvest-sources (start-harvest-sources! world))
               _ (log-harvest-timing! t0 sources session-ref)
               ;; Whole spans, not the claim: the buffer gives each entry once.
-              created (flush-created-ids! project-id (or spans lineage))
-              _ (vswap! taken assoc :created created)
-              _ (log/info "harvest-all: flushed" (count created)
+              created ((if peek? waiting-created-ids flush-created-ids!) project-id (or spans lineage))
+              _ (when-not peek? (vswap! taken assoc :created created))
+              _ (log/info "harvest-all:" (if peek? "saw" "flushed") (count created)
                           "created-ids for project-id" project-id
                           "ids:" (mapv :id created))]
           (vary-meta (finish-harvest world sources
