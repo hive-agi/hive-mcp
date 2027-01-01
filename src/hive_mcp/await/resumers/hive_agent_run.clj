@@ -27,11 +27,14 @@
    The spawn path is reached through `spawn-fn` (requiring-resolve of
    hive-mcp.tools.agent.spawn/handle-spawn), so loading this namespace pulls
    in nothing of the agent stack and a test can stand a double in."
-  (:require [clojure.string :as str]
+  (:require [clojure.data.json :as json]
+            [clojure.string :as str]
             [hive-mcp.await.lineage :as lineage]
             [hive-mcp.await.ports :as ports]
+            [hive-mcp.dispatch.verbs :as verbs]
             [malli.core :as m]
-            [hive-mcp.resilience.swallow :as swallow]))
+            [hive-mcp.resilience.swallow :as swallow]
+            [hive-mcp.await.wake-gate :as wake-gate]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -121,25 +124,48 @@
 (m/=> spawn-params [:function [:=> [:cat Owner :any [:maybe :string]] :map]
                     [:=> [:cat Owner :any [:maybe :string] :any] :map]])
 
-(defn- answer-failed?
-  "True when a spawn answer is a refusal or a deferral: an MCP :isError
-   response, or {:success false ...} (heap pressure answers
-   {:success false :deferred true} and is NOT :isError, which is how a wake
-   used to be lost silently). Pure."
-  [resp]
-  (boolean
-   (or (:isError resp)
-       (and (map? resp) (contains? resp :success) (false? (:success resp))))))
-
-(m/=> answer-failed? [:=> [:cat :any] :boolean])
-
 (defn- answer-text
   "One line from a spawn answer, for the failure recorded on the awaiter."
   [resp]
   (let [txts (if (map? resp) (keep :text [resp]) (keep :text (if (sequential? resp) resp [])))]
     (when (seq txts) (str/join " " txts))))
 
-(defmethod ports/open-resumer :hive-agent-run
+(defn- answer-data
+  "The map a tool answer stands for: the one its text holds as JSON, which is
+   how every agent verb answers, else the answer itself. nil when it is none.
+   Pure."
+  [resp]
+  (let [data (try (json/read-str (str (answer-text resp)) :key-fn keyword)
+                  (catch Exception _not-json nil))]
+    (cond
+      (map? data) data
+      (map? resp) resp)))
+
+(m/=> answer-data [:=> [:cat :any] [:maybe :map]])
+
+(defn- error-answer?
+  "Is `resp` an MCP error? Pure."
+  [resp]
+  (boolean (and (map? resp) (:isError resp))))
+
+(m/=> error-answer? [:=> [:cat :any] :boolean])
+
+(defn- started?
+  "Did the answer `resp` of `agent spawn` start a ling? Only one that says
+   :success true did. A refusal is not always an MCP error: heap pressure says
+   :success false as JSON text, and a provider no backend serves says only
+   :error. Taking those for a started ling lost the wake silently. Pure."
+  [resp]
+  (and (not (error-answer? resp))
+       (true? (:success (answer-data resp)))))
+
+(m/=> started? [:=> [:cat :any] :boolean])
+
+(def ^:private kind
+  "The owner kind this resumer serves."
+  :hive-agent-run)
+
+(defmethod ports/open-resumer kind
   [owner]
   (when-let [explain (m/explain Owner owner)]
     (throw (ex-info "await: invalid hive-agent-run owner"
@@ -161,11 +187,36 @@
         (throw (ex-info (str "await: the parked run's cwd no longer exists: " cwd)
                         {:error :await/cwd-missing :cwd cwd})))
       (let [params (spawn-params owner (:id awaiter) prompt attempt)
-            resp   ((resolve-spawn) params)]
-        (when (answer-failed? resp)
+            resp   (binding [wake-gate/*successor* (:name params)]
+                     ((resolve-spawn) params))]
+        (when-not (started? resp)
           (throw (ex-info (str "await: resume spawn refused: "
                                (or (answer-text resp) (pr-str resp)))
                           {:error :await/resume-refused
                            :spawn params
-                           :deferred (true? (:deferred resp))})))
+                           :deferred (true? (:deferred (answer-data resp)))})))
         {:spawned (:name params) :run-id (:run-id owner) :attempt attempt}))))
+
+(defonce ^{:doc "Atom holding the fn {:agent_id id} -> MCP response that ends a
+  ling; nil means the contributed verb `agent kill`."}
+  end-fn
+  (atom nil))
+
+(defn- ended?
+  "Did the answer `resp` of `agent kill` end the ling? One that was told to stop
+   and still finishes its turn counts."
+  [resp]
+  (let [{:keys [killed? aborted?]}
+        (when-not (error-answer? resp) (answer-data resp))]
+    (boolean (or killed? aborted?))))
+
+(m/=> ended? [:=> [:cat :any] :boolean])
+
+(defmethod ports/end-successor! kind
+  [_owner successor]
+  (let [end! (or @end-fn (get-in (verbs/contributions "agent") [:kill :handler])
+                 (throw (ex-info "await: no `agent kill` is contributed" {:error :await/resumer-unavailable})))
+        resp (end! {:agent_id successor})]
+    (or (ended? resp)
+        (throw (ex-info (str "await: " successor " was not ended: " (or (answer-text resp) (pr-str resp)))
+                        {:error :await/successor-lives :successor successor})))))

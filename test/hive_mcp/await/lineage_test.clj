@@ -48,6 +48,24 @@
     (is (not (l/same-ling? nil "lander")))
     (is (not (l/same-ling? "lander" "")))))
 
+(deftest a-successor-is-of-a-later-generation
+  (is (l/succeeds? "lander-wg1" "lander"))
+  (is (l/succeeds? "lander-wg3a2" "lander-wg1"))
+  (doseq [[later earlier] [["lander-wg1" "lander-wg1"] ["lander-wg1a2" "lander-wg1"]
+                           ["lander-wg1" "lander-wg1a2"] ["lander-wg1" "lander-wg2"]
+                           ["lander-r3-wg1" "lander"] ["lander-wg1" "other"]
+                           ["lander" "lander"] ["lander-wg1" nil]]]
+    (is (not (l/succeeds? later earlier)) (str later " after " earlier))))
+
+(deftest a-later-attempt-retries-an-earlier-one-of-its-wake
+  (is (l/retries? "lander-wg1a2" "lander-wg1"))
+  (is (l/retries? "lander-wg1a3" "lander-wg1a2"))
+  (doseq [[later earlier] [["lander-wg1" "lander-wg1"] ["lander-wg1a2" "lander-wg1a2"]
+                           ["lander-wg1" "lander-wg1a2"] ["lander-wg2a2" "lander-wg1"]
+                           ["lander-wg1a2" "lander"] ["lander-wg1a2" "other-wg1"]
+                           ["lander" "lander"] [nil nil]]]
+    (is (not (l/retries? later earlier)) (str later " after " earlier))))
+
 (deftest the-resumer-names-by-root-and-generation
   (is (= "ling-7-wg1" (har/successor-name {:ling-id "ling-7"} "01234567-89ab")))
   (is (= "ling-7-wg2" (har/successor-name {:ling-id "ling-7-wg1"} "fedcba98-0000")))

@@ -36,7 +36,13 @@
             [hive-spi.kanban.registry :as kanban-port]
             [hive-mcp.resilience.swallow :as swallow]
             [hive-mcp.tools.kanban.transitions :as kt]
-            [hive-mcp.plan.status :as plan-status]))
+            [hive-mcp.plan.status :as plan-status]
+            [hive-mcp.await.domain :as await-domain]
+            [hive-mcp.await.lineage :as lineage]
+            [hive-mcp.await.registry :as await-registry]
+            [hive-mcp.await.wake-gate :as wake-gate]
+            [hive-mcp.tools.kanban.claim :as claim]
+            [hive-mcp.vectordb.kanban-facade :as kanban-facade]))
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
 ;; SPDX-License-Identifier: LicenseRef-MITNC-1.1
@@ -671,6 +677,47 @@
   ([asked-by parent requested]
    (grant/spawn-decision *get-slave* *grant-domain* asked-by parent requested)))
 
+(def ^:dynamic *ling-parked?*
+  "1-arg port: does a run of that ling id wait in the await registry? Rebound by
+   tests."
+  (fn [ling-name]
+    (when-let [reg (await-registry/current-registry)]
+      (boolean (some #(and (await-domain/live? %) (= ling-name (get-in % [:owner :ling-id])))
+                     (await-registry/awaiters reg))))))
+
+(defn- at-work?
+  "Does the ling `ling-name` run, or wait for a wake of its own? A row that carries
+   no :slave/spawned-at is that of a ling its backend never started."
+  [ling-name]
+  (let [row (*get-slave* ling-name)]
+    (boolean (or (and (:slave/spawned-at row)
+                      (claim/holder-live? ling-name {:get-slave (constantly row)}))
+                 (*ling-parked?* ling-name)))))
+
+(defn- card-holder
+  "The owner that card `task-id` names, or nil."
+  [task-id]
+  (some-> (kanban-facade/get-entry-by-id task-id) kt/entry-content claim/claim-of :owner))
+
+(defn- take-over-card!
+  "The answer of a transfer of card `task-id` to `ling-name`, or nil when it is
+   not one to take over. It is when a wake starts `ling-name` right now and the
+   card is held by the run that it continues, or by an earlier attempt of the same
+   wake. An earlier attempt whose ling is at work (`at-work?`) keeps the card, and
+   the answer is a refusal."
+  [task-id ling-name]
+  (when (wake-gate/starting? ling-name)
+    (let [holder (card-holder task-id)
+          retry? (lineage/retries? ling-name holder)]
+      (cond
+        (and retry? (at-work? holder))
+        {:error :kanban/claim-refused :holder holder
+         :message (claim/refusal-message task-id {:holder holder})}
+
+        (or retry? (lineage/succeeds? ling-name holder))
+        ((requiring-resolve 'hive-mcp.tools.kanban.handover/dispatch-transfer!)
+         {:task-id task-id :expected-owner holder :new-owner ling-name})))))
+
 (defn kanban-claim-refusal
   "Claim card `kanban-task-id` for the spawner before the ling starts, and
    answer the refusal text when another live owner holds it, else nil. The
@@ -679,21 +726,24 @@
    holds the card and its ling works under that claim. The real caller travels
    beside it as `:_caller_id`, so the agent that took the card is on record as
    a holder even when `parent` names another agent. `steal_claim` true
-   takes the card over. A claim the card-triple guard refuses (requires not
-   met, ruling 20261219140226-1a2c6438 item 7a) refuses the spawn with the
-   guard's reason. No card, no owner, or a claim that cannot be checked
-   (store down, unknown card) never blocks a spawn."
-  [{:keys [kanban_task_id steal_claim] :as params}]
+   takes the card over. A card held by the parked run that a wake continues with
+   this spawn goes to the new ling, dead or alive as that run may look
+   (`take-over-card!`). A claim the card-triple
+   guard refuses (requires not met) refuses the spawn with the guard's reason. No
+   card, no owner, or a claim that cannot be checked (store down, unknown card)
+   never blocks a spawn."
+  [{:keys [kanban_task_id steal_claim name] :as params}]
   (when-not (str/blank? (str kanban_task_id))
     (when-let [owner (effective-parent params)]
-      (let [res (try ((requiring-resolve 'hive-mcp.tools.kanban.events/dispatch-claim!)
-                      {:task-id kanban_task_id :owner owner
-                       :_caller_id (request-caller params)
-                       :steal-claim? (contains? #{true "true"} steal_claim)})
+      (let [res (try (or (take-over-card! kanban_task_id name)
+                         ((requiring-resolve 'hive-mcp.tools.kanban.events/dispatch-claim!)
+                          {:task-id kanban_task_id :owner owner
+                           :_caller_id (request-caller params)
+                           :steal-claim? (contains? #{true "true"} steal_claim)}))
                      (catch Throwable e
                        (log/debug "kanban claim on spawn failed (non-fatal):" (ex-message e))
                        nil))]
-        (when (#{:kanban/claim-refused :kanban/triple-refused} (:error res))
+        (when (#{:kanban/claim-refused :kanban/triple-refused :kanban/handover-refused} (:error res))
           (:message res))))))
 
 (m/=> kanban-claim-refusal [:=> [:cat [:maybe :map]] [:maybe :string]])
@@ -1116,7 +1166,10 @@
 (m/=> dry-run? [:=> [:cat [:maybe :map]] :boolean])
 
 (defn- spawn-at-boundary!
-  [{:keys [ling-agent routed-opts] :as context}]
+  [{:keys [ling-agent routed-opts params] :as context}]
+  (when (wake-gate/called-off? (:name params))
+    (throw (ex-info (str "The wait of the parked run was cancelled: " (:name params) " is not started.")
+                    {:wake/called-off (:name params)})))
   (assoc context :slave-id (proto/spawn! ling-agent (dissoc routed-opts :spawn/request))))
 
 (defn- log-spawned-ling!
